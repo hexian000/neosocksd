@@ -86,12 +86,13 @@ void daemonize(const char *identity, bool nochdir, bool noclose);
 /**
  * @brief Send a state notification to systemd.
  * @param state The state string to notify, e.g., DAEMON_SYSTEMD_STATE_READY.
- * @return >0 on successfully notified, 0 if systemd is not running, <0 on error.
- * @note Built without systemd support this is a no-op returning -1 for every
- *     state, so the two are told apart by the return alone: 0 means a systemd
- *     build found nothing listening, -1 that there is no systemd support at
- *     all. A caller that treats <0 as an error condition should test for
- *     systemd support at build time rather than at each call.
+ * @return With systemd support, >0 if the notification was enqueued, 0 if
+ *     NOTIFY_SOCKET is unset, or a negative errno-style error code on failure.
+ * @note The supported build forwards sd_notify(0, state)'s result; successful
+ *     enqueueing does not guarantee that the service manager processed it.
+ *     Built without systemd support this is a no-op returning -1 for every
+ *     state. A negative result alone does not identify missing build support;
+ *     callers should check systemd support at build time.
  */
 int systemd_notify(const char *state);
 

@@ -29,7 +29,8 @@
  * @param[in] s The stream.
  * @param[out] buf The bytes, valid until the next call on this stream.
  * Unspecified when `*len` is 0.
- * @param[inout] len Max requested / returned length. 0 marks EOF.
+ * @param[inout] len Max requested / returned length, set on failure too.
+ * A successful positive-capacity request returning 0 marks EOF.
  * @return Error code, 0 for OK.
  */
 typedef int (*io_direct_reader)(void *s, const void **buf, size_t *len);

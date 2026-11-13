@@ -25,7 +25,7 @@
  *     }
  *
  * SUBCASE FUNCTIONS
- *   A parameterised helper that uses testing macros should be declared with
+ *   A parameterized helper that uses testing macros should be declared with
  *   T_DECLARE_SUBCASE rather than manually writing `struct testing_ctx *_t_`.
  *   T_CALL_SUBCASE forwards the implicit `_t_` automatically:
  *
@@ -278,7 +278,7 @@ struct testing_bench {
 
 /*
  * T_DECLARE_CTX(ctx)
- *   Declares and zero-initialises a local `struct testing_ctx` named `ctx` in
+ *   Declares and zero-initializes a local `struct testing_ctx` named `ctx` in
  *   the current scope.  Must appear before T_RUN_CASE or T_RESULT.
  */
 #define T_DECLARE_CTX(ctx_) struct testing_ctx ctx_ = { .out = stderr }
@@ -294,7 +294,7 @@ struct testing_bench {
 
 /*
  * T_DECLARE_SUBCASE(name, type arg, ...)
- *   Declares a static parameterised helper that injects `_t_` as its first
+ *   Declares a static parameterized helper that injects `_t_` as its first
  *   parameter.  Call it with T_CALL_SUBCASE.  All testing macros are usable
  *   inside the body.
  *   Expands to:
@@ -619,7 +619,7 @@ static inline void testing_bench_free(struct testing_bench *b, void *ptr)
  * The runner times the whole benchmark body.  Stop the timer around expensive
  * per-call setup to exclude it from the measurement, then start it again; or
  * reset it to discard everything timed so far (e.g. after one-time
- * initialisation).  These affect only the time measurement, not the
+ * initialization).  These affect only the time measurement, not the
  * bytes/allocs counters.  The helpers live in testing.c so the monotonic clock
  * stays there and benchmark files need not include it.
  *

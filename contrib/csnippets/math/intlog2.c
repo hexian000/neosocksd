@@ -234,7 +234,7 @@ static thread_local struct {
 	int bsf_table[UINTMAX_W];
 } tl_db;
 
-/* Initialise tl_db on first call in this thread. */
+/* Initialize tl_db on first call in this thread. */
 static void init_tl_db(void)
 {
 	if (tl_db.init) {

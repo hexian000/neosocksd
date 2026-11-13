@@ -29,7 +29,7 @@
  * so utf8.c still compiles where the ICU headers are absent. Both accept and
  * reject exactly the RFC 3629 / Unicode Table 3-7 set -- overlong encodings,
  * encoded surrogate halves, values beyond U+10FFFF, malformed continuation
- * bytes and sequences running past len -- so their observable behaviour is
+ * bytes and sequences running past len -- so their observable behavior is
  * identical. utf8_next builds on utf8_decode and so needs no backend of its own.
  */
 #if WITH_ICU
@@ -420,7 +420,7 @@ int utf8_decode16(
  * Ill-formed input bytes are replaced with U+FFFD by libicu's transcoder.
  *
  * The original hand-rolled decomposition/composition/reordering machinery and
- * its generated tables were removed in favour of this backend.
+ * its generated tables were removed in favor of this backend.
  */
 
 /* Fetch each UTF-16 length via a capacity-0 preflight, allowing the expected

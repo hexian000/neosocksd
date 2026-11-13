@@ -130,9 +130,15 @@ struct duration make_duration(const double seconds)
 	} else {
 		d.sign = 1;
 	}
-	d.nano = (unsigned int)fmod(value * 1e+9, 1000.0);
-	d.micro = (unsigned int)fmod(value * 1e+6, 1000.0);
-	d.milli = (unsigned int)fmod(value * 1e+3, 1000.0);
+	/* Scale one fractional remainder so large whole seconds cannot distort
+	 * the lower fields. Directed rounding may reach the next second. */
+	uint_fast32_t nanos = (uint_fast32_t)(modf(value, &value) * 1e+9);
+	if (nanos >= UINT32_C(1000000000)) {
+		nanos = UINT32_C(999999999);
+	}
+	d.nano = (unsigned int)(nanos % 1000);
+	d.micro = (unsigned int)(nanos / 1000 % 1000);
+	d.milli = (unsigned int)(nanos / 1000000);
 	d.second = (unsigned int)fmod(value, 60.0);
 	value /= 60.0;
 	d.minute = (unsigned int)fmod(value, 60.0);

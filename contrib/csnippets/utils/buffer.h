@@ -147,7 +147,7 @@ struct vbuffer {
  * - One extra byte is always reserved (cap + 1 total) for internal NUL.
  * - Preserves len up to the new cap if shrinking.
  * - Writes the reserved NUL at the resulting len, so the module-wide
- *   NUL-termination invariant holds from allocation onwards.
+ *   NUL-termination invariant holds from allocation onward.
  */
 static inline struct vbuffer *vbuf_alloc(struct vbuffer *vbuf, const size_t cap)
 {

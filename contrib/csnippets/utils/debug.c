@@ -353,7 +353,7 @@ static struct backtrace_state *bt_state(void)
 	cur = backtrace_create_state(NULL, 1, NULL, NULL);
 	struct backtrace_state *expected = NULL;
 	if (!atomic_compare_exchange_strong_explicit(
-		    &state, &expected, cur, memory_order_release,
+		    &state, &expected, cur, memory_order_acq_rel,
 		    memory_order_acquire)) {
 		/* another thread published first; backtrace_create_state()
 		 * has no free function, so the redundant state is leaked */

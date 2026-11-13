@@ -3,6 +3,7 @@
 
 #include "buffer.h"
 
+#include "strings/internal.h"
 #include "strings/string.h"
 
 #include <stdarg.h>
@@ -181,14 +182,14 @@ int vbuf_vappendf(
 	{
 		char *restrict s = (char *)(vbuf->data + vbuf->len);
 		const size_t maxlen = vbuf->cap - vbuf->len;
-		(void)u8vsnprintf(s, maxlen + 1, format, args);
+		size_t fill;
+		(void)u8vsnprintf_stored(s, maxlen + 1, format, args, &fill);
 		if ((size_t)ret < maxlen) {
 			vbuf->len += (size_t)ret;
 		} else {
 			/* len == cap is the OOM marker; the engine may stop a
 			 * whole codepoint short, so zero the gap through the
 			 * reserved NUL slot to expose no stale bytes */
-			const size_t fill = strlen(s);
 			(void)memset(s + fill, 0, maxlen + 1 - fill);
 			vbuf->len = vbuf->cap;
 		}

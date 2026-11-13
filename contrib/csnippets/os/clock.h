@@ -36,7 +36,7 @@ static inline bool clock_unix(struct timespec *restrict tp)
  * @brief Get current timestamp, preferring a monotonic clock.
  * @details Uses clock_gettime(CLOCK_MONOTONIC) when supported at build time.
  * Otherwise, uses timespec_get(TIME_UTC) when supported; that wall-clock
- * fallback may jump forwards or backwards on clock adjustment.
+ * fallback may jump forward or backward on clock adjustment.
  * @param[out] tp The timestamp, if successful.
  * @return true if successful.
  */
@@ -106,12 +106,16 @@ static inline bool clock_boot(struct timespec *restrict tp)
 
 /**
  * @brief Convert timespec to nanoseconds.
- * @details The argument is expanded twice (tv_sec and tv_nsec), so it must be
- * free of side effects.
+ * @details For normalized inputs, the conversion is well-defined whenever the
+ * result fits an int_fast64_t. The argument is evaluated three times, so it must
+ * be free of side effects.
  */
 #define TIMESPEC_NANO(ts)                                                      \
-	((int_fast64_t)(ts).tv_sec * INT64_C(1000000000) +                     \
-	 (int_fast64_t)(ts).tv_nsec)
+	((int_fast64_t)(ts).tv_sec < 0 ?                                       \
+		 ((int_fast64_t)(ts).tv_sec + 1) * INT64_C(1000000000) +       \
+			 ((int_fast64_t)(ts).tv_nsec - INT64_C(1000000000)) :  \
+		 (int_fast64_t)(ts).tv_sec * INT64_C(1000000000) +             \
+			 (int_fast64_t)(ts).tv_nsec)
 
 /**
  * @brief Calculate the difference between two timespecs in nanoseconds.

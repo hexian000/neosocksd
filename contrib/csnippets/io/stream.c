@@ -108,7 +108,7 @@ int io_stream_copy(
 		/* The source can hand out its own bytes, so write them from
 		 * there. Going through io_stream_read instead would stage them
 		 * in buf first -- the very copy direct_read exists to avoid --
-		 * and cost one extra zero-length write at EOF. */
+		 * and require a staging buffer. */
 		for (;;) {
 			const void *span;
 			size_t nread = bufsize;
@@ -142,7 +142,10 @@ int io_stream_copy(
 		size_t nread = bufsize;
 		const int srcerr = io_stream_read(src, buf, &nread);
 		size_t nwritten = nread;
-		const int dsterr = io_stream_write(dst, buf, &nwritten);
+		int dsterr = 0;
+		if (nread > 0) {
+			dsterr = io_stream_write(dst, buf, &nwritten);
+		}
 		if (srcerr != 0) {
 			return srcerr;
 		}

@@ -52,9 +52,10 @@ static int file_write(void *p, const void *buf, size_t *restrict len)
 	clearerr(f);
 	errno = 0;
 	*len = fwrite(buf, sizeof(unsigned char), want, f);
-	/* a short fwrite is unambiguously an error -- decide from the transfer's
-	 * own count rather than the sticky indicator */
-	if (*len < want) {
+	/* Some stdio implementations report the full count even when flushing
+	 * buffered bytes fails. clearerr above makes the indicator specific to
+	 * this transfer. */
+	if (*len < want || ferror(f)) {
 		return stdio_error();
 	}
 	return 0;
@@ -224,12 +225,8 @@ bool io_writefile(
 		return false;
 	}
 	const size_t nwrite = fwrite(data, 1, *len, fp);
-	const bool short_write = nwrite != *len;
-	if (short_write) {
-		/* a short fwrite (e.g. ENOSPC on a full filesystem) is
-		 * unambiguously an error, and every other error site in this
-		 * module logs, so log here too rather than returning a bare
-		 * false */
+	const bool write_failed = nwrite != *len || ferror(fp);
+	if (write_failed) {
 		LOGE("fwrite: failed");
 	}
 	const bool close_failed = fclose(fp) != 0;
@@ -237,5 +234,5 @@ bool io_writefile(
 		LOGE("fclose: failed");
 	}
 	*len = nwrite;
-	return !short_write && !close_failed;
+	return !write_failed && !close_failed;
 }

@@ -235,6 +235,12 @@ static int
 buf_direct_read(void *p, const void **restrict buf, size_t *restrict len)
 {
 	struct buffered_stream *restrict b = p;
+	if (*len == 0) {
+		if (b->pos < b->len) {
+			return 0;
+		}
+		return buf_drained(b);
+	}
 	if (b->pos == b->len) {
 		if (b->err != 0 || b->eof) {
 			*len = 0;

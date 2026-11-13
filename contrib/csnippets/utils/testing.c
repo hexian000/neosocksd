@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <math.h>
 #if HAVE_REGEX_H
 #include <regex.h>
 #endif
@@ -317,6 +318,64 @@ static int opt_value(
 	return 0; /* a longer option that merely shares this prefix */
 }
 
+/* Convert the decimal significand to nanoseconds without rounding it through a
+ * floating type. point and last delimit the optional fraction, and shift is
+ * the explicit decimal exponent. A zero result also signals overflow. */
+static int_fast64_t decimal_benchtime(
+	const char *first, const char *point, const char *last, intmax_t shift,
+	int_fast64_t scale)
+{
+	const char *split = point;
+	if (shift > 0 && split < last) {
+		split++; /* step over the decimal point */
+	}
+	while (shift > 0 && split < last) {
+		split++;
+		shift--;
+	}
+	while (shift < 0 && split > first) {
+		split--;
+		shift++;
+	}
+
+	int_fast64_t whole = 0;
+	for (const char *p = first; p < split; p++) {
+		if (p == point) {
+			continue;
+		}
+		const int digit = *p - '0';
+		if (whole > (INT64_MAX - digit) / 10) {
+			return 0;
+		}
+		whole = whole * 10 + digit;
+	}
+	while (shift > 0 && whole != 0) {
+		if (whole > INT64_MAX / 10) {
+			return 0;
+		}
+		whole *= 10;
+		shift--;
+	}
+
+	/* Work back from the least significant digit so the integer divisions
+	 * retain every carry, including for the 60-second minute scale. */
+	int_fast64_t fraction = 0;
+	for (const char *p = last; p != split;) {
+		p--;
+		if (p != point) {
+			fraction = ((*p - '0') * scale + fraction) / 10;
+		}
+	}
+	while (shift < 0 && fraction != 0) {
+		fraction /= 10;
+		shift++;
+	}
+	if (whole > (INT64_MAX - fraction) / scale) {
+		return 0;
+	}
+	return whole * scale + fraction;
+}
+
 /*
  * Parse a --benchtime value.  "<count>x" selects a fixed iteration count (into
  * *fixed_n); otherwise a duration "<number>[ns|us|ms|s|m]" (bare number means
@@ -351,28 +410,49 @@ parse_benchtime(const char *s, int_fast64_t *time_ns, uint_fast64_t *fixed_n)
 	if (end == s || !(v > 0.0)) {
 		return false;
 	}
-	double scale; /* to seconds */
+	int_fast64_t scale; /* to nanoseconds */
 	if (*end == '\0' || strcmp(end, "s") == 0) {
-		scale = 1.0;
+		scale = 1000000000;
 	} else if (strcmp(end, "ms") == 0) {
-		scale = 1e-3;
+		scale = 1000000;
 	} else if (strcmp(end, "us") == 0) {
-		scale = 1e-6;
+		scale = 1000;
 	} else if (strcmp(end, "ns") == 0) {
-		scale = 1e-9;
+		scale = 1;
 	} else if (strcmp(end, "m") == 0) {
-		scale = 60.0;
+		scale = INT64_C(60000000000);
 	} else {
 		return false;
 	}
-	const double ns = v * scale * 1e9;
-	/* Reject sub-nanosecond and out-of-range durations; the upper bound keeps
-	 * the value representable as int_fast64_t (>=2^63 would overflow the
-	 * cast, which is undefined behavior). */
-	if (!(ns >= 1.0 && ns < 0x1p63)) {
-		return false;
+	const char *first = s + strspn(s, " \t\n\r\f\v");
+	if (*first == '+') {
+		first++;
 	}
-	*time_ns = (int_fast64_t)ns;
+	const char *point = first + strspn(first, "0123456789");
+	const char *last = point;
+	if (*point == '.') {
+		last = point + 1 + strspn(point + 1, "0123456789");
+	}
+	if (last == end || *last == 'e' || *last == 'E') {
+		const intmax_t shift =
+			last == end ? 0 : strtoimax(last + 1, NULL, 10);
+		const int_fast64_t ns =
+			decimal_benchtime(first, point, last, shift, scale);
+		if (ns == 0) {
+			return false;
+		}
+		*time_ns = ns;
+	} else {
+		/* Other strtod spellings, such as hex floats, can still express
+		 * whole units. Preserve the old scaling for fractional values. */
+		const double ns = v == floor(v) ?
+					  v * (double)scale :
+					  v * ((double)scale / 1e9) * 1e9;
+		if (!(ns >= 1.0 && ns < 0x1p63)) {
+			return false;
+		}
+		*time_ns = (int_fast64_t)ns;
+	}
 	*fixed_n = 0;
 	return true;
 }
