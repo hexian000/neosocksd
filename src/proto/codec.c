@@ -101,7 +101,7 @@ deflate_flush_(struct deflate_stream *restrict z, const tdefl_flush flush)
 		if (z->status < TDEFL_STATUS_OKAY) {
 			return z->status;
 		}
-		/* calling tdefl_compress again after DONE is a BAD_PARAM */
+		/* Calling tdefl_compress again after DONE is a BAD_PARAM */
 		if (done || z->status == TDEFL_STATUS_DONE) {
 			return 0;
 		}
@@ -122,7 +122,7 @@ deflate_flush_(struct deflate_stream *restrict z, const tdefl_flush flush)
 	}
 }
 
-/* full flush: emit a sync point so the decompressor can restart here */
+/* Full flush: emit a sync point so the decompressor can restart here */
 static int deflate_flush(void *p)
 {
 	struct deflate_stream *restrict z = p;
@@ -222,6 +222,10 @@ static int
 inflate_direct_read(void *p, const void **restrict buf, size_t *restrict len)
 {
 	struct inflate_stream *restrict z = p;
+	if (z->outtotal > CODEC_MAX_INFLATE) {
+		*len = 0;
+		return z->status;
+	}
 	do {
 		if (z->srclen == 0 && !z->srceof) {
 			const void *srcbuf;
@@ -269,7 +273,7 @@ inflate_direct_read(void *p, const void **restrict buf, size_t *restrict len)
 			z->dstlen += dstlen;
 			z->outtotal += dstlen;
 			if (z->outtotal > CODEC_MAX_INFLATE) {
-				/* decompression bomb: cumulative output exceeds
+				/* Decompression bomb: cumulative output exceeds
 				 * the cap. Remote-triggerable, so log at DEBUG. */
 				LOGD_F("inflate: output exceeds %zu-byte limit, aborting",
 				       (size_t)CODEC_MAX_INFLATE);
@@ -316,7 +320,7 @@ inflate_direct_read(void *p, const void **restrict buf, size_t *restrict len)
 static int inflate_close(void *p)
 {
 	struct inflate_stream *restrict z = p;
-	/* surface a decode error (e.g. an adler-32 mismatch) even when the
+	/* Surface a decode error (e.g. an adler-32 mismatch) even when the
 	 * caller closed without a final read to EOF, mirroring gzip_rclose */
 	const int rderr = (z->status < TINFL_STATUS_DONE) ? (int)z->status : 0;
 	const int err = io_stream_close(z->base);
@@ -384,12 +388,12 @@ struct io_stream *codec_inflate_reader(struct io_stream *base)
  * rather than re-running the whole finish (which would re-enter tdefl_compress
  * after DONE -- a BAD_PARAM wedge -- or rewrite the trailer prefix). */
 enum gzip_wphase {
-	GZIP_W_BODY, /* not finishing: normal writes */
-	GZIP_W_FINISH, /* draining the TDEFL_FINISH deflate output */
-	GZIP_W_TRAILER, /* draining the staged 8-byte trailer */
+	GZIP_W_BODY, /* Not finishing: normal writes */
+	GZIP_W_FINISH, /* Draining the TDEFL_FINISH deflate output */
+	GZIP_W_TRAILER, /* Draining the staged 8-byte trailer */
 };
 
-/* same as deflate_stream, extended with running CRC-32 and
+/* Same as deflate_stream, extended with running CRC-32 and
  * uncompressed byte count for the gzip trailer */
 struct gzip_wstream {
 	struct io_stream s;
@@ -400,7 +404,7 @@ struct gzip_wstream {
 	tdefl_compressor deflator;
 	size_t dstpos, dstlen;
 	unsigned char dstbuf[IO_BUFSIZE];
-	/* gzip trailer state */
+	/* Gzip trailer state */
 	uint_least32_t crc;
 	uint_least32_t isize;
 };
@@ -543,7 +547,7 @@ static int gzip_finish(struct gzip_wstream *restrict z)
 		if (ret != 0) {
 			return ret;
 		}
-		/* deflate output fully drained (dstbuf idle); stage the trailer
+		/* Deflate output fully drained (dstbuf idle); stage the trailer
 		 * and drain it the same resumable way */
 		write_uint32_le(z->dstbuf + 0, z->crc);
 		write_uint32_le(z->dstbuf + 4, z->isize);
@@ -654,7 +658,7 @@ struct io_stream *codec_gzip_writer(struct io_stream *base)
 	return (struct io_stream *)z;
 }
 
-/* gzip header flag bits (RFC 1952) */
+/* Gzip header flag bits (RFC 1952) */
 enum gzip_flags {
 	/* File is probably ASCII text */
 	GZIP_FTEXT = 1 << 0,
@@ -679,7 +683,7 @@ enum gzip_rstate {
 	GZIP_R_TRAILER,
 };
 
-/* gzip header parser sub-phases */
+/* Gzip header parser sub-phases */
 enum gzip_hphase {
 	/* Accumulating fixed 10-byte header */
 	GZIP_HPHASE_HEADER,
@@ -716,7 +720,7 @@ struct gzip_rstream {
 	size_t dstpos, dstlen;
 	size_t outtotal;
 	unsigned char dstbuf[TINFL_LZ_DICT_SIZE];
-	/* gzip state machine */
+	/* Gzip state machine */
 	enum gzip_rstate rstate;
 	/* Accumulated read error (stored for return by gzip_rclose) */
 	int rderr;
@@ -762,11 +766,9 @@ static int gzip_rstream_parse_hdr(struct gzip_rstream *restrict z)
 		switch (z->hphase) {
 		case GZIP_HPHASE_HEADER:
 			z->hdrbuf[z->hdrpos] = b;
-			z->hdrcrc = (uint_least32_t)mz_crc32(
-				z->hdrcrc, z->srcbuf, 1);
 			z->srcbuf++, z->srclen--;
 			z->hdrpos++;
-			if (z->hdrpos < 10) {
+			if (z->hdrpos < sizeof(z->hdrbuf)) {
 				break;
 			}
 			if (z->hdrbuf[0] != 0x1f || z->hdrbuf[1] != 0x8b ||
@@ -780,6 +782,11 @@ static int gzip_rstream_parse_hdr(struct gzip_rstream *restrict z)
 				LOGD("gzip: reserved header flag bits set");
 				return -1;
 			}
+			if (z->hdrflg & GZIP_FHCRC) {
+				z->hdrcrc = (uint_least32_t)mz_crc32(
+					MZ_CRC32_INIT, z->hdrbuf,
+					sizeof(z->hdrbuf));
+			}
 			/* Advance to first applicable optional-field phase */
 			z->hphase = GZIP_HPHASE_FEXTRA_1;
 			/* fallthrough */
@@ -789,25 +796,29 @@ static int gzip_rstream_parse_hdr(struct gzip_rstream *restrict z)
 				break;
 			}
 			if (z->srclen < 2) {
-				/* need both bytes before consuming */
+				/* Need both bytes before consuming */
 				if (z->srclen == 0) {
 					return 0;
 				}
-				/* only 1 byte available - stash and wait. Read
+				/* Only 1 byte available - stash and wait. Read
 				 * from srcbuf directly: b is the once-per-loop
 				 * byte and is stale here after the HEADER phase
 				 * fell through and advanced srcbuf. */
 				z->hdrbuf[0] = *z->srcbuf;
-				z->hdrcrc = (uint_least32_t)mz_crc32(
-					z->hdrcrc, z->srcbuf, 1);
+				if (z->hdrflg & GZIP_FHCRC) {
+					z->hdrcrc = (uint_least32_t)mz_crc32(
+						z->hdrcrc, z->srcbuf, 1);
+				}
 				z->srcbuf++, z->srclen--;
 				z->hphase = GZIP_HPHASE_XLEN_2;
 				return 0;
 			}
 			z->xlen_remain =
 				(uint_least16_t)read_uint16_le(z->srcbuf);
-			z->hdrcrc = (uint_least32_t)mz_crc32(
-				z->hdrcrc, z->srcbuf, 2);
+			if (z->hdrflg & GZIP_FHCRC) {
+				z->hdrcrc = (uint_least32_t)mz_crc32(
+					z->hdrcrc, z->srcbuf, 2);
+			}
 			z->srcbuf += 2, z->srclen -= 2;
 			z->hphase = GZIP_HPHASE_FEXTRA_2;
 			/* fallthrough */
@@ -816,8 +827,10 @@ static int gzip_rstream_parse_hdr(struct gzip_rstream *restrict z)
 				size_t skip = z->xlen_remain < z->srclen ?
 						      z->xlen_remain :
 						      z->srclen;
-				z->hdrcrc = (uint_least32_t)mz_crc32(
-					z->hdrcrc, z->srcbuf, skip);
+				if (z->hdrflg & GZIP_FHCRC) {
+					z->hdrcrc = (uint_least32_t)mz_crc32(
+						z->hdrcrc, z->srcbuf, skip);
+				}
 				z->srcbuf += skip, z->srclen -= skip;
 				z->xlen_remain -= (uint_least16_t)skip;
 				if (z->xlen_remain > 0) {
@@ -875,8 +888,10 @@ static int gzip_rstream_parse_hdr(struct gzip_rstream *restrict z)
 			z->xlen_remain =
 				(uint_least16_t)((uint_fast16_t)z->hdrbuf[0] |
 						 ((uint_fast16_t)b << 8));
-			z->hdrcrc = (uint_least32_t)mz_crc32(
-				z->hdrcrc, z->srcbuf, 1);
+			if (z->hdrflg & GZIP_FHCRC) {
+				z->hdrcrc = (uint_least32_t)mz_crc32(
+					z->hdrcrc, z->srcbuf, 1);
+			}
 			z->srcbuf++, z->srclen--;
 			z->hphase = GZIP_HPHASE_FEXTRA_2;
 			break;
@@ -940,10 +955,10 @@ static bool gzip_parse_header(
 		}
 		/* The optional-field parser yields per byte; as long as input
 		 * remains buffered (srclen > 0) it can still make progress,
-		 * even after the base stream has signalled EOF. */
+		 * even after the base stream has signaled EOF. */
 		return false;
 	}
-	/* Header complete - initialise DEFLATE decompressor */
+	/* Header complete - initialize DEFLATE decompressor */
 	tinfl_init(&z->inflator);
 	z->status = TINFL_STATUS_NEEDS_MORE_INPUT;
 	z->crc = (uint_least32_t)MZ_CRC32_INIT;
@@ -962,14 +977,14 @@ static bool gzip_decompress_body(
 		z->dstpos = z->dstlen = 0;
 	}
 
-	/* drain HAS_MORE_OUTPUT even without input (see inflate_direct_read) */
+	/* Drain HAS_MORE_OUTPUT even without input (see inflate_direct_read) */
 	if ((z->srclen > 0 || z->status == TINFL_STATUS_HAS_MORE_OUTPUT) &&
 	    z->dstlen < sizeof(z->dstbuf) && z->status > TINFL_STATUS_DONE) {
 		const unsigned char *src = z->srcbuf;
 		size_t srclen = z->srclen;
 		unsigned char *dst = z->dstbuf + z->dstlen;
 		size_t dstlen = sizeof(z->dstbuf) - z->dstlen;
-		/* raw DEFLATE */
+		/* Raw DEFLATE */
 		int flags = 0;
 		if (!z->srceof) {
 			flags |= TINFL_FLAG_HAS_MORE_INPUT;
@@ -982,7 +997,7 @@ static bool gzip_decompress_body(
 		z->dstlen += dstlen;
 		z->outtotal += dstlen;
 		if (z->outtotal > CODEC_MAX_INFLATE) {
-			/* decompression bomb: cumulative output (summed across
+			/* Decompression bomb: cumulative output (summed across
 			 * gzip members) exceeds the cap. Remote-triggerable, so
 			 * log at DEBUG. */
 			LOGD_F("gzip: output exceeds %zu-byte limit, aborting",
@@ -1083,7 +1098,6 @@ static bool gzip_validate_trailer(
 	/* Reset header parser for next member */
 	z->hdrpos = 0;
 	z->hphase = GZIP_HPHASE_HEADER;
-	z->hdrcrc = (uint_least32_t)MZ_CRC32_INIT;
 	z->rstate = GZIP_R_HEADER;
 	return false;
 }
@@ -1101,7 +1115,7 @@ gzip_direct_read(void *p, const void **restrict buf, size_t *restrict len)
 			const void *srcbuf;
 			size_t n = IO_BUFSIZE;
 			z->srcerr = io_stream_direct_read(z->base, &srcbuf, &n);
-			/* a short read is not EOF (see inflate_direct_read); only
+			/* A short read is not EOF (see inflate_direct_read); only
 			 * n == 0 (or an error) ends the input */
 			if (n == 0 || z->srcerr != 0) {
 				z->srceof = true;
@@ -1123,7 +1137,7 @@ gzip_direct_read(void *p, const void **restrict buf, size_t *restrict len)
 			done = gzip_validate_trailer(z, len, &ret);
 			break;
 		default:
-			/* unreachable: rstate only holds the three states above;
+			/* Unreachable: rstate only holds the three states above;
 			 * return an error rather than read done/ret uninitialized */
 			return -1;
 		}
@@ -1181,7 +1195,6 @@ struct io_stream *codec_gzip_reader(struct io_stream *base)
 	z->trailpos = 0;
 	z->hdrpos = 0;
 	z->hphase = GZIP_HPHASE_HEADER;
-	z->hdrcrc = (uint_least32_t)MZ_CRC32_INIT;
 	z->dstpos = z->dstlen = 0;
 	z->outtotal = 0;
 	return (struct io_stream *)z;
@@ -1336,7 +1349,7 @@ lua_direct_read(void *p, const void **restrict buf, size_t *restrict len)
 		}
 		size_t offset = 0;
 		if (!lua_skip_bom(z, z->peekbuf, z->peeklen, &offset)) {
-			/* discard the rejected prefix so it is never served; the
+			/* Discard the rejected prefix so it is never served; the
 			 * error latched in z->rderr makes this terminal (checked
 			 * at the top on any subsequent read) */
 			z->peekpos = z->peeklen;
@@ -1389,7 +1402,7 @@ lua_direct_read(void *p, const void **restrict buf, size_t *restrict len)
 		if (z->state == LUA_SKIP_SHEBANG) {
 			lua_skip_shebang(z, q, n, &offset);
 			if (z->state == LUA_SKIP_SHEBANG) {
-				/* whole chunk was shebang content; read more */
+				/* Whole chunk was shebang content; read more */
 				continue;
 			}
 		}
@@ -1508,9 +1521,8 @@ struct io_stream *codec_lua_reader(const char *path)
 	}
 	struct io_stream *s = io_filereader(f);
 	if (s == NULL) {
-		/* io_filereader takes ownership of f; given f != NULL here, its
-		 * only NULL return is the internal malloc failure, which already
-		 * fclose()s f. Closing it again here would be a double-close. */
+		/* On allocation failure, io_filereader closes ordinary files
+		 * and preserves standard streams. No caller cleanup is needed. */
 		LOGOOM();
 		return NULL;
 	}

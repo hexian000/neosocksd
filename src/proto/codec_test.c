@@ -35,12 +35,14 @@
  * ---------------------------------------------------------------------- */
 
 static size_t crc_calls;
+static size_t crc_bytes;
 
 mz_ulong test_mz_crc32(mz_ulong crc, const unsigned char *ptr, size_t len);
 
 mz_ulong test_mz_crc32(mz_ulong crc, const unsigned char *ptr, size_t len)
 {
 	++crc_calls;
+	crc_bytes += len;
 	return mz_crc32(crc, ptr, len);
 }
 
@@ -398,7 +400,7 @@ static struct io_stream *ro_memreader(const void *data, const size_t len)
 
 /* A read-only stream that implements direct_read but deliberately returns a
  * short read (at most `chunk` bytes, fewer than requested) on every call while
- * input remains, signalling EOF (n == 0) only once the buffer is exhausted.
+ * input remains, signaling EOF (n == 0) only once the buffer is exhausted.
  * io/stream.h permits a base stream to short-read without being at EOF, but
  * io_memreader never does; this exercises the codec readers on that contract. */
 struct drip_memstream {
@@ -407,18 +409,20 @@ struct drip_memstream {
 	size_t len;
 	size_t pos;
 	size_t chunk;
+	size_t reads;
 };
 
 static int
 drip_direct_read(void *p, const void **restrict buf, size_t *restrict len)
 {
 	struct drip_memstream *restrict m = p;
+	++m->reads;
 	size_t n = m->len - m->pos;
 	if (n > *len) {
 		n = *len;
 	}
 	if (n > m->chunk) {
-		n = m->chunk; /* short even when more input remains */
+		n = m->chunk; /* Short even when more input remains */
 	}
 	*buf = m->data + m->pos;
 	m->pos += n;
@@ -448,6 +452,7 @@ drip_memreader(const void *data, const size_t len, const size_t chunk)
 	m->len = len;
 	m->pos = 0;
 	m->chunk = chunk;
+	m->reads = 0;
 	return &m->s;
 }
 
@@ -457,14 +462,17 @@ drip_memreader(const void *data, const size_t len, const size_t chunk)
  * writers' resumable partial-write paths (body/finish/trailer) that
  * io_heapwriter -- which always accepts the whole buffer -- never triggers.
  * A nonzero `err` instead fails every nonempty write past the ungated prefix
- * with that code. Tests may retune chunk/err through the returned stream. */
+ * with that code. Flush calls are counted and return flush_err. Tests may
+ * retune these controls through the returned stream. */
 struct choke_memwriter {
 	struct io_stream s;
 	struct vbuffer **pvbuf;
 	size_t ungated;
 	size_t chunk;
 	size_t written;
+	size_t flush_calls;
 	int err;
+	int flush_err;
 };
 
 static int choke_write(void *p, const void *restrict buf, size_t *restrict len)
@@ -476,7 +484,7 @@ static int choke_write(void *p, const void *restrict buf, size_t *restrict len)
 		return m->err;
 	}
 	if (m->written >= m->ungated && n > m->chunk) {
-		n = m->chunk; /* short even when more output is offered */
+		n = m->chunk; /* Short even when more output is offered */
 	}
 	VBUF_APPEND(*m->pvbuf, buf, n);
 	m->written += n;
@@ -486,8 +494,9 @@ static int choke_write(void *p, const void *restrict buf, size_t *restrict len)
 
 static int choke_flush(void *p)
 {
-	(void)p;
-	return 0;
+	struct choke_memwriter *m = p;
+	++m->flush_calls;
+	return m->flush_err;
 }
 
 static int choke_close(void *p)
@@ -514,7 +523,9 @@ static struct io_stream *choke_memwriter(
 	m->ungated = ungated;
 	m->chunk = chunk;
 	m->written = 0;
+	m->flush_calls = 0;
 	m->err = 0;
+	m->flush_err = 0;
 	return &m->s;
 }
 
@@ -755,13 +766,13 @@ T_DECLARE_CASE(codec_lua_reader_small_first_read)
 
 	memcpy(f->path, TEST_TMPDIR "/codec_test_XXXXXX",
 	       sizeof(TEST_TMPDIR "/codec_test_XXXXXX"));
-	static const char content[] = "return 1234\n"; /* no BOM, no shebang */
+	static const char content[] = "return 1234\n"; /* No BOM, no shebang */
 	T_CHECK(write_tempfile(f->path, content, sizeof(content) - 1) == 0);
 
 	f->reader = codec_lua_reader(f->path);
 	T_CHECK(f->reader != NULL);
 
-	/* exact-sized heap buffer (< LUA_PEEK_SIZE) so ASan flags any over-copy */
+	/* Exact-sized heap buffer (< LUA_PEEK_SIZE) so ASan flags any over-copy */
 	enum { SMALL = 4 };
 	f->bytes = malloc(SMALL);
 	T_CHECK(f->bytes != NULL);
@@ -804,7 +815,7 @@ T_DECLARE_CASE(codec_lua_reader_gunzips_source)
 		T_EXPECT_EQ(fixture_close(&f->writer), 0);
 	}
 	T_CHECK(f->compressed != NULL);
-	/* the magic the detector keys on */
+	/* The magic the detector keys on */
 	T_CHECK(VBUF_LEN(f->compressed) > 2);
 	{
 		const unsigned char *const magic = VBUF_DATA(f->compressed);
@@ -822,7 +833,7 @@ T_DECLARE_CASE(codec_lua_reader_gunzips_source)
 	char out[128];
 	size_t len;
 	T_EXPECT(read_lua_source(f->path, out, sizeof(out), &len));
-	/* decompressed, and the shebang stripped through the decompressor */
+	/* Decompressed, and the shebang stripped through the decompressor */
 	T_EXPECT_EQ(len, strlen("return 1\n"));
 	T_EXPECT_MEMEQ(out, "return 1\n", len);
 
@@ -1058,7 +1069,7 @@ T_DECLARE_CASE(codec_reader_short_direct_read_is_not_eof)
 		T_EXPECT(stream_write_all(f->writer, src, N));
 		T_EXPECT_EQ(fixture_close(&f->writer), 0);
 		T_CHECK(f->compressed != NULL);
-		/* incompressible-ish input keeps the stream many chunks long */
+		/* Incompressible-ish input keeps the stream many chunks long */
 		T_EXPECT(VBUF_LEN(f->compressed) > CHUNK);
 
 		struct io_stream *base = drip_memreader(
@@ -1217,7 +1228,7 @@ T_DECLARE_CASE(codec_decompress_ring_wraparound)
 		T_EXPECT(stream_write_all(f->writer, f->src, N));
 		T_EXPECT_EQ(fixture_close(&f->writer), 0);
 		T_CHECK(f->compressed != NULL);
-		/* it really did compress, so back-references are in play */
+		/* It really did compress, so back-references are in play */
 		T_EXPECT(VBUF_LEN(f->compressed) < (size_t)N);
 
 		f->reader = variants[v].reader(io_memreader(
@@ -1437,7 +1448,7 @@ T_DECLARE_CASE(codec_gzip_flush_empty)
 	VBUF_FREE(f->compressed);
 }
 
-/* gzip header flag bits (RFC 1952), mirrored from codec.c */
+/* Gzip header flag bits (RFC 1952), mirrored from codec.c */
 enum {
 	GZIP_FHCRC = 1 << 1,
 	GZIP_FEXTRA = 1 << 2,
@@ -1539,7 +1550,7 @@ gzip_with_opt_headers(const void *src, const size_t srclen, bool corrupt_hcrc)
 		VBUF_FREE(plain);
 		return NULL;
 	}
-	/* fixed 10-byte header with optional-field flags set */
+	/* Fixed 10-byte header with optional-field flags set */
 	unsigned char hdr[10];
 	memcpy(hdr, p, sizeof(hdr));
 	hdr[3] = GZIP_FEXTRA | GZIP_FNAME | GZIP_FCOMMENT | GZIP_FHCRC;
@@ -1609,6 +1620,141 @@ static struct vbuffer *gzip_with_text_headers(
 	return g;
 }
 
+static struct vbuffer *gzip_with_extra_header(
+	const struct vbuffer *plain, const size_t length, const bool hcrc)
+{
+	struct vbuffer *g = VBUF_NEW(VBUF_LEN(plain) + length + 4);
+	if (g == NULL) {
+		return NULL;
+	}
+	unsigned char hdr[10];
+	memcpy(hdr, VBUF_DATA(plain), sizeof(hdr));
+	hdr[3] = GZIP_FEXTRA | (hcrc ? GZIP_FHCRC : 0);
+	VBUF_APPEND(g, hdr, sizeof(hdr));
+	const unsigned char xlen[] = { (unsigned char)length,
+				       (unsigned char)(length >> 8) };
+	VBUF_APPEND(g, xlen, sizeof(xlen));
+	for (size_t i = 0; i < length; ++i) {
+		VBUF_APPEND(g, "x", 1);
+	}
+	if (hcrc) {
+		const mz_ulong crc =
+			mz_crc32(MZ_CRC32_INIT, VBUF_DATA(g), VBUF_LEN(g));
+		const unsigned char bytes[] = { (unsigned char)crc,
+						(unsigned char)(crc >> 8) };
+		VBUF_APPEND(g, bytes, sizeof(bytes));
+	}
+	VBUF_APPEND(
+		g, (const unsigned char *)VBUF_DATA(plain) + 10,
+		VBUF_LEN(plain) - 10);
+	if (VBUF_HAS_OOM(g)) {
+		VBUF_FREE(g);
+		return NULL;
+	}
+	return g;
+}
+
+/* A one-byte payload adds exactly one body CRC call. Fragment every header
+ * byte so the call count also checks batching across input reads. */
+T_DECLARE_CASE(codec_gzip_fixed_header_crc_is_batched)
+{
+	struct codec_fixture *f = codec_fixture_new();
+	T_CLEANUP(codec_fixture_cleanup, f);
+	const unsigned char payload = 'x';
+	f->plain = gzip_make_member(&payload, 1);
+	T_CHECK(f->plain != NULL);
+	for (unsigned hcrc = 0; hcrc < 2; ++hcrc) {
+		f->compressed = gzip_with_text_headers(
+			f->plain, hcrc ? GZIP_FHCRC : 0, 0);
+		T_CHECK(f->compressed != NULL);
+		f->reader = codec_gzip_reader(drip_memreader(
+			VBUF_DATA(f->compressed), VBUF_LEN(f->compressed), 1));
+		T_CHECK(f->reader != NULL);
+		crc_calls = 0;
+		unsigned char out;
+		T_EXPECT(stream_read_exact(f->reader, &out, 1));
+		T_EXPECT_EQ(out, payload);
+		T_EXPECT(stream_at_eof(f->reader));
+		T_EXPECT_EQ(crc_calls, 1U + hcrc);
+		T_EXPECT_EQ(fixture_close(&f->reader), 0);
+		VBUF_FREE(f->compressed);
+	}
+}
+
+T_DECLARE_SUBCASE(
+	gzip_check_extra_crc, struct codec_fixture *f, const size_t length,
+	const bool hcrc, const size_t members)
+{
+	static const unsigned char payload[] = "extra metadata payload";
+	static const size_t chunks[] = { 1, 11, IO_BUFSIZE };
+	for (size_t i = 0; i < ARRAY_SIZE(chunks); ++i) {
+		f->reader = codec_gzip_reader(drip_memreader(
+			VBUF_DATA(f->compressed), VBUF_LEN(f->compressed),
+			chunks[i]));
+		T_CHECK(f->reader != NULL);
+		crc_bytes = 0;
+		for (size_t member = 0; member < members; ++member) {
+			unsigned char out[sizeof(payload)];
+			T_EXPECT(
+				stream_read_exact(f->reader, out, sizeof(out)));
+			T_EXPECT_MEMEQ(out, payload, sizeof(out));
+		}
+		T_EXPECT(stream_at_eof(f->reader));
+		/* FHCRC covers the fixed header, XLEN and extra data. */
+		const size_t expected =
+			members *
+			(sizeof(payload) + (hcrc ? 10 + 2 + length : 0));
+		T_EXPECT_EQ(crc_bytes, expected);
+		T_EXPECT_EQ(fixture_close(&f->reader), 0);
+	}
+}
+
+T_DECLARE_CASE(codec_gzip_extra_crc_is_conditional)
+{
+	struct codec_fixture *f = codec_fixture_new();
+	T_CLEANUP(codec_fixture_cleanup, f);
+	static const unsigned char payload[] = "extra metadata payload";
+	static const size_t lengths[] = { 0, 1, 65535 };
+	f->plain = gzip_make_member(payload, sizeof(payload));
+	T_CHECK(f->plain != NULL);
+	for (unsigned hcrc = 0; hcrc < 2; ++hcrc) {
+		for (size_t i = 0; i < ARRAY_SIZE(lengths); ++i) {
+			f->extra = gzip_with_extra_header(
+				f->plain, lengths[i], hcrc != 0);
+			T_CHECK(f->extra != NULL);
+			f->compressed = VBUF_NEW(2 * VBUF_LEN(f->extra));
+			T_CHECK(f->compressed != NULL);
+			for (size_t members = 1; members <= 2; ++members) {
+				VBUF_APPEND(
+					f->compressed, VBUF_DATA(f->extra),
+					VBUF_LEN(f->extra));
+				T_CHECK(!VBUF_HAS_OOM(f->compressed));
+				T_CALL_SUBCASE(
+					gzip_check_extra_crc, f, lengths[i],
+					hcrc != 0, members);
+			}
+			if (hcrc != 0) {
+				((unsigned char *)VBUF_DATA(
+					f->compressed))[12 + lengths[i]] ^= 1;
+				f->reader = codec_gzip_reader(drip_memreader(
+					VBUF_DATA(f->compressed),
+					VBUF_LEN(f->compressed), 1));
+				T_CHECK(f->reader != NULL);
+				unsigned char out;
+				size_t n = 1;
+				T_EXPECT(
+					io_stream_read(f->reader, &out, &n) !=
+					0);
+				T_EXPECT_EQ(n, 0U);
+				T_EXPECT(fixture_close(&f->reader) != 0);
+			}
+			VBUF_FREE(f->compressed);
+			VBUF_FREE(f->extra);
+		}
+	}
+	VBUF_FREE(f->plain);
+}
+
 T_DECLARE_SUBCASE(
 	gzip_check_text_headers, struct codec_fixture *f,
 	const struct vbuffer *g, const bool hcrc)
@@ -1624,11 +1770,12 @@ T_DECLARE_SUBCASE(
 		T_EXPECT(stream_read_exact(f->reader, out, sizeof(out)));
 		T_EXPECT(stream_at_eof(f->reader));
 		T_EXPECT_MEMEQ(out, payload, sizeof(out));
-		/* Ten fixed-header CRCs, at most two text fields per buffer,
-		 * and one payload CRC per buffer. */
+		/* The text fields and payload each contribute a span per
+		 * buffer they occupy. They share at most two boundary
+		 * buffers, and FHCRC adds one fixed-header call. */
 		const size_t buffers =
 			(VBUF_LEN(g) + chunks[i] - 1) / chunks[i];
-		T_EXPECT(crc_calls <= 12 + (hcrc ? 2 * buffers : buffers));
+		T_EXPECT(crc_calls <= buffers + (hcrc ? 3 : 0));
 		T_EXPECT_EQ(fixture_close(&f->reader), 0);
 	}
 }
@@ -1757,10 +1904,10 @@ T_DECLARE_CASE(codec_gzip_empty_fname_after_fextra)
 	const unsigned char xlen[2] = { (unsigned char)sizeof(extra), 0x00 };
 	VBUF_APPEND(f->compressed, xlen, sizeof(xlen));
 	VBUF_APPEND(f->compressed, extra, sizeof(extra));
-	static const unsigned char empty_name[] = { 0x00 }; /* empty FNAME */
+	static const unsigned char empty_name[] = { 0x00 }; /* Empty FNAME */
 	VBUF_APPEND(f->compressed, empty_name, sizeof(empty_name));
 	VBUF_APPEND(
-		f->compressed, p + 10, plen - 10); /* deflate body + trailer */
+		f->compressed, p + 10, plen - 10); /* Deflate body + trailer */
 	T_CHECK(!VBUF_HAS_OOM(f->compressed));
 	VBUF_FREE(f->plain);
 
@@ -1794,7 +1941,7 @@ T_DECLARE_CASE(codec_gzip_rejects_reserved_flag_bits)
 		f->compressed = gzip_make_member(src, N);
 		T_CHECK(f->compressed != NULL);
 		T_CHECK(VBUF_LEN(f->compressed) >= 10);
-		/* set one reserved FLG bit on the otherwise valid member */
+		/* Set one reserved FLG bit on the otherwise valid member */
 		((unsigned char *)VBUF_DATA(f->compressed))[3] |= reserved[k];
 
 		f->reader = codec_gzip_reader(io_memreader(
@@ -1831,7 +1978,7 @@ T_DECLARE_CASE(codec_zlib_flush_then_continue)
 	T_EXPECT(stream_write_all(f->writer, src, N / 2));
 	T_EXPECT_EQ(io_stream_flush(f->writer), 0);
 	T_CHECK(f->compressed != NULL);
-	/* the sync point makes everything written so far decodable */
+	/* The sync point makes everything written so far decodable */
 	{
 		f->reader = codec_zlib_reader(io_memreader(
 			VBUF_DATA(f->compressed), VBUF_LEN(f->compressed)));
@@ -1875,7 +2022,7 @@ T_DECLARE_CASE(codec_zlib_corrupt_input_fails)
 	T_EXPECT_EQ(fixture_close(&f->writer), 0);
 	T_CHECK(f->compressed != NULL && VBUF_LEN(f->compressed) >= 10);
 
-	/* corrupt the zlib header (byte 0 holds CMF) */
+	/* Corrupt the zlib header (byte 0 holds CMF) */
 	{
 		unsigned char *d = VBUF_DATA(f->compressed);
 		const unsigned char saved = d[0];
@@ -1888,7 +2035,7 @@ T_DECLARE_CASE(codec_zlib_corrupt_input_fails)
 		}
 		d[0] = saved;
 	}
-	/* truncated stream: only the first few bytes */
+	/* Truncated stream: only the first few bytes */
 	{
 		f->reader = codec_zlib_reader(
 			io_memreader(VBUF_DATA(f->compressed), 5));
@@ -1922,7 +2069,7 @@ T_DECLARE_CASE(codec_zlib_adler32_mismatch)
 	T_EXPECT_EQ(fixture_close(&f->writer), 0);
 	T_CHECK(f->compressed != NULL && VBUF_LEN(f->compressed) >= 6);
 
-	/* the adler-32 is the last 4 bytes; flip one so it no longer matches */
+	/* The adler-32 is the last 4 bytes; flip one so it no longer matches */
 	unsigned char *d = VBUF_DATA(f->compressed);
 	const size_t len = VBUF_LEN(f->compressed);
 	d[len - 1] ^= 0xffu;
@@ -1976,7 +2123,7 @@ T_DECLARE_CASE(codec_zlib_adler32_mismatch_surfaced_at_close)
 	d[len - 1] ^= 0xffu;
 	f->reader = codec_zlib_reader(io_memreader(d, len));
 	T_CHECK(f->reader != NULL);
-	/* read exactly the decompressed length, then close without a final read */
+	/* Read exactly the decompressed length, then close without a final read */
 	T_EXPECT(stream_read_exact(f->reader, out, N));
 	T_EXPECT(fixture_close(&f->reader) != 0);
 	VBUF_FREE(f->compressed);
@@ -2192,7 +2339,7 @@ T_DECLARE_CASE(codec_gzip_truncated_body_fails)
 	}
 	f->compressed = gzip_make_member(src, N);
 	T_CHECK(f->compressed != NULL);
-	/* incompressible data: the body must exceed one IO_BUFSIZE chunk so the
+	/* Incompressible data: the body must exceed one IO_BUFSIZE chunk so the
 	 * truncation lands mid-body */
 	T_CHECK(VBUF_LEN(f->compressed) > (size_t)IO_BUFSIZE);
 
@@ -2200,7 +2347,7 @@ T_DECLARE_CASE(codec_gzip_truncated_body_fails)
 		io_memreader(VBUF_DATA(f->compressed), IO_BUFSIZE));
 	T_CHECK(f->reader != NULL);
 	unsigned char out[N];
-	/* the truncated deflate stream cannot yield all N bytes */
+	/* The truncated deflate stream cannot yield all N bytes */
 	T_EXPECT(!stream_read_exact(f->reader, out, N));
 	(void)fixture_close(&f->reader);
 	VBUF_FREE(f->compressed);
@@ -2226,7 +2373,7 @@ T_DECLARE_CASE(codec_gzip_short_trailer_fails)
 	const size_t full = VBUF_LEN(f->compressed);
 	T_CHECK(full > 8);
 
-	/* drop 3 of the 8 trailer bytes: header and body intact, trailer short */
+	/* Drop 3 of the 8 trailer bytes: header and body intact, trailer short */
 	f->reader = codec_gzip_reader(
 		io_memreader(VBUF_DATA(f->compressed), full - 3));
 	T_CHECK(f->reader != NULL);
@@ -2240,7 +2387,7 @@ T_DECLARE_CASE(codec_gzip_short_trailer_fails)
 		}
 	}
 	const int cret = fixture_close(&f->reader);
-	/* the N body bytes decode; the short trailer surfaces as an error */
+	/* The N body bytes decode; the short trailer surfaces as an error */
 	T_EXPECT(rret != 0 || cret != 0);
 	VBUF_FREE(f->compressed);
 }
@@ -2339,9 +2486,9 @@ T_DECLARE_CASE(codec_lua_reader_rejects_unsupported_boms)
 		T_CHECK(f->reader != NULL);
 		unsigned char buf[32];
 		size_t n = sizeof(buf);
-		/* the BOM is rejected with an error, not served */
+		/* The BOM is rejected with an error, not served */
 		T_EXPECT(io_stream_read(f->reader, buf, &n) != 0);
-		/* the error is sticky on the next read */
+		/* The error is sticky on the next read */
 		n = sizeof(buf);
 		T_EXPECT(io_stream_read(f->reader, buf, &n) != 0);
 		(void)fixture_close(&f->reader);
@@ -2396,7 +2543,7 @@ T_DECLARE_CASE(codec_inflate_corrupt_and_truncated_fails)
 	T_EXPECT_EQ(fixture_close(&f->writer), 0);
 	T_CHECK(f->compressed != NULL && VBUF_LEN(f->compressed) >= 8);
 
-	/* corrupting a mid-stream byte must not decode back to the original */
+	/* Corrupting a mid-stream byte must not decode back to the original */
 	{
 		unsigned char *d = VBUF_DATA(f->compressed);
 		const size_t mid = VBUF_LEN(f->compressed) / 2;
@@ -2410,7 +2557,7 @@ T_DECLARE_CASE(codec_inflate_corrupt_and_truncated_fails)
 		T_EXPECT(!ok || memcmp(out, src, N) != 0);
 		d[mid] = saved;
 	}
-	/* a truncated stream must fail rather than yield a short body */
+	/* A truncated stream must fail rather than yield a short body */
 	{
 		f->reader = codec_inflate_reader(
 			io_memreader(VBUF_DATA(f->compressed), 4));
@@ -2438,13 +2585,13 @@ T_DECLARE_CASE(codec_gzip_finish_resumes_after_short_write)
 
 	f->compressed = VBUF_NEW(64);
 	T_CHECK(f->compressed != NULL);
-	/* ungated 10 lets the constructor's header write through; 1 byte per
+	/* Ungated 10 lets the constructor's header write through; 1 byte per
 	 * call thereafter forces the body/finish/trailer to drain a byte at a
 	 * time so the resumable paths are exercised end to end */
 	f->writer = codec_gzip_writer(choke_memwriter(&f->compressed, 10, 1));
 	T_CHECK(f->writer != NULL);
 
-	/* write the source, retrying on the -1 backpressure return */
+	/* Write the source, retrying on the -1 backpressure return */
 	size_t total = 0;
 	int guard = 0;
 	while (total < N && guard++ < 1000000) {
@@ -2455,7 +2602,7 @@ T_DECLARE_CASE(codec_gzip_finish_resumes_after_short_write)
 	}
 	T_EXPECT_EQ(total, (size_t)N);
 
-	/* flush finishes the member; retry until the resumable finish completes */
+	/* Flush finishes the member; retry until the resumable finish completes */
 	int ret;
 	guard = 0;
 	do {
@@ -2465,7 +2612,7 @@ T_DECLARE_CASE(codec_gzip_finish_resumes_after_short_write)
 	T_EXPECT_EQ(ret, 0);
 	T_EXPECT_EQ(fixture_close(&f->writer), 0);
 
-	/* the produced member must decode back to the source */
+	/* The produced member must decode back to the source */
 	f->reader = codec_gzip_reader(io_memreader(
 		VBUF_DATA(f->compressed), VBUF_LEN(f->compressed)));
 	T_CHECK(f->reader != NULL);
@@ -2473,6 +2620,143 @@ T_DECLARE_CASE(codec_gzip_finish_resumes_after_short_write)
 	T_EXPECT(stream_at_eof(f->reader));
 	T_EXPECT_EQ(fixture_close(&f->reader), 0);
 	T_EXPECT_MEMEQ(out, src, N);
+	VBUF_FREE(f->compressed);
+}
+
+T_DECLARE_CASE(codec_gzip_member_header_resumes_after_short_write_and_error)
+{
+	struct codec_fixture *f = codec_fixture_new();
+	T_CLEANUP(codec_fixture_cleanup, f);
+
+	static const unsigned char header[10] = {
+		0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff,
+	};
+	static const char first[] = "first member";
+	static const char second[] = "second member has a different payload";
+	char out[sizeof(first) + sizeof(second)];
+	enum { SENTINEL = -7 };
+
+	for (size_t prefix = 0; prefix < sizeof(header); ++prefix) {
+		f->compressed = VBUF_NEW(64);
+		T_CHECK(f->compressed != NULL);
+		struct io_stream *base =
+			choke_memwriter(&f->compressed, 10, SIZE_MAX);
+		T_CHECK(base != NULL);
+		struct choke_memwriter *m = (struct choke_memwriter *)base;
+		f->writer = codec_gzip_writer(base);
+		T_CHECK(f->writer != NULL);
+		T_EXPECT(stream_write_all(f->writer, first, sizeof(first)));
+		T_EXPECT_EQ(io_stream_flush(f->writer), 0);
+		const size_t boundary = VBUF_LEN(f->compressed);
+
+		/* A new member must consume no input until its header is whole. */
+		m->chunk = prefix;
+		size_t n = sizeof(second);
+		T_EXPECT_EQ(io_stream_write(f->writer, second, &n), -1);
+		T_EXPECT_EQ(n, (size_t)0);
+		T_EXPECT_EQ(VBUF_LEN(f->compressed), boundary + prefix);
+		T_EXPECT_MEMEQ(
+			(unsigned char *)VBUF_DATA(f->compressed) + boundary,
+			header, prefix);
+
+		m->err = SENTINEL;
+		n = sizeof(second);
+		T_EXPECT_EQ(
+			io_stream_write(f->writer, second, &n), (int)SENTINEL);
+		T_EXPECT_EQ(n, (size_t)0);
+		T_EXPECT_EQ(VBUF_LEN(f->compressed), boundary + prefix);
+
+		m->err = 0;
+		m->chunk = SIZE_MAX;
+		T_EXPECT(stream_write_all(f->writer, second, sizeof(second)));
+		T_EXPECT_EQ(fixture_close(&f->writer), 0);
+		T_EXPECT_MEMEQ(
+			(unsigned char *)VBUF_DATA(f->compressed) + boundary,
+			header, sizeof(header));
+
+		/* Validate each member's boundary and the complete concatenation. */
+		f->reader = codec_gzip_reader(
+			io_memreader(VBUF_DATA(f->compressed), boundary));
+		T_CHECK(f->reader != NULL);
+		T_EXPECT(stream_read_exact(f->reader, out, sizeof(first)));
+		T_EXPECT_MEMEQ(out, first, sizeof(first));
+		T_EXPECT(stream_at_eof(f->reader));
+		T_EXPECT_EQ(fixture_close(&f->reader), 0);
+
+		f->reader = codec_gzip_reader(io_memreader(
+			(unsigned char *)VBUF_DATA(f->compressed) + boundary,
+			VBUF_LEN(f->compressed) - boundary));
+		T_CHECK(f->reader != NULL);
+		T_EXPECT(stream_read_exact(f->reader, out, sizeof(second)));
+		T_EXPECT_MEMEQ(out, second, sizeof(second));
+		T_EXPECT(stream_at_eof(f->reader));
+		T_EXPECT_EQ(fixture_close(&f->reader), 0);
+
+		f->reader = codec_gzip_reader(io_memreader(
+			VBUF_DATA(f->compressed), VBUF_LEN(f->compressed)));
+		T_CHECK(f->reader != NULL);
+		T_EXPECT(stream_read_exact(f->reader, out, sizeof(out)));
+		T_EXPECT_MEMEQ(out, first, sizeof(first));
+		T_EXPECT_MEMEQ(out + sizeof(first), second, sizeof(second));
+		T_EXPECT(stream_at_eof(f->reader));
+		T_EXPECT_EQ(fixture_close(&f->reader), 0);
+		VBUF_FREE(f->compressed);
+	}
+}
+
+T_DECLARE_CASE(codec_gzip_flush_retries_only_failed_base_flush)
+{
+	struct codec_fixture *f = codec_fixture_new();
+	T_CLEANUP(codec_fixture_cleanup, f);
+
+	static const char first[] = "finished before the base flush";
+	static const char second[] = "a new member after recovery";
+	char out[sizeof(first) + sizeof(second)];
+	enum { SENTINEL = -7 };
+	f->compressed = VBUF_NEW(64);
+	T_CHECK(f->compressed != NULL);
+	struct io_stream *base = choke_memwriter(&f->compressed, 10, SIZE_MAX);
+	T_CHECK(base != NULL);
+	struct choke_memwriter *m = (struct choke_memwriter *)base;
+	f->writer = codec_gzip_writer(base);
+	T_CHECK(f->writer != NULL);
+	T_EXPECT(stream_write_all(f->writer, first, sizeof(first)));
+
+	m->flush_err = SENTINEL;
+	T_EXPECT_EQ(io_stream_flush(f->writer), (int)SENTINEL);
+	T_EXPECT_EQ(m->flush_calls, (size_t)1);
+	const size_t boundary = VBUF_LEN(f->compressed);
+	T_EXPECT_EQ(io_stream_flush(f->writer), (int)SENTINEL);
+	T_EXPECT_EQ(m->flush_calls, (size_t)2);
+	T_EXPECT_EQ(VBUF_LEN(f->compressed), boundary);
+
+	m->flush_err = 0;
+	T_EXPECT_EQ(io_stream_flush(f->writer), 0);
+	T_EXPECT_EQ(m->flush_calls, (size_t)3);
+	T_EXPECT_EQ(VBUF_LEN(f->compressed), boundary);
+	T_EXPECT_EQ(io_stream_flush(f->writer), 0);
+	T_EXPECT_EQ(m->flush_calls, (size_t)4);
+	T_EXPECT_EQ(VBUF_LEN(f->compressed), boundary);
+
+	/* The failed flush already emitted a complete, valid first member. */
+	f->reader = codec_gzip_reader(
+		io_memreader(VBUF_DATA(f->compressed), boundary));
+	T_CHECK(f->reader != NULL);
+	T_EXPECT(stream_read_exact(f->reader, out, sizeof(first)));
+	T_EXPECT_MEMEQ(out, first, sizeof(first));
+	T_EXPECT(stream_at_eof(f->reader));
+	T_EXPECT_EQ(fixture_close(&f->reader), 0);
+
+	T_EXPECT(stream_write_all(f->writer, second, sizeof(second)));
+	T_EXPECT_EQ(fixture_close(&f->writer), 0);
+	f->reader = codec_gzip_reader(io_memreader(
+		VBUF_DATA(f->compressed), VBUF_LEN(f->compressed)));
+	T_CHECK(f->reader != NULL);
+	T_EXPECT(stream_read_exact(f->reader, out, sizeof(out)));
+	T_EXPECT_MEMEQ(out, first, sizeof(first));
+	T_EXPECT_MEMEQ(out + sizeof(first), second, sizeof(second));
+	T_EXPECT(stream_at_eof(f->reader));
+	T_EXPECT_EQ(fixture_close(&f->reader), 0);
 	VBUF_FREE(f->compressed);
 }
 
@@ -2496,18 +2780,20 @@ T_DECLARE_CASE(codec_inflate_surfaces_base_error)
  * value for this test target) must abort with a decode error rather than
  * producing it all -- the decompression-bomb guard. A tiny compressed run of
  * zeros expands past the cap, and the streaming copy must fail before
- * delivering the whole payload. Exercised for both the zlib and gzip
- * streams. */
+ * delivering the whole payload. Further reads must retain the error without
+ * exposing rejected output or reading the base again. */
 T_DECLARE_CASE(codec_reader_aborts_decompression_bomb)
 {
 	struct codec_fixture *f = codec_fixture_new();
 	T_CLEANUP(codec_fixture_cleanup, f);
 
 	struct io_stream *(*const writers[])(struct io_stream *) = {
+		codec_deflate_writer,
 		codec_zlib_writer,
 		codec_gzip_writer,
 	};
 	struct io_stream *(*const readers[])(struct io_stream *) = {
+		codec_inflate_reader,
 		codec_zlib_reader,
 		codec_gzip_reader,
 	};
@@ -2524,25 +2810,43 @@ T_DECLARE_CASE(codec_reader_aborts_decompression_bomb)
 				f->writer, zeros, sizeof(zeros)));
 		}
 		T_EXPECT_EQ(fixture_close(&f->writer), 0);
-		/* the bomb is tiny on the wire */
+		/* The bomb is tiny on the wire */
 		T_EXPECT(VBUF_LEN(f->compressed) < target);
 
-		f->reader = readers[v](io_memreader(
-			VBUF_DATA(f->compressed), VBUF_LEN(f->compressed)));
+		struct io_stream *base = drip_memreader(
+			VBUF_DATA(f->compressed), VBUF_LEN(f->compressed),
+			IO_BUFSIZE);
+		T_CHECK(base != NULL);
+		struct drip_memstream *m = (struct drip_memstream *)base;
+		f->reader = readers[v](base);
 		T_CHECK(f->reader != NULL);
 		f->output_buffer = VBUF_NEW(IO_BUFSIZE);
 		T_CHECK(f->output_buffer != NULL);
 		f->sink = io_heapwriter(&f->output_buffer);
 		T_CHECK(f->sink != NULL);
 		unsigned char buf[IO_BUFSIZE];
-		/* the reader aborts once its cumulative output crosses the cap,
+		/* The reader aborts once its cumulative output crosses the cap,
 		 * so the copy fails and not all of `target` is delivered */
-		T_EXPECT(
-			io_stream_copy(f->sink, f->reader, buf, sizeof(buf)) !=
-			0);
+		const int err =
+			io_stream_copy(f->sink, f->reader, buf, sizeof(buf));
+		T_EXPECT(err != 0);
 		T_EXPECT(VBUF_LEN(f->output_buffer) < target);
+		const size_t reads = m->reads;
+		const size_t requests[] = { 0, 1, sizeof(buf) };
+		for (size_t retry = 0; retry < ARRAY_SIZE(requests); ++retry) {
+			const void *out;
+			size_t n = requests[retry];
+			T_EXPECT_EQ(
+				io_stream_direct_read(f->reader, &out, &n),
+				err);
+			T_EXPECT_EQ(n, 0);
+		}
+		size_t n = sizeof(buf);
+		T_EXPECT_EQ(io_stream_read(f->reader, buf, &n), err);
+		T_EXPECT_EQ(n, 0);
+		T_EXPECT_EQ(m->reads, reads);
 		(void)fixture_close(&f->sink);
-		(void)fixture_close(&f->reader);
+		T_EXPECT_EQ(fixture_close(&f->reader), err);
 		VBUF_FREE(f->output_buffer);
 		VBUF_FREE(f->compressed);
 	}
@@ -2678,7 +2982,7 @@ T_DECLARE_CASE(codec_deflate_writer_emits_final_block)
 			}
 			T_EXPECT_EQ(io_stream_flush(f->writer), 0);
 			T_CHECK(f->compressed != NULL);
-			/* the flushed prefix alone decodes to all input */
+			/* The flushed prefix alone decodes to all input */
 			{
 				f->reader =
 					deflate_variants[v].reader(io_memreader(
@@ -2863,7 +3167,7 @@ T_DECLARE_CASE(codec_gzip_drains_output_before_short_trailer)
 
 	enum { N = 32785 };
 	static const uint_least8_t zeros[N] = { 0 };
-	/* one spare byte so a read of everything also hits the error */
+	/* One spare byte so a read of everything also hits the error */
 	f->output = malloc(N + 1);
 	T_CHECK(f->output != NULL);
 
@@ -2875,7 +3179,7 @@ T_DECLARE_CASE(codec_gzip_drains_output_before_short_trailer)
 	T_EXPECT_EQ(fixture_close(&f->writer), 0);
 	T_CHECK(f->compressed != NULL && VBUF_LEN(f->compressed) > 8);
 
-	/* drop the 8-byte CRC-32/ISIZE trailer */
+	/* Drop the 8-byte CRC-32/ISIZE trailer */
 	f->reader = codec_gzip_reader(io_memreader(
 		VBUF_DATA(f->compressed), VBUF_LEN(f->compressed) - 8));
 	T_CHECK(f->reader != NULL);
@@ -2952,7 +3256,7 @@ T_DECLARE_CASE(codec_deflate_writer_resumes_after_short_write)
 			(void)fixture_close(&f->reader);
 		}
 
-		/* close cannot be retried: let the finish through whole */
+		/* Close cannot be retried: let the finish through whole */
 		((struct choke_memwriter *)base)->chunk = SIZE_MAX;
 		T_EXPECT_EQ(fixture_close(&f->writer), 0);
 
@@ -2991,7 +3295,7 @@ T_DECLARE_CASE(codec_deflate_writer_surfaces_base_error)
 		T_CHECK(base != NULL);
 		((struct choke_memwriter *)base)->err = SENTINEL;
 
-		/* write: a full block is emitted mid-write */
+		/* Write: a full block is emitted mid-write */
 		f->writer = deflate_variants[v].writer(base);
 		T_CHECK(f->writer != NULL);
 		size_t n = N;
@@ -3000,7 +3304,7 @@ T_DECLARE_CASE(codec_deflate_writer_surfaces_base_error)
 		T_EXPECT(n < (size_t)N);
 		T_EXPECT_EQ(fixture_close(&f->writer), (int)SENTINEL);
 
-		/* flush, then close, of a small buffered payload */
+		/* Flush, then close, of a small buffered payload */
 		base = choke_memwriter(&f->compressed, 0, 0);
 		T_CHECK(base != NULL);
 		((struct choke_memwriter *)base)->err = SENTINEL;
@@ -3068,6 +3372,8 @@ static const struct testing_suite suite[] = {
 	T_CASE(codec_gzip_optional_headers_across_refills),
 	T_CASE(codec_inflate_corrupt_and_truncated_fails),
 	T_CASE(codec_gzip_finish_resumes_after_short_write),
+	T_CASE(codec_gzip_member_header_resumes_after_short_write_and_error),
+	T_CASE(codec_gzip_flush_retries_only_failed_base_flush),
 	T_CASE(codec_inflate_surfaces_base_error),
 	T_CASE(codec_deflate_writer_emits_final_block),
 	T_CASE(codec_deflate_writer_close_emits_final_block),
@@ -3103,6 +3409,8 @@ static const struct testing_suite suite[] = {
 	T_CASE(codec_gzip_flush_empty),
 	T_CASE(codec_gzip_optional_headers),
 	T_CASE(codec_gzip_text_headers_use_buffered_spans),
+	T_CASE(codec_gzip_fixed_header_crc_is_batched),
+	T_CASE(codec_gzip_extra_crc_is_conditional),
 	T_CASE(codec_gzip_empty_fname_after_fextra),
 	T_CASE(codec_zlib_flush_then_continue),
 	T_CASE(codec_zlib_corrupt_input_fails),
