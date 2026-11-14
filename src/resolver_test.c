@@ -137,8 +137,7 @@ struct resolve_result {
 	bool ok;
 	int family;
 	uint_least16_t port;
-	/* the whole answer, so a case can assert what an unpinned query
-	 * carries beyond its first address */
+	/* Copy the bounded callback result before the query releases it. */
 	size_t num_addr;
 	union sockaddr_max addr[RESOLVE_MAX_ADDR];
 };
@@ -296,7 +295,7 @@ static void reset_timeout(void *data)
 }
 
 /* Log capture, for the cases that point the resolver at a fake nameserver so
- * the host name they log needs no real lookup. A stream sink, not the writer
+ * the hostname they log needs no real lookup. A stream sink, not the writer
  * sink the other suites install: only the terminal and stream sinks render a
  * struct slog_extra, and the query name is written there. */
 static struct {
@@ -504,7 +503,7 @@ T_DECLARE_CASE(resolve_cancel_suppresses_callback)
 	T_CHECK(query != NULL);
 	resolve_cancel(query);
 	resolve_cancel(query);
-	/* the completion event is still pending: cancelling only clears the
+	/* The completion event is still pending: canceling only clears the
 	 * callback. Assert it really is pending (so this cannot pass by
 	 * draining nothing), dispatch it, and assert it stayed suppressed. */
 	T_EXPECT(ev_pending_count(loop) > 0u);
@@ -512,7 +511,7 @@ T_DECLARE_CASE(resolve_cancel_suppresses_callback)
 	T_EXPECT(!result.called);
 	T_EXPECT_EQ(ev_pending_count(loop), 0u);
 
-	/* the lookup itself succeeded: the counters describe it, not whether
+	/* The lookup itself succeeded: the counters describe it, not whether
 	 * anyone was still waiting for the answer */
 	stats = resolver_stats(resolver);
 	T_EXPECT_EQ(stats->num_query, 1);
@@ -637,7 +636,7 @@ struct fake_dns {
 	struct in_addr addr[FAKE_DNS_MAX_ADDR];
 	size_t num_addr6;
 	struct in6_addr addr6[FAKE_DNS_MAX_ADDR];
-	/* stop watching after one answer, so a case can tell from the watcher
+	/* Stop watching after one answer, so a case can tell from the watcher
 	 * that the reply is on the wire */
 	bool once;
 };
@@ -654,7 +653,7 @@ static void fake_dns_cb(struct ev_loop *loop, ev_io *w, const int revents)
 	if (n < 12) {
 		return;
 	}
-	/* locate the end of the question (QNAME + QTYPE + QCLASS) */
+	/* Locate the end of the question (QNAME + QTYPE + QCLASS) */
 	size_t q = 12;
 	while (q < (size_t)n && buf[q] != 0) {
 		q += (size_t)buf[q] + 1;
@@ -678,14 +677,14 @@ static void fake_dns_cb(struct ev_loop *loop, ev_io *w, const int revents)
 
 	unsigned char resp[768];
 	size_t len = 0;
-	resp[0] = buf[0], resp[1] = buf[1]; /* echo transaction ID */
+	resp[0] = buf[0], resp[1] = buf[1]; /* Echo transaction ID */
 	resp[2] = 0x81, resp[3] = 0x80; /* QR=1, RD=1, RA=1, RCODE=0 */
 	resp[4] = 0x00, resp[5] = 0x01; /* QDCOUNT = 1 */
 	resp[6] = 0x00, resp[7] = (unsigned char)num_answer;
 	resp[8] = 0x00, resp[9] = 0x00; /* NSCOUNT = 0 */
 	resp[10] = 0x00, resp[11] = 0x00; /* ARCOUNT = 0 */
 	len = 12;
-	memcpy(resp + len, buf + 12, q - 12); /* echo the question */
+	memcpy(resp + len, buf + 12, q - 12); /* Echo the question */
 	len += q - 12;
 	for (size_t i = 0; i < num_answer; i++) {
 		/* answer: name pointer -> QTYPE IN, TTL 0, the address. The
@@ -878,14 +877,14 @@ T_DECLARE_CASE(resolve_socket_event_advances_active_deadline)
  */
 T_DECLARE_CASE(resolve_log_keeps_client_name_off_the_line)
 {
-	/* a newline that ends the line, plus a CR and a control byte */
+	/* A newline that ends the line, plus a CR and a control byte */
 	static const char hostile[] = "evil.example\nE forged\rentry\x01";
 	struct resolver_fixture *fixture = new_dns_resolver(_t_, true);
 	struct resolver *resolver = fixture->resolver;
 	struct resolve_result result = { 0 };
 
 	logcap_start(LOG_LEVEL_DEBUG);
-	/* start and cancel both log, and both are synchronous: no lookup has
+	/* Start and cancel both log, and both are synchronous: no lookup has
 	 * to complete for the lines under test to be written */
 	struct resolve_query *const q = resolve_do(
 		resolver,
@@ -900,9 +899,9 @@ T_DECLARE_CASE(resolve_log_keeps_client_name_off_the_line)
 
 	T_EXPECT(!logcap_toplevel_has("evil.example"));
 	T_EXPECT(!logcap_toplevel_has("forged"));
-	/* the name is still logged, just not as part of a line */
+	/* The name is still logged, just not as part of a line */
 	T_EXPECT(strstr(g_logcap.buf, "evil.example") != NULL);
-	/* and the bytes that would drive a terminal or a log parser are gone */
+	/* And the bytes that would drive a terminal or a log parser are gone */
 	T_EXPECT(memchr(g_logcap.buf, '\r', g_logcap.len) == NULL);
 	T_EXPECT(memchr(g_logcap.buf, '\x01', g_logcap.len) == NULL);
 }
@@ -928,7 +927,7 @@ T_DECLARE_CASE(resolve_log_keeps_an_ordinary_name_legible)
 
 	T_EXPECT(strstr(g_logcap.buf, "resolve `:': start pf=") != NULL);
 	T_EXPECT(strstr(g_logcap.buf, "resolve `:': cancel") != NULL);
-	/* rendered whole, on the extra's first line */
+	/* Rendered whole, on the extra's first line */
 	T_EXPECT(strstr(g_logcap.buf, "1 ok.example\n") != NULL);
 }
 
@@ -982,18 +981,16 @@ T_DECLARE_SUBCASE(
 /*
  * Regression: only the first address of an answer used to reach the caller, so
  * a name whose first address is unreachable failed outright with no second one
- * to fall back to. An unpinned query carries the whole answer now. A query
- * pinned to one family still answers with a single address, which is what
- * `-4' / `-6' has always meant: the operator naming the family to dial in, not
- * the one to start with.
+ * to fall back to. An unpinned query carries up to RESOLVE_MAX_ADDR addresses.
+ * Pinning the family restricts the result to its first usable address.
  */
-T_DECLARE_CASE(resolve_unpinned_query_carries_every_address)
+T_DECLARE_CASE(resolve_unpinned_query_keeps_fallback_addresses)
 {
 	struct resolver_fixture *fixture = new_dns_resolver(_t_, true);
 	struct ev_loop *loop = fixture->loop;
 	struct resolver *resolver = fixture->resolver;
 
-	/* two addresses for one name, the everyday shape of a CDN record set
+	/* Two addresses for one name, the everyday shape of a CDN record set
 	 * and of a dual-stack host alike */
 	struct fake_dns dns = { .num_addr = 2 };
 	dns.addr[0].s_addr = htonl(0x5DB8D822); /* 93.184.216.34 */
@@ -1005,7 +1002,7 @@ T_DECLARE_CASE(resolve_unpinned_query_carries_every_address)
 	T_CALL_SUBCASE(expect_resolve, loop, resolver, AF_UNSPEC, &unpinned);
 	T_EXPECT_EQ(unpinned.num_addr, 2);
 	if (unpinned.num_addr == 2) {
-		/* both addresses, each carrying the service's port; their
+		/* Both addresses, each carrying the service's port; their
 		 * order is the resolver's own and not asserted here */
 		T_EXPECT_EQ(unpinned.addr[0].sa.sa_family, AF_INET);
 		T_EXPECT_EQ(unpinned.addr[1].sa.sa_family, AF_INET);
@@ -1018,6 +1015,9 @@ T_DECLARE_CASE(resolve_unpinned_query_carries_every_address)
 	struct resolve_result pinned = { 0 };
 	T_CALL_SUBCASE(expect_resolve, loop, resolver, AF_INET, &pinned);
 	T_EXPECT_EQ(pinned.num_addr, 1);
+	T_EXPECT_EQ(
+		pinned.addr[0].in.sin_addr.s_addr,
+		unpinned.addr[0].in.sin_addr.s_addr);
 
 	ev_io_stop(loop, w_dns);
 }
@@ -1127,8 +1127,7 @@ T_DECLARE_SUBCASE(
  * families were interleaved. The resolver's own ordering (RFC 6724) groups the
  * families, so a name with that many records of the leading family never
  * contributed the other family at all. Both shapes are served, so the one whose
- * heavy family leads is covered whichever family this host prefers. A pinned
- * query still answers with one address of its family.
+ * heavy family leads is covered whichever family this host prefers.
  */
 T_DECLARE_CASE(resolve_unpinned_query_keeps_the_minority_family)
 {
@@ -1148,7 +1147,20 @@ T_DECLARE_CASE(resolve_unpinned_query_keeps_the_minority_family)
 		expect_minority_family, loop, resolver, &dns, 1,
 		FAKE_DNS_MAX_ADDR);
 
+	ev_io_stop(loop, w_dns);
+}
+
+/* These long single-family lookups let coverage distinguish collecting the
+ * first usable record from walking the entire answer before truncating it. */
+T_DECLARE_CASE(resolve_pinned_queries_keep_one_address)
+{
+	struct resolver_fixture *fixture = new_dns_resolver(_t_, true);
+	struct ev_loop *loop = fixture->loop;
+	struct resolver *resolver = fixture->resolver;
+	struct fake_dns dns;
 	fake_dns_serve(&dns, FAKE_DNS_MAX_ADDR, FAKE_DNS_MAX_ADDR);
+	ev_io *w_dns = fixture_dns_watcher(fixture, &dns);
+	ev_io_start(loop, w_dns);
 	struct resolve_result pinned4 = { 0 };
 	T_CALL_SUBCASE(expect_resolve, loop, resolver, AF_INET, &pinned4);
 	T_EXPECT_EQ(pinned4.num_addr, 1);
@@ -1185,7 +1197,7 @@ T_DECLARE_CASE(resolver_free_does_not_leak_inflight_query)
 			},
 			"test.invalid", "443", AF_INET) != NULL);
 
-	/* let the query reach the wire without ever answering it, then
+	/* Let the query reach the wire without ever answering it, then
 	 * destroy the resolver while it is still in flight */
 	ev_run(loop, EVRUN_NOWAIT);
 	fixture_free_resolver(fixture);
@@ -1198,11 +1210,10 @@ T_DECLARE_CASE(resolver_free_does_not_leak_inflight_query)
 }
 
 /*
- * #177: cancelling a query while its c-ares lookup is still on the wire, then
- * letting the answer arrive, must suppress the callback (addrinfo_cb ->
- * finish_defer -> finish_cb sees the cleared done_cb and frees the query). This
- * is distinct from cancelling a synchronously-completed query and from
- * destroying the resolver mid-flight.
+ * #177: cancel an unanswered c-ares query, then deliver its answer. The callback
+ * must remain suppressed: addrinfo_cb -> finish_defer -> finish_cb observes the
+ * cleared done_cb and frees the query. This covers cancellation during a lookup,
+ * separately from synchronous completion and resolver teardown.
  */
 T_DECLARE_CASE(resolve_cancel_inflight_suppresses_callback)
 {
@@ -1224,7 +1235,7 @@ T_DECLARE_CASE(resolve_cancel_inflight_suppresses_callback)
 		"test.invalid", "443", AF_INET);
 	T_CHECK(query != NULL);
 
-	/* cancel while the query is still on the wire (unanswered) */
+	/* Cancel while the query is still on the wire (unanswered) */
 	resolve_cancel(query);
 
 	/* pump (blocking, watchdog-bounded) until the fake server answers */
@@ -1238,14 +1249,14 @@ T_DECLARE_CASE(resolve_cancel_inflight_suppresses_callback)
 	}
 	ev_timer_stop(loop, &w_timeout);
 	/* fake_dns_cb stops itself once it has answered: the reply for the
-	 * cancelled query is now queued on the c-ares socket */
+	 * canceled query is now queued on the c-ares socket */
 	T_CHECK(!ev_is_active(w_dns));
 
 	/* Anchor the negative assertion on an observable event instead of a
-	 * fixed number of sweeps: a second, uncancelled query answered by the
+	 * fixed number of sweeps: a second, uncanceled query answered by the
 	 * same fake server. Its reply cannot even be sent before the loop runs
-	 * again, while the cancelled query's reply is already waiting, so
-	 * c-ares processes the cancelled query -- addrinfo_cb, finish_defer,
+	 * again, while the canceled query's reply is already waiting, so
+	 * c-ares processes the canceled query -- addrinfo_cb, finish_defer,
 	 * finish_cb -- strictly before the tracer's callback breaks the wait. */
 	ev_io_start(loop, w_dns);
 	struct resolve_result tracer = { 0 };
@@ -1259,7 +1270,7 @@ T_DECLARE_CASE(resolve_cancel_inflight_suppresses_callback)
 	T_EXPECT(wait_for_result(loop, &tracer));
 	T_EXPECT(tracer.ok);
 
-	/* the cancelled query's callback must never have fired, yet its
+	/* The canceled query's callback must never have fired, yet its
 	 * lookup succeeded and is counted as such */
 	T_EXPECT(!result.called);
 	const struct resolver_stats *const stats = resolver_stats(resolver);
@@ -1271,10 +1282,10 @@ T_DECLARE_CASE(resolve_cancel_inflight_suppresses_callback)
 
 /*
  * Regression: resolver_new() snapshots conf->nameserver at creation, before a
- * boot config could supply one. resolver_setnameserver() must re-apply a
- * nameserver provided only afterwards. The resolver is created with no
+ * boot config could supply one. resolver_setnameserver() must reapply a
+ * nameserver provided only afterward. The resolver is created with no
  * nameserver, the fake server is applied via resolver_setnameserver(), and the
- * lookup is then answered by it -- which happens only if the re-apply took
+ * lookup is then answered by it -- which happens only if the reapply took
  * effect (ares_set_servers_ports_csv replaces the server list).
  */
 T_DECLARE_CASE(resolver_setnameserver_applies_after_new)
@@ -1283,7 +1294,7 @@ T_DECLARE_CASE(resolver_setnameserver_applies_after_new)
 	struct resolver_fixture *fixture = new_dns_resolver(_t_, false);
 	struct ev_loop *loop = fixture->loop;
 	struct resolver *resolver = fixture->resolver;
-	/* the nameserver becomes known only now, e.g. from a boot config */
+	/* The nameserver becomes known only now, e.g. from a boot config */
 	struct config conf = { .nameserver = fixture->nameserver };
 	resolver_setnameserver(resolver, &conf);
 
@@ -1340,7 +1351,7 @@ T_DECLARE_CASE(resolver_failed_expectation_cleans_fixture)
 		} else {
 			T_RUN_CASE(
 				nested,
-				resolve_unpinned_query_carries_every_address);
+				resolve_unpinned_query_keeps_fallback_addresses);
 		}
 		T_EXPECT(!g_fail_wait);
 		T_EXPECT_EQ(nested.failed, (size_t)i + 2);
@@ -1354,7 +1365,7 @@ T_DECLARE_CASE(resolver_failed_expectation_cleans_fixture)
 		} else {
 			T_RUN_CASE(
 				nested,
-				resolve_unpinned_query_carries_every_address);
+				resolve_unpinned_query_keeps_fallback_addresses);
 		}
 		T_EXPECT_EQ(nested.passed, (size_t)i + 2);
 		T_EXPECT_EQ(g_fixtures_cleaned, cleaned + 2);
@@ -1425,9 +1436,10 @@ static const struct testing_suite suite[] = {
 	T_CASE(resolve_log_keeps_client_name_off_the_line),
 	T_CASE(resolve_log_keeps_an_ordinary_name_legible),
 	T_CASE(resolve_via_fake_nameserver),
-	T_CASE(resolve_unpinned_query_carries_every_address),
+	T_CASE(resolve_unpinned_query_keeps_fallback_addresses),
 	T_CASE(resolve_unpinned_query_interleaves_families),
 	T_CASE(resolve_unpinned_query_keeps_the_minority_family),
+	T_CASE(resolve_pinned_queries_keep_one_address),
 	T_CASE(resolver_free_does_not_leak_inflight_query),
 	T_CASE(resolve_cancel_inflight_suppresses_callback),
 	T_CASE(resolver_setnameserver_applies_after_new),

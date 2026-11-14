@@ -48,10 +48,10 @@ struct resolver *
 resolver_new(struct ev_loop *restrict loop, const struct config *restrict conf);
 
 /**
- * @brief Re-apply the configured nameserver to an existing resolver.
+ * @brief Reapply the configured nameserver to an existing resolver.
  *
  * resolver_new() snapshots conf->nameserver at creation, which happens before
- * a boot config is loaded; call this afterwards so a nameserver that appears
+ * a boot config is loaded; call this afterward so a nameserver that appears
  * only in the boot config still takes effect. No-op without c-ares, when async
  * resolution is unavailable, or when no nameserver is configured.
  *
@@ -79,9 +79,8 @@ void resolver_free(struct resolver *restrict r);
  * @brief Upper bound on the addresses one query answers with.
  *
  * A name commonly resolves to more than one address, and a caller that dials
- * only the first fails outright whenever that one is unreachable -- so the
- * whole answer is carried, capped here. The cap bounds the query's own storage
- * and, through it, how far a caller may fan out over one name.
+ * only the first fails whenever that address is unreachable. This cap bounds
+ * query storage and how many alternatives a caller can try.
  */
 #define RESOLVE_MAX_ADDR 4
 
@@ -112,10 +111,10 @@ struct resolve_cb {
  * @param name Hostname to resolve (may be NULL for localhost)
  * @param service Service name or port string (e.g. "80"); may be NULL
  * @param family AF_INET, AF_INET6, or AF_UNSPEC. A pinned family answers with
- *               at most one address; AF_UNSPEC answers with up to
- *               RESOLVE_MAX_ADDR of them, the families interleaved as RFC 8305
- *               4 prescribes so a caller walking the list alternates between
- *               them.
+ *               at most one address. AF_UNSPEC returns up to RESOLVE_MAX_ADDR
+ *               addresses, starting with the first usable address's family.
+ *               Families alternate while both have candidates, then the
+ *               remaining family supplies the tail in its original order.
  * @return Query handle (freed automatically after callback); NULL on OOM
  */
 struct resolve_query *resolve_do(
@@ -130,8 +129,8 @@ struct resolve_query *resolve_do(
  * memory is freed when resolution completes internally.
  *
  * The handle lives from resolve_do() until the callback is invoked or
- * resolver_free() runs; both free the query. Cancelling suppresses the
- * callback, so no observable event marks the handle's death afterwards --
+ * resolver_free() runs; both free the query. Canceling suppresses the
+ * callback, so no observable event marks the handle's death afterward --
  * drop it at the cancel. Repeated cancels while the handle is live are a
  * no-op.
  *

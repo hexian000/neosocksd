@@ -22,7 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #if WITH_CARES
-/* under strict POSIX feature macros, ares.h needs fd_set from sys/select.h */
+/* Under strict POSIX feature macros, ares.h needs fd_set from sys/select.h */
 #include <sys/select.h>
 
 #include <ares.h>
@@ -40,7 +40,7 @@ struct io_node {
 struct resolver {
 	struct ev_loop *loop;
 	struct resolver_stats stats;
-	/* queries whose deferred finish event has been fed to the loop but not
+	/* Queries whose deferred finish event has been fed to the loop but not
 	 * yet dispatched; drained by resolver_free() so a teardown before the
 	 * event fires neither leaks the query nor invokes its callback */
 	struct resolve_query *pending;
@@ -72,8 +72,8 @@ struct resolve_query {
 static void finish_defer(struct resolve_query *restrict q)
 {
 	struct resolver *restrict r = q->resolver;
-	/* the counters describe lookups, not callback deliveries: a lookup that
-	 * succeeded counts even if its caller has cancelled it since */
+	/* The counters describe lookups, not callback deliveries: a lookup that
+	 * succeeded counts even if its caller has canceled it since */
 	if (q->num_addr > 0) {
 		r->stats.num_success++;
 	}
@@ -130,7 +130,7 @@ finish_cb(struct ev_loop *restrict loop, ev_watcher *watcher, const int revents)
 		}
 	}
 
-	/* Check if query was cancelled */
+	/* Check if query was canceled */
 	if (q->done_cb.func == NULL) {
 		free(q);
 		return;
@@ -151,26 +151,28 @@ finish_cb(struct ev_loop *restrict loop, ev_watcher *watcher, const int revents)
  * contribute to the final list once the two are interleaved. */
 #define RESOLVE_WORK_ADDR ((size_t)RESOLVE_MAX_ADDR * 2)
 
-/* One answer being collected. The resolver's own ordering (RFC 6724) groups the
- * families, so the answer is walked until both are full rather than cut at a
- * total: a name with many records of the leading family must still contribute
- * the other family's to the list interleave_family() alternates. */
+/* Keep room for the other family even when a long unrestricted answer
+ * starts with many records of the same family. */
 struct addr_work {
 	union sockaddr_max addr[RESOLVE_WORK_ADDR];
 	size_t num;
 	size_t num_inet, num_inet6;
 };
 
-static bool addr_work_full(const struct addr_work *restrict w)
+static bool
+addr_work_full(const struct addr_work *restrict w, const size_t maxlen)
 {
+	if (maxlen == 1) {
+		return w->num != 0;
+	}
 	return w->num_inet >= RESOLVE_MAX_ADDR &&
 	       w->num_inet6 >= RESOLVE_MAX_ADDR;
 }
 
-/* How many addresses a query answers with. A pinned family answers with one,
- * exactly as it did before there was any fallback to a second address: `-4' /
- * `-6' is the operator saying which family to use, not which to start with.
- * Only an unpinned query carries the whole list. */
+/* Return the number of addresses to keep. A query restricted by `-4' or `-6'
+ * keeps one address from that family; these options select the family rather
+ * than a preferred starting family. An unrestricted query keeps up to
+ * RESOLVE_MAX_ADDR addresses. */
 static size_t query_maxaddr(const struct resolve_query *restrict q)
 {
 	return q->family == AF_UNSPEC ? RESOLVE_MAX_ADDR : 1;
@@ -214,22 +216,20 @@ static void addr_append(
 	w->num++;
 }
 
-/* Reorder one answer as RFC 8305 4 prescribes: each family keeps its own
- * order, but the two alternate, so a caller walking the list never spends two
- * hops in a row on a family this host may have no working route for. The
- * family that led the answer still leads the list -- that is where the
- * resolver's own ordering has already put the address most likely to work. */
+/* Start with the leading family from the resolver's ordering. Alternate
+ * families while both have candidates (RFC 8305 section 4), then append
+ * the rest in order. Relative order within each family is preserved. */
 static void
 interleave_family(union sockaddr_max *restrict addr, const size_t num)
 {
 	ASSERT(num <= RESOLVE_WORK_ADDR);
 	if (num < 3) {
-		/* fewer than three addresses already alternate */
+		/* Fewer than three addresses already have the required order. */
 		return;
 	}
 	const int preferred = addr[0].sa.sa_family;
 	union sockaddr_max out[RESOLVE_WORK_ADDR];
-	/* where each family's unconsumed addresses start */
+	/* Where each family's unconsumed addresses start */
 	size_t next[2] = { 0, 0 };
 	bool want_preferred = true;
 	size_t n = 0;
@@ -249,7 +249,7 @@ interleave_family(union sockaddr_max *restrict addr, const size_t num)
 			out[n++] = addr[i];
 			next[which] = i + 1;
 		}
-		/* an exhausted family leaves its turn to the other, which then
+		/* An exhausted family leaves its turn to the other, which then
 		 * supplies every remaining address */
 		want_preferred = !want_preferred;
 	}
@@ -307,7 +307,7 @@ socket_cb(struct ev_loop *restrict loop, ev_io *watcher, const int revents)
 
 	LOGV_F("io: [fd:%d] revents=0x%x", fd, revents);
 	ares_process_fd(r->channel, readable, writable);
-	/* re-evaluate the timeout after processing: a socket event may have
+	/* Re-evaluate the timeout after processing: a socket event may have
 	 * advanced or completed queries, changing the next deadline */
 	sched_update(loop, &r->w_timeout);
 }
@@ -373,7 +373,7 @@ static void sock_state_cb(
 		if (node == NULL || !ev_is_active(&node->watcher)) {
 			return;
 		}
-		/* decrement in its own statement: LOGV_F does not evaluate its
+		/* Decrement in its own statement: LOGV_F does not evaluate its
 		 * arguments below VERBOSE level, so a decrement inside the macro
 		 * argument would be skipped and the counter would drift */
 		r->num_socket--;
@@ -400,7 +400,7 @@ static void sock_state_cb(
 		ev_io_set(&node->watcher, fd, events);
 	}
 
-	/* count only an inactive->active transition; a pure interest change on
+	/* Count only an inactive->active transition; a pure interest change on
 	 * an already-active watcher must not re-increment the counter */
 	if (!was_active) {
 		r->num_socket++;
@@ -416,7 +416,7 @@ static size_t collect_addrinfo(
 {
 	struct addr_work work = { .num = 0 };
 	for (const struct ares_addrinfo_node *restrict it = node;
-	     it != NULL && !addr_work_full(&work); it = it->ai_next) {
+	     it != NULL && !addr_work_full(&work, maxlen); it = it->ai_next) {
 		addr_append(
 			&work, it->ai_family, it->ai_addr,
 			(size_t)it->ai_addrlen);
@@ -509,7 +509,7 @@ async_init(struct resolver *restrict r, const struct config *restrict conf)
 	options.sock_state_cb = sock_state_cb;
 	options.sock_state_cb_data = r;
 #ifdef ARES_OPT_QUERY_CACHE
-	/* every dial to a hostname queries the resolver, so ask for the cache
+	/* Every dial to a hostname queries the resolver, so ask for the cache
 	 * rather than inheriting whatever this c-ares defaults to */
 	options.qcache_max_ttl = RESOLVER_QCACHE_MAX_TTL;
 	optmask |= ARES_OPT_QUERY_CACHE;
@@ -585,7 +585,7 @@ void resolver_free(struct resolver *restrict r)
 #if WITH_CARES
 	if (r->async_enabled) {
 		ares_destroy(r->channel);
-		/* the async path arms w_timeout; stop it before the resolver
+		/* The async path arms w_timeout; stop it before the resolver
 		 * storage is freed, or a later ev_run would fire timeout_cb on
 		 * freed memory (ares_destroy stops the I/O watchers via
 		 * sock_state_cb, but nothing stops the timer) */
@@ -609,7 +609,7 @@ void resolver_free(struct resolver *restrict r)
 	free(r);
 }
 
-/* getaddrinfo() consults the resolver only for a real host name: a numeric
+/* getaddrinfo() consults the resolver only for a real hostname: a numeric
  * address is parsed locally. AI_ADDRCONFIG guards against a lookup answering
  * with a family this host has no address for, which is all it is good for --
  * anywhere else it only does harm, glibc not counting a loopback address as
@@ -625,11 +625,10 @@ static bool needs_resolver(const char *restrict name)
 	       inet_pton(AF_INET6, name, &in6) != 1;
 }
 
-/* Resolve synchronously, blocking the event loop: the fallback for a build
- * without c-ares. sa_resolve() answers with a single address, which is what a
- * caller needs the whole list to avoid, so getaddrinfo() is driven here
- * directly. The name is peer-supplied, so it stays out of the log lines the
- * same way RESOLVE_LOG_F keeps it out of the others. */
+/* Resolve synchronously when c-ares is unavailable, blocking the event loop.
+ * Call getaddrinfo() directly because sa_resolve() returns only one address
+ * and the caller needs the list for fallback. Keep the peer-supplied name out
+ * of log lines, as RESOLVE_LOG_F does elsewhere. */
 static size_t resolve_sync(
 	union sockaddr_max *restrict addr, const size_t maxlen,
 	const char *restrict name, const char *restrict service,
@@ -658,7 +657,7 @@ static size_t resolve_sync(
 	}
 	struct addr_work work = { .num = 0 };
 	for (const struct addrinfo *restrict it = result;
-	     it != NULL && !addr_work_full(&work); it = it->ai_next) {
+	     it != NULL && !addr_work_full(&work, maxlen); it = it->ai_next) {
 		addr_append(
 			&work, it->ai_family, it->ai_addr,
 			(size_t)it->ai_addrlen);
