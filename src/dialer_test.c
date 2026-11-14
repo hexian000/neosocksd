@@ -91,7 +91,7 @@ struct proxy_server {
 	 * how partial reads are accounted for. */
 	size_t response_chunk;
 	size_t response_off;
-	/* tunnel bytes sent in the same write as the response's last piece,
+	/* Tunnel bytes sent in the same write as the response's last piece,
 	 * as the destination's first bytes follow a 2xx (default none) */
 	const unsigned char *payload;
 	size_t payload_len;
@@ -114,6 +114,14 @@ static void dialer_finish_cb(struct ev_loop *loop, void *data, const int fd)
 	(void)loop;
 	result->called = true;
 	result->fd = fd;
+}
+
+/* Failure cases retain the value for their verdict and relinquish any socket
+ * an unexpected success handed to the callback. */
+static void dialer_rejection_cb(struct ev_loop *loop, void *data, int fd)
+{
+	dialer_finish_cb(loop, data, fd);
+	close_if_open(&fd);
 }
 
 static bool dialer_called_predicate(void *data)
@@ -179,7 +187,7 @@ static bool fd_set_nonblock(const int fd)
 	return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
-/* connect() test stub. The dialer sets the socket non-blocking, so
+/* connect() test stub. The dialer sets the socket nonblocking, so
  * a real connect() to a loopback listener always returns EINPROGRESS,
  * exercising only connect_sa()'s async EV_WRITE path. When g_force_sync_connect
  * is set, block to completion so connect() returns 0 with a ready socket,
@@ -243,11 +251,11 @@ void *test_malloc(const size_t size)
 int test_socket_set_cloexec(int fd);
 int test_socket_set_nonblock(int fd);
 
-/* no socket setup can fail this way, so a report of it can only have come from
+/* No socket setup can fail this way, so a report of it can only have come from
  * the global errno */
 enum { STALE_ERRNO = EDOM };
 
-/* one-shot failures; 0 lets the call through */
+/* One-shot failures; 0 lets the call through */
 static int g_cloexec_fail_errno;
 static int g_nonblock_fail_errno;
 
@@ -805,20 +813,22 @@ T_DECLARE_SUBCASE(expect_bad_address, const char *restrict s)
 T_DECLARE_CASE(dialaddr_parse_rejects_invalid_authority)
 {
 	static const char *const bad[] = {
-		/* bracketed, but not an IPv6 literal */
+		/* Bracketed, but not an IPv6 literal */
 		"[example.com]:80",
 		"[127.0.0.1]:80",
 		"[v1.fe80::1]:80",
 		/* RFC 6874 zone id: no IPv6 literal inet_pton() accepts */
 		"[fe80::1%25eth0]:80",
 		"[fe80::1%eth0]:80",
-		/* malformed brackets */
+		/* Malformed brackets */
 		"[]:80",
 		"[::1:80",
 		"[::1]x:80",
-		/* no host at all */
+		"host[:80",
+		"host]:80",
+		/* No host at all */
 		":80",
-		/* no port at all */
+		/* No port at all */
 		"[::1]",
 		"example.com",
 	};
@@ -826,7 +836,7 @@ T_DECLARE_CASE(dialaddr_parse_rejects_invalid_authority)
 		T_CALL_SUBCASE(expect_bad_address, bad[i]);
 	}
 
-	/* the bracketed forms that remain valid */
+	/* The bracketed forms that remain valid */
 	struct dialaddr addr = { 0 };
 	char buf[64];
 	T_EXPECT(dialaddr_parse(&addr, "[::1]:5353", 10));
@@ -842,7 +852,7 @@ T_DECLARE_CASE(dialaddr_parse_rejects_invalid_authority)
 /*
  * A name reaches dialaddr_parse() from a ruleset result and from an HTTP proxy
  * request-target, and is written back out into a CONNECT request-line and its
- * Host field, which RFC 9112 3 frames on the space and the CRLF. A host name
+ * Host field, which RFC 9112 3 frames on the space and the CRLF. A hostname
  * spells neither: RFC 1035 2.3.1 with RFC 1123 2.1 build one from ASCII
  * letters, digits and hyphens, and RFC 5891 5 dials a non-ASCII name as its
  * ASCII A-label.
@@ -850,13 +860,13 @@ T_DECLARE_CASE(dialaddr_parse_rejects_invalid_authority)
 T_DECLARE_CASE(dialaddr_parse_rejects_a_name_no_request_can_carry)
 {
 	static const char *const bad[] = {
-		/* what frames the request line and its fields */
+		/* What frames the request line and its fields */
 		"evil.example\r\nX-Injected yes:80",
 		"evil.example\r:80",
 		"evil.example\n:80",
 		"evil example:80",
 		"evil\texample:80",
-		/* the remaining bytes no request-target may spell */
+		/* The remaining bytes no request-target may spell */
 		"evil\x01.example:80",
 		"evil\x7f.example:80",
 		"evil\xc3\xa9.example:80",
@@ -865,7 +875,7 @@ T_DECLARE_CASE(dialaddr_parse_rejects_a_name_no_request_can_carry)
 		T_CALL_SUBCASE(expect_bad_address, bad[i]);
 	}
 
-	/* a printable name still parses, punycode and underscores included */
+	/* A printable name still parses, punycode and underscores included */
 	static const char *const good[] = {
 		"example.com:443",
 		"xn--fsqu00a.example:443",
@@ -882,7 +892,7 @@ T_DECLARE_CASE(dialaddr_parse_rejects_a_name_no_request_can_carry)
 }
 
 /*
- * The same invariant's other end. A host name is one or more labels and a label
+ * The same invariant's other end. A hostname is one or more labels and a label
  * one or more characters (RFC 1035 2.3.1, RFC 1123 2.1), so the empty string
  * names nothing: written into a CONNECT it leaves the request-target and the
  * Host field without the host RFC 9110 9.3.6 requires them to carry. No parse
@@ -907,16 +917,16 @@ T_DECLARE_CASE(dialaddr_parse_rejects_an_empty_name)
  * so `example.com:' parsed as port 0 -- and so did the `:0' a peer may spell
  * outright, which RFC 6335 6 reserves and no TCP connection reaches. An HTTP
  * proxy request-target is one of these addresses (RFC 9110 9.3.6), so both
- * were dialled instead of refused with 400.
+ * were dialed instead of refused with 400.
  */
 T_DECLARE_CASE(dialaddr_parse_requires_a_port_a_connection_reaches)
 {
 	static const char *const bad[] = {
-		/* an empty port subcomponent */
+		/* An empty port subcomponent */
 		"example.com:",
 		"127.0.0.1:",
 		"[::1]:",
-		/* the reserved port, spelled out */
+		/* The reserved port, spelled out */
 		"example.com:0",
 		"127.0.0.1:0",
 		"[::1]:0",
@@ -926,7 +936,7 @@ T_DECLARE_CASE(dialaddr_parse_requires_a_port_a_connection_reaches)
 		T_CALL_SUBCASE(expect_bad_address, bad[i]);
 	}
 
-	/* the lowest port a connection reaches still parses */
+	/* The lowest port a connection reaches still parses */
 	struct dialaddr addr = { 0 };
 	T_EXPECT(dialaddr_parse(&addr, "example.com:1", 13));
 	T_EXPECT_EQ(addr.port, UINT16_C(1));
@@ -971,7 +981,7 @@ T_DECLARE_CASE(format_max_length_domain_fits_buffers)
 	T_EXPECT(dialreq_format(pbuf, sizeof(pbuf), f->req) > 0);
 	const char *arrow = strstr(pbuf, "->");
 	T_CHECK(arrow != NULL);
-	/* the proxy URI portion is exactly PROXYREQ_STRLEN, not truncated */
+	/* The proxy URI portion is exactly PROXYREQ_STRLEN, not truncated */
 	T_EXPECT_EQ((size_t)(arrow - pbuf), PROXYREQ_STRLEN);
 	parser_request_clear(&f->req);
 }
@@ -992,6 +1002,8 @@ T_DECLARE_CASE(dialaddr_set_and_copy)
 	struct dialaddr copied = { 0 };
 	char buf[128];
 
+	T_EXPECT(!dialaddr_set(
+		&addr, (const struct sockaddr *)&in, sizeof(in) - 1));
 	T_EXPECT(dialaddr_set(&addr, (const struct sockaddr *)&in, sizeof(in)));
 	T_EXPECT_EQ(addr.type, ATYP_INET);
 	T_EXPECT_EQ(addr.port, UINT16_C(8080));
@@ -1064,14 +1076,14 @@ T_DECLARE_CASE(dialreq_parse_accepts_the_forward_placeholder)
 	T_EXPECT_STREQ(buf, "0.0.0.0:0");
 	parser_request_clear(&f->req);
 
-	/* the wildcard a missing address makes, spelled out */
+	/* The wildcard a missing address makes, spelled out */
 	f->req = dialreq_parse(NULL, NULL);
 	T_CHECK(f->req != NULL);
 	T_EXPECT(dialreq_format(buf, sizeof(buf), f->req) > 0);
 	T_EXPECT_STREQ(buf, "0.0.0.0:0");
 	parser_request_clear(&f->req);
 
-	/* the `-x' hops in front of it are still parsed */
+	/* The `-x' hops in front of it are still parsed */
 	f->req = dialreq_parse(CONF_FORWARD_ANY, "socks5://127.0.0.1:1080");
 	T_CHECK(f->req != NULL);
 	T_EXPECT_EQ(f->req->num_proxy, 1);
@@ -1079,7 +1091,7 @@ T_DECLARE_CASE(dialreq_parse_accepts_the_forward_placeholder)
 	T_EXPECT_STREQ(buf, "socks5://127.0.0.1:1080->0.0.0.0:0");
 	parser_request_clear(&f->req);
 
-	/* no address a peer supplies spells the placeholder */
+	/* No address a peer supplies spells the placeholder */
 	T_CALL_SUBCASE(expect_bad_address, CONF_FORWARD_ANY);
 	T_CALL_SUBCASE(expect_bad_address, ":0");
 	T_CALL_SUBCASE(expect_bad_address, ":80");
@@ -1135,7 +1147,7 @@ T_DECLARE_CASE(dialreq_parse_empty_proxy_port_is_the_scheme_default)
 	T_EXPECT_EQ(f->req->proxy[0].addr.port, UINT16_C(1080));
 	parser_request_clear(&f->req);
 
-	/* the bracketed authority splits its port the same way */
+	/* The bracketed authority splits its port the same way */
 	f->req = dialreq_parse("example.com:443", "socks5://[::1]:");
 	T_CHECK(f->req != NULL);
 	T_EXPECT_EQ(f->req->proxy[0].proto, PROTO_SOCKS5);
@@ -1204,9 +1216,10 @@ T_DECLARE_SUBCASE(expect_bad_proxy_uri, const char *restrict uri)
 T_DECLARE_CASE(dialreq_parse_rejects_ambiguous_proxy_authority)
 {
 	static const char *const uris[] = {
-		"socks5://::1",	 "socks5://::1:9999", "socks5://2001:db8::1",
-		"http://",	 "socks5://:1080",    "socks5://[]",
-		"socks5://[::1", "socks5://[::1]x",   "socks5://[::1]9999",
+		"socks5://::1",	 "socks5://::1:9999",	"socks5://2001:db8::1",
+		"http://",	 "socks5://:1080",	"socks5://[]",
+		"socks5://[::1", "socks5://[::1]x",	"socks5://[::1]9999",
+		"http://host[",	 "socks5://host]:1080",
 	};
 	for (size_t i = 0; i < ARRAY_SIZE(uris); i++) {
 		T_CALL_SUBCASE(expect_bad_proxy_uri, uris[i]);
@@ -1230,16 +1243,16 @@ T_DECLARE_CASE(dialreq_parse_rejects_bracketed_non_ipv6_proxy_authority)
 
 T_DECLARE_CASE(dialreq_parse_rejects_bad_proxy_uris)
 {
-	/* unknown scheme */
+	/* Unknown scheme */
 	T_CALL_SUBCASE(expect_bad_proxy_uri, "ftp://127.0.0.1:21");
-	/* missing scheme / unparseable */
+	/* Missing scheme / unparseable */
 	T_CALL_SUBCASE(expect_bad_proxy_uri, "127.0.0.1:1080");
-	/* the reserved port, which no default ever names (RFC 6335 6) */
+	/* The reserved port, which no default ever names (RFC 6335 6) */
 	T_CALL_SUBCASE(expect_bad_proxy_uri, "http://127.0.0.1:0");
 	T_CALL_SUBCASE(expect_bad_proxy_uri, "socks5://[::1]:0");
-	/* port out of range */
+	/* Port out of range */
 	T_CALL_SUBCASE(expect_bad_proxy_uri, "http://127.0.0.1:99999");
-	/* non-numeric port */
+	/* Non-numeric port */
 	T_CALL_SUBCASE(expect_bad_proxy_uri, "http://127.0.0.1:abc");
 }
 
@@ -1554,7 +1567,7 @@ T_DECLARE_CASE(dialreq_replace_keeps_old_on_failure)
 	T_CHECK(f->req != NULL);
 	struct dialreq *const original = f->req;
 
-	/* unknown scheme: dialreq_parse fails, so req must be left untouched */
+	/* Unknown scheme: dialreq_parse fails, so req must be left untouched */
 	T_EXPECT(!dialreq_replace(
 		&f->req, "example.com:443", "ftp://127.0.0.1:21"));
 	T_EXPECT_EQ(f->req, original);
@@ -1632,6 +1645,8 @@ T_DECLARE_CASE(direct_connect_reports_success)
 		0);
 	req = dialreq_parse(addr, NULL);
 	T_CHECK(req != NULL);
+	g_malloc_peak = 0;
+	g_malloc_track = true;
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
@@ -1643,6 +1658,7 @@ T_DECLARE_CASE(direct_connect_reports_success)
 	const bool completed = test_wait_until(
 		loop, dialer_called_predicate, &result, TEST_WAIT_SEC, NULL,
 		NULL);
+	g_malloc_track = false;
 	int accepted_fd = wait_for_accept(loop, listener_fd, TEST_WAIT_SEC);
 	int client_fd = result.fd;
 	const bool accepted = accepted_fd >= 0;
@@ -1655,6 +1671,8 @@ T_DECLARE_CASE(direct_connect_reports_success)
 	ev_loop_destroy(loop);
 	T_CHECK(close(listener_fd) == 0);
 
+	T_EXPECT(sizeof(d) < DIALER_RBUF_SIZE);
+	T_EXPECT_EQ(g_malloc_peak, 0);
 	T_EXPECT(completed);
 	T_EXPECT(result.called);
 	T_EXPECT(has_client_fd);
@@ -1734,7 +1752,7 @@ T_DECLARE_CASE(dialer_latency_samples_wrap_and_exclude_unsuccessful_dials)
 	dialer_do(&d, loop, req, &test_conf, NULL, &server);
 	dialer_cancel(&d, loop);
 	ev_run(loop, EVRUN_NOWAIT);
-	const bool cancelled = !result.called && d.err == DIALER_CANCELLED;
+	const bool canceled = !result.called && d.err == DIALER_CANCELLED;
 	dialreq_free(req);
 	ev_loop_destroy(loop);
 	close_if_open(&listener_fd);
@@ -1749,7 +1767,7 @@ T_DECLARE_CASE(dialer_latency_samples_wrap_and_exclude_unsuccessful_dials)
 	}
 	T_EXPECT(failed);
 	T_EXPECT(rejected);
-	T_EXPECT(cancelled);
+	T_EXPECT(canceled);
 	T_EXPECT_EQ(after_failure.num_connects, successful.num_connects);
 	T_EXPECT_MEMEQ(
 		after_failure.connect_ns, successful.connect_ns,
@@ -1776,7 +1794,7 @@ T_DECLARE_CASE(local_address_blocked_by_egress_policy)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -1816,7 +1834,7 @@ T_DECLARE_CASE(v4_mapped_local_address_blocked_by_egress_policy)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -1853,7 +1871,7 @@ T_DECLARE_CASE(v4_mapped_loopback_address_blocked_by_egress_policy)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -1894,7 +1912,7 @@ T_DECLARE_CASE(shared_cgnat_address_is_dialable_by_default)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -1910,7 +1928,7 @@ T_DECLARE_CASE(shared_cgnat_address_is_dialable_by_default)
 
 	T_EXPECT(completed);
 	T_EXPECT_EQ(result.fd, -1);
-	/* not blocked: it passed check_outbound_sa and reached the forced
+	/* Not blocked: it passed check_outbound_sa and reached the forced
 	 * connect() failure */
 	T_EXPECT_EQ(err, DIALER_ERR_CONNECT);
 }
@@ -1935,7 +1953,7 @@ T_DECLARE_CASE(connect_failure_reports_errno)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -1955,7 +1973,7 @@ T_DECLARE_CASE(connect_failure_reports_errno)
 	T_EXPECT_EQ(result.fd, -1);
 	T_EXPECT_EQ(err, DIALER_ERR_CONNECT);
 	T_EXPECT_EQ(syserr, ECONNREFUSED);
-	/* the errno was appended, so the scratch buffer was used */
+	/* The errno was appended, so the scratch buffer was used */
 	T_EXPECT_EQ(errstr, buf);
 	T_EXPECT(strstr(buf, "connection failed") == buf);
 }
@@ -1978,7 +1996,7 @@ T_DECLARE_SUBCASE(socket_setup_failure_case, int *const arm, const int want)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -1996,7 +2014,7 @@ T_DECLARE_SUBCASE(socket_setup_failure_case, int *const arm, const int want)
 	ev_loop_destroy(loop);
 
 	T_EXPECT(completed);
-	/* the armed failure was consumed, so the dial is what tripped it */
+	/* The armed failure was consumed, so the dial is what tripped it */
 	T_EXPECT_EQ(armed, 0);
 	T_EXPECT_EQ(result.fd, -1);
 	T_EXPECT_EQ(err, DIALER_ERR_SYSTEM);
@@ -2028,7 +2046,7 @@ T_DECLARE_CASE(reserved_address_blocked_by_egress_policy)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -2109,9 +2127,9 @@ T_DECLARE_CASE(http_connect_success_sends_expected_request)
 
 /* Where the peer's name sits in the request. */
 enum name_site {
-	/* the destination, as socks.c fills it from DST.ADDR */
+	/* The destination, as socks.c fills it from DST.ADDR */
 	NAME_AT_TARGET,
-	/* the hop a preceding HTTP proxy is told to CONNECT to */
+	/* The hop a preceding HTTP proxy is told to CONNECT to */
 	NAME_AT_HOP,
 };
 
@@ -2183,7 +2201,7 @@ T_DECLARE_SUBCASE(
 	ev_loop_destroy(loop);
 	close_if_open(&listener_fd);
 
-	/* the exact bytes the upstream proxy read, none being the verdict */
+	/* The exact bytes the upstream proxy read, none being the verdict */
 	if (server.request_len > 0) {
 		T_FATALF("the proxy received: %s", server.request);
 	}
@@ -2284,7 +2302,7 @@ T_DECLARE_SUBCASE(
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -2302,7 +2320,7 @@ T_DECLARE_SUBCASE(
 	T_EXPECT(completed);
 	T_EXPECT(!server.failed);
 	T_EXPECT(server.request_complete);
-	/* the exact bytes the first hop read */
+	/* The exact bytes the first hop read */
 	T_EXPECT_STREQ(server.request, expect_request);
 	T_EXPECT_EQ(result.fd, -1);
 	T_EXPECT_EQ(err, DIALER_ERR_PROXY_REJECT);
@@ -2395,7 +2413,7 @@ T_DECLARE_CASE(sync_connect_success_into_http_handshake)
  * Regression: a proxy reply delivered one byte at a time (as a slow/adversarial
  * upstream hop might) must still be parsed correctly. dialer_recv() peeks
  * (MSG_PEEK) rather than consumes, and re-peeking before the next consume
- * re-reads bytes already counted in rbuf.len; before the fix each re-peek
+ * rereads bytes already counted in rbuf.len; before the fix each re-peek
  * accumulated onto the previous length (triangular growth: len after k one-byte
  * fragments ~= k*(k+1)/2). That inflated length drives the SO_RCVLOWAT wakeup
  * target past the bytes the reply will ever contain -- so the dialer stalls
@@ -2555,7 +2573,7 @@ T_DECLARE_CASE(http_handshake_counts_consumed_bytes_once_and_excludes_payload)
  * Regression: when a CONNECT response's status line and header-block
  * terminator arrive in separate segments, consuming the status line drains the
  * socket queue, and recv_http_hdr() then asks consume_rcvbuf() for zero bytes.
- * That zero-length recv() fails with EAGAIN on a drained non-blocking socket,
+ * That zero-length recv() fails with EAGAIN on a drained nonblocking socket,
  * which was reported as DIALER_ERR_SYSTEM -- failing a dial whose reply was
  * merely incomplete. The split follows the dialer's own state, not timing.
  */
@@ -2563,7 +2581,7 @@ T_DECLARE_CASE(http_connect_split_response_reports_success)
 {
 	uint_fast16_t port = 0;
 	int listener_fd = make_listener(&port);
-	/* status line only; the terminating CRLF is written below */
+	/* Status line only; the terminating CRLF is written below */
 	struct proxy_server server = {
 		.listener_fd = listener_fd,
 		.peer_fd = -1,
@@ -2618,7 +2636,7 @@ T_DECLARE_CASE(http_connect_split_response_reports_success)
 	T_EXPECT_EQ(err, DIALER_OK);
 	T_EXPECT_EQ(syserr, 0);
 	T_EXPECT(has_client_fd);
-	/* an incomplete header block is not an outcome */
+	/* An incomplete header block is not an outcome */
 	T_EXPECT(!ended_on_status_line);
 }
 
@@ -2632,7 +2650,7 @@ T_DECLARE_CASE(http_connect_split_response_reports_success)
  */
 T_DECLARE_CASE(http_connect_success_with_large_response_headers)
 {
-	/* one header value long enough to push the whole response past the old
+	/* One header value long enough to push the whole response past the old
 	 * 1032-byte cap while staying within DIALER_RBUF_SIZE */
 	char filler[1500];
 	memset(filler, 'a', sizeof(filler) - 1);
@@ -2703,7 +2721,7 @@ T_DECLARE_CASE(http_connect_success_with_large_response_headers)
  */
 T_DECLARE_CASE(http_connect_success_with_fragmented_large_header_line)
 {
-	/* a single header line well over 4 KiB but within DIALER_RBUF_SIZE */
+	/* A single header line well over 4 KiB but within DIALER_RBUF_SIZE */
 	char filler[5000];
 	memset(filler, 'a', sizeof(filler) - 1);
 	filler[sizeof(filler) - 1] = '\0';
@@ -2721,7 +2739,7 @@ T_DECLARE_CASE(http_connect_success_with_fragmented_large_header_line)
 		.listener_fd = listener_fd,
 		.peer_fd = -1,
 		.response = response,
-		/* chunk the reply so the status line is consumed and a large
+		/* Chunk the reply so the status line is consumed and a large
 		 * partial header line remains peeked -- the livelock trigger */
 		.response_chunk = 4096,
 	};
@@ -2765,6 +2783,67 @@ T_DECLARE_CASE(http_connect_success_with_fragmented_large_header_line)
 	T_EXPECT_EQ(d.syserr, 0);
 }
 
+T_DECLARE_CASE(rejection_callback_closes_unexpected_fd)
+{
+	struct dialer_result result = { .fd = -1 };
+	const int fd = socket(AF_INET, SOCK_STREAM, 0);
+	T_CHECK(fd >= 0);
+	dialer_rejection_cb(NULL, &result, fd);
+	const bool closed = fcntl(fd, F_GETFD) < 0 && errno == EBADF;
+	if (!closed) {
+		T_CHECK(close(fd) == 0);
+	}
+
+	T_EXPECT(result.called);
+	T_EXPECT_EQ(result.fd, fd);
+	T_EXPECT(closed);
+}
+
+T_DECLARE_CASE(proxy_response_allocation_failure_closes_socket)
+{
+	uint_fast16_t port = 0;
+	int listener_fd = make_listener(&port);
+	struct ev_loop *loop = ev_loop_new(0);
+	struct dialer_result result = { .fd = -1 };
+	struct dialer d;
+	char proxy_uri[64];
+
+	T_CHECK(loop != NULL);
+	T_CHECK(snprintf(
+			proxy_uri, sizeof(proxy_uri), "http://127.0.0.1:%u",
+			(unsigned)port) > 0);
+	struct dialreq *const req = dialreq_parse("example.com:443", proxy_uri);
+	T_CHECK(req != NULL);
+	dialer_init(
+		&d,
+		&(struct dialer_cb){ .func = dialer_rejection_cb,
+				     .data = &result },
+		NULL, NULL);
+	g_force_sync_connect = true;
+	dialer_do(&d, loop, req, &test_conf, NULL, NULL);
+	g_force_sync_connect = false;
+	const int fd = d.w_attempt[0].fd;
+	T_CHECK(fd >= 0 && g_sync_connect_ret == 0);
+	g_malloc_fail_once = true;
+	ev_invoke(loop, &d.w_attempt[0], EV_WRITE);
+	const bool failed_alloc = !g_malloc_fail_once;
+	g_malloc_fail_once = false;
+	const bool closed = fcntl(fd, F_GETFD) < 0 && errno == EBADF;
+	const enum dialer_error err = d.err;
+	const int syserr = d.syserr;
+	dialer_cancel(&d, loop);
+	close_if_open(&listener_fd);
+	dialreq_free(req);
+	ev_loop_destroy(loop);
+
+	T_EXPECT(failed_alloc);
+	T_EXPECT(result.called);
+	T_EXPECT_EQ(result.fd, -1);
+	T_EXPECT_EQ(err, DIALER_ERR_SYSTEM);
+	T_EXPECT_EQ(syserr, ENOMEM);
+	T_EXPECT(closed);
+}
+
 T_DECLARE_CASE(http_connect_407_maps_to_proxy_auth)
 {
 	uint_fast16_t port = 0;
@@ -2790,7 +2869,7 @@ T_DECLARE_CASE(http_connect_407_maps_to_proxy_auth)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -2838,7 +2917,7 @@ T_DECLARE_CASE(http_connect_403_maps_to_proxy_reject)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -2886,7 +2965,7 @@ T_DECLARE_CASE(http_connect_502_maps_to_proxy_refused)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -2934,7 +3013,7 @@ T_DECLARE_CASE(http_connect_non_200_maps_to_proxy_proto)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -2998,6 +3077,7 @@ T_DECLARE_CASE(http_connect_malformed_header_maps_to_proxy_proto)
 		loop, dialer_called_predicate, &result,
 		proxy_server_wait_sec(&server), proxy_server_pump, &server);
 	const enum dialer_error err = d.err;
+	const bool has_client_fd = result.fd >= 0;
 	close_if_open(&result.fd);
 	close_if_open(&server.peer_fd);
 	dialer_cancel(&d, loop);
@@ -3008,8 +3088,8 @@ T_DECLARE_CASE(http_connect_malformed_header_maps_to_proxy_proto)
 	T_EXPECT(completed);
 	T_EXPECT(!server.failed);
 	T_EXPECT(server.response_sent);
-	/* the dial must fail, not report success with a dead connection */
-	T_EXPECT_EQ(result.fd, -1);
+	/* The dial must fail, not report success with a dead connection */
+	T_EXPECT(!has_client_fd);
 	T_EXPECT_EQ(err, DIALER_ERR_PROXY_PROTO);
 	T_EXPECT_EQ(d.syserr, 0);
 }
@@ -3041,7 +3121,7 @@ T_DECLARE_CASE(http_connect_unsupported_version_maps_to_proxy_proto)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -3181,14 +3261,14 @@ T_DECLARE_CASE(http_connect_interim_1xx_reports_success)
 		"HTTP/1.1 100 Continue\r\n\r\n"
 		"HTTP/1.1 200 Connection Established\r\nVia: 1.1 p\r\n\r\n",
 		0, DIALER_OK);
-	/* an interim response that arrives split across reads must not be
+	/* An interim response that arrives split across reads must not be
 	 * consumed until its header block is complete */
 	T_CALL_SUBCASE(
 		expect_http_dial,
 		"HTTP/1.1 100 Continue\r\nX-Hint: 1\r\n\r\n"
 		"HTTP/1.1 200 Connection Established\r\n\r\n",
 		1, DIALER_OK);
-	/* a 1xx followed by a failing final response still maps to that
+	/* A 1xx followed by a failing final response still maps to that
 	 * response, not to a protocol error */
 	T_CALL_SUBCASE(
 		expect_http_dial,
@@ -3213,7 +3293,7 @@ T_DECLARE_CASE(http_connect_invalid_status_code_maps_to_proxy_proto)
 	T_CALL_SUBCASE(
 		expect_http_dial, "HTTP/1.1 20 Nope\r\n\r\n", 0,
 		DIALER_ERR_PROXY_PROTO);
-	/* the neighbouring error classes the change left alone */
+	/* The neighboring error classes the change left alone */
 	T_CALL_SUBCASE(
 		expect_http_dial, "HTTP/1.1 403 Forbidden\r\n\r\n", 0,
 		DIALER_ERR_PROXY_REJECT);
@@ -3239,7 +3319,7 @@ T_DECLARE_CASE(http_connect_oversized_response_maps_to_proxy_proto)
 		response, sizeof(response),
 		"HTTP/1.1 200 Connection Established\r\nX-Long: ");
 	T_CHECK(n > 0 && (size_t)n < sizeof(response));
-	/* an unterminated header block: nothing completes it within the cap */
+	/* An unterminated header block: nothing completes it within the cap */
 	memset(response + n, 'a', sizeof(response) - 1 - (size_t)n);
 	response[sizeof(response) - 1] = '\0';
 	T_CHECK(strlen(response) > DIALER_RBUF_SIZE);
@@ -3349,7 +3429,7 @@ T_DECLARE_CASE(http_connect_leaves_tunnel_bytes_on_the_socket)
 		"HTTP/1.1 100 Continue\r\nX-Hint: 1\r\n\r\n"
 		"HTTP/1.1 200 Connection Established\r\nVia: 1.1 p\r\n\r\n",
 		64);
-	/* a peek returns whatever is queued, so the response and the payload
+	/* A peek returns whatever is queued, so the response and the payload
 	 * behind it together fill the receive buffer: that says nothing about
 	 * the header block's length, which ended long before */
 	T_CALL_SUBCASE(
@@ -3442,7 +3522,7 @@ struct socks4_raw_server {
 	bool response_sent;
 	bool failed;
 	uint_least8_t rsp_code;
-	/* tunnel bytes sent in the same write as the reply (default none) */
+	/* Tunnel bytes sent in the same write as the reply (default none) */
 	const unsigned char *payload;
 	size_t payload_len;
 };
@@ -3538,7 +3618,7 @@ T_DECLARE_CASE(socks4a_rejected_maps_to_proxy_refused)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -3589,7 +3669,7 @@ T_DECLARE_SUBCASE(
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -3629,7 +3709,7 @@ T_DECLARE_CASE(socks4a_identd_failures_map_to_reject_and_auth)
 	T_CALL_SUBCASE(
 		expect_socks4a_failure, SOCKS4RSP_IDENTMISMATCH,
 		DIALER_ERR_PROXY_AUTH);
-	/* the neighbouring codes keep their existing classification */
+	/* The neighboring codes keep their existing classification */
 	T_CALL_SUBCASE(
 		expect_socks4a_failure, UINT8_C(91), DIALER_ERR_PROXY_REFUSED);
 	T_CALL_SUBCASE(
@@ -3836,7 +3916,7 @@ T_DECLARE_CASE(socks4a_ipv6_target_encodes_hostname)
 		socks4_raw_pump, &server);
 	int client_fd = result.fd;
 	const enum dialer_error err = d.err;
-	/* no proxy userid, so the hostname starts right after the empty userid
+	/* No proxy userid, so the hostname starts right after the empty userid
 	 * NUL that follows the 8-byte header */
 	const bool host_encoded =
 		server.request_complete &&
@@ -3874,18 +3954,18 @@ struct socks5_raw_server {
 	bool response_sent;
 	bool failed;
 	uint_least8_t rsp_code;
-	/* reply with a domain-form BND.ADDR instead of the default IPv4 one */
+	/* Reply with a domain-form BND.ADDR instead of the default IPv4 one */
 	bool bnd_domain;
-	/* auth method offered in the negotiation reply (default 0 == NOAUTH) */
+	/* Auth method offered in the negotiation reply (default 0 == NOAUTH) */
 	uint_least8_t auth_method;
-	/* additional handshakes to service on the same connection after the
+	/* Additional handshakes to service on the same connection after the
 	 * first, for a tunnelled multi-hop proxy chain (default 0) */
 	int extra_hops;
-	/* the CONNECT request (from the ATYP byte through the port) captured for
+	/* The CONNECT request (from the ATYP byte through the port) captured for
 	 * the test to assert the encoded request target */
 	unsigned char req_target[260];
 	size_t req_target_len;
-	/* tunnel bytes sent in the same write as the final CONNECT reply
+	/* Tunnel bytes sent in the same write as the final CONNECT reply
 	 * (default none) */
 	const unsigned char *payload;
 	size_t payload_len;
@@ -3955,7 +4035,7 @@ static bool socks5_raw_pump(void *data)
 		if (s->buf_len < up_len) {
 			return true;
 		}
-		/* reply version 0x01, status 0x00 (success) */
+		/* Reply version 0x01, status 0x00 (success) */
 		const unsigned char up_rsp[2] = { 0x01, 0x00 };
 		if (!write_all(s->peer_fd, up_rsp, sizeof(up_rsp))) {
 			s->failed = true;
@@ -3990,7 +4070,7 @@ static bool socks5_raw_pump(void *data)
 		if (s->buf_len < req_len) {
 			return true;
 		}
-		/* capture the request target (ATYP..port) for assertion */
+		/* Capture the request target (ATYP..port) for assertion */
 		s->req_target_len = addr_len + 1 + sizeof(in_port_t);
 		if (s->req_target_len <= sizeof(s->req_target)) {
 			memcpy(s->req_target, s->buf + 3, s->req_target_len);
@@ -4024,7 +4104,7 @@ static bool socks5_raw_pump(void *data)
 		memmove(s->buf, s->buf + req_len, s->buf_len);
 		s->response_sent = true;
 		if (s->extra_hops > 0) {
-			/* the dialer tunnels the next hop's SOCKS5 handshake
+			/* The dialer tunnels the next hop's SOCKS5 handshake
 			 * over this same connection; negotiate again */
 			s->extra_hops--;
 			s->phase = SOCKS5_PHASE_AUTH;
@@ -4059,7 +4139,7 @@ T_DECLARE_CASE(socks5_noallowed_maps_to_proxy_reject)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -4415,7 +4495,7 @@ T_DECLARE_SUBCASE(
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -4466,7 +4546,7 @@ T_DECLARE_CASE(socks5_chain_two_hops_success)
 	char proxy_uri[128];
 
 	T_CHECK(loop != NULL);
-	/* first hop is the mock; the second hop address is never really dialed
+	/* First hop is the mock; the second hop address is never really dialed
 	 * (the mock replies SUCCEEDED for it), it only drives a second
 	 * handshake over the same connection */
 	T_CHECK(snprintf(
@@ -4579,7 +4659,7 @@ T_DECLARE_CASE(socks5_unoffered_userpass_maps_to_proxy_proto)
 	char proxy_uri[64];
 
 	T_CHECK(loop != NULL);
-	/* no userinfo -> proxy->username == NULL -> only NOAUTH offered */
+	/* No userinfo -> proxy->username == NULL -> only NOAUTH offered */
 	T_CHECK(snprintf(
 			proxy_uri, sizeof(proxy_uri), "socks5://127.0.0.1:%u",
 			(unsigned)port) > 0);
@@ -4588,7 +4668,7 @@ T_DECLARE_CASE(socks5_unoffered_userpass_maps_to_proxy_proto)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -4636,7 +4716,7 @@ T_DECLARE_CASE(socks5_no_acceptable_method_maps_to_proxy_auth)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -4696,7 +4776,7 @@ static bool scripted_peer_pump(void *data)
 		return true;
 	}
 	const struct peer_step *const step = &s->steps[s->step];
-	/* read no further than this step's request: the dialer sends the next
+	/* Read no further than this step's request: the dialer sends the next
 	 * one only once it has read this reply */
 	if (s->buf_len < step->request_len) {
 		const ssize_t n = recv_nowait(
@@ -4801,7 +4881,7 @@ T_DECLARE_SUBCASE(
 
 	if (peer.step < num_steps &&
 	    peer.buf_len == steps[peer.step].request_len) {
-		/* the dialer sent something other than the expected request */
+		/* The dialer sent something other than the expected request */
 		T_EXPECT_MEMEQ(
 			peer.buf, steps[peer.step].request,
 			steps[peer.step].request_len);
@@ -4931,7 +5011,7 @@ T_DECLARE_CASE(socks5_reply_failures_map_to_dialer_errors)
 		{ { SOCKS5, SOCKS5RSP_HOSTUNREACH, 0, SOCKS5ADDR_IPV4, 0, 0, 0,
 		    0, 0, 0 },
 		  DIALER_ERR_PROXY_PROTO },
-		/* past the last code RFC 1928 6 defines */
+		/* Past the last code RFC 1928 6 defines */
 		{ { SOCKS5, 0x09, 0, SOCKS5ADDR_IPV4, 0, 0, 0, 0, 0, 0 },
 		  DIALER_ERR_PROXY_PROTO },
 		{ { SOCKS5, 0xff, 0, SOCKS5ADDR_IPV4, 0, 0, 0, 0, 0, 0 },
@@ -4966,7 +5046,7 @@ T_DECLARE_CASE(socks5_method_selection_errors_map_to_proxy_proto)
 	static const unsigned char replies[][2] = {
 		{ 0x04, SOCKS5AUTH_NOAUTH }, /* VER */
 		{ SOCKS5, 0x01 }, /* GSSAPI, never offered */
-		{ SOCKS5, 0x80 }, /* a private method, never offered */
+		{ SOCKS5, 0x80 }, /* A private method, never offered */
 	};
 	for (size_t i = 0; i < ARRAY_SIZE(replies); i++) {
 		const struct peer_step steps[] = {
@@ -5033,7 +5113,7 @@ T_DECLARE_CASE(socks5_redial_after_success_resets_state)
 		},
 		NULL, NULL);
 
-	/* first dial */
+	/* First dial */
 	dialer_do(&d, loop, req, &test_conf, NULL, NULL);
 	const bool completed1 = test_wait_until(
 		loop, dialer_called_predicate, &result, TEST_WAIT_SEC,
@@ -5045,13 +5125,13 @@ T_DECLARE_CASE(socks5_redial_after_success_resets_state)
 	dialer_cancel(&d, loop);
 	close_if_open(&client_fd1);
 
-	/* reset the mock to service a fresh connection for the second dial */
+	/* Reset the mock to service a fresh connection for the second dial */
 	close_if_open(&server.peer_fd);
 	server.phase = SOCKS5_PHASE_AUTH;
 	server.buf_len = 0;
 	server.response_sent = false;
 
-	/* second dial reuses the completed dialer without dialer_init() */
+	/* Second dial reuses the completed dialer without dialer_init() */
 	result.called = false;
 	result.fd = -1;
 	dialer_do(&d, loop, req, &test_conf, NULL, NULL);
@@ -5084,7 +5164,7 @@ T_DECLARE_CASE(socks5_redial_after_success_resets_state)
 struct eof_server {
 	int listener_fd;
 	int peer_fd;
-	/* bytes to send before the half-close; NULL sends nothing */
+	/* Bytes to send before the half-close; NULL sends nothing */
 	const unsigned char *reply;
 	size_t reply_len;
 	bool eof_sent;
@@ -5122,7 +5202,7 @@ static bool eof_server_pump(void *data)
 		s->failed = true;
 		return false;
 	}
-	/* half-close only: the dialer's next recv() reports the EOF, and an
+	/* Half-close only: the dialer's next recv() reports the EOF, and an
 	 * unread request left in the queue cannot turn it into a reset */
 	if (shutdown(s->peer_fd, SHUT_WR) != 0) {
 		s->failed = true;
@@ -5253,7 +5333,7 @@ static bool socks5_greeting_received(void *data)
  * between DIALER_STATE_CONNECT and DIALER_STATE_HANDSHAKE1 by scheduling alone.
  * Wait on an observed condition -- the mock has read the method-selection
  * request, which the dialer sends only after connect() completed -- and pin the
- * state before cancelling.
+ * state before canceling.
  */
 T_DECLARE_CASE(dialer_cancel_stops_in_flight_dial)
 {
@@ -5273,14 +5353,14 @@ T_DECLARE_CASE(dialer_cancel_stops_in_flight_dial)
 	T_CHECK(snprintf(
 			proxy_uri, sizeof(proxy_uri), "socks5://127.0.0.1:%u",
 			(unsigned)port) > 0);
-	/* the greeting is never answered, so the handshake cannot complete and
+	/* The greeting is never answered, so the handshake cannot complete and
 	 * the dialer stays in flight until we cancel it */
 	req = dialreq_parse("example.com:443", proxy_uri);
 	T_CHECK(req != NULL);
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -5295,7 +5375,7 @@ T_DECLARE_CASE(dialer_cancel_stops_in_flight_dial)
 	dialer_cancel(&d, loop);
 	const enum dialer_error err = d.err;
 	const enum dialer_state state_after = d.state;
-	/* the socket the dial had open was closed, not leaked */
+	/* The socket the dial had open was closed, not leaked */
 	const bool fd_closed = fcntl(dialed_fd, F_GETFD) < 0 && errno == EBADF;
 
 	close_if_open(&server.peer_fd);
@@ -5332,11 +5412,11 @@ static bool flag_predicate(void *data)
 
 /*
  * dialer_cancel() while the name is still being resolved must drop the query:
- * the resolver answers later, and its answer must not reach the cancelled
- * dialer. Both back ends defer a query's completion to the loop, so the dial
+ * the resolver answers later, and its answer must not reach the canceled
+ * dialer. Both backends defer a query's completion to the loop, so the dial
  * is in DIALER_STATE_RESOLVE as dialer_do() returns and its answer is not yet
  * delivered. A second query started after the cancel is the canary: once its
- * answer is in, the loop has delivered the cancelled one's too -- had it
+ * answer is in, the loop has delivered the canceled one's too -- had it
  * reached the dialer, the dial would have moved on to connecting.
  */
 T_DECLARE_CASE(dialer_cancel_during_resolve_drops_the_query)
@@ -5361,7 +5441,7 @@ T_DECLARE_CASE(dialer_cancel_during_resolve_drops_the_query)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -5396,7 +5476,7 @@ T_DECLARE_CASE(dialer_cancel_during_resolve_drops_the_query)
 	T_EXPECT_EQ(state, DIALER_STATE_RESOLVE);
 	T_EXPECT(has_query);
 	T_EXPECT(resolved);
-	/* the cancelled query's answer never reached the dialer */
+	/* The canceled query's answer never reached the dialer */
 	T_EXPECT(!result.called);
 	T_EXPECT_EQ(result.fd, -1);
 	T_EXPECT_EQ(state_final, DIALER_STATE_DONE);
@@ -5404,6 +5484,61 @@ T_DECLARE_CASE(dialer_cancel_during_resolve_drops_the_query)
 	T_EXPECT_EQ(err, DIALER_CANCELLED);
 	T_EXPECT_EQ(state_after, DIALER_STATE_DONE);
 	T_EXPECT(query_dropped);
+}
+
+/* Caller-owned resources must outlive assertion-bearing dial subcases. */
+struct async_fixture {
+	struct dialreq *req;
+	struct resolver *resolver;
+	struct ev_loop *loop;
+	ev_io w_dns;
+	int fds[3];
+};
+
+struct async_cleanup_counts {
+	size_t requests;
+	size_t resolvers;
+	size_t loops;
+	size_t watchers;
+	size_t descriptors;
+};
+
+static struct async_cleanup_counts g_async_cleaned;
+
+static struct async_fixture *async_fixture_new(void)
+{
+	struct async_fixture *const f = malloc(sizeof(*f));
+	T_CHECK(f != NULL);
+	*f = (struct async_fixture){ .fds = { -1, -1, -1 } };
+	return f;
+}
+
+static void async_fixture_cleanup(void *data)
+{
+	struct async_fixture *const f = data;
+	if (f->req != NULL) {
+		dialreq_free(f->req);
+		g_async_cleaned.requests++;
+	}
+	if (f->resolver != NULL) {
+		resolver_free(f->resolver);
+		g_async_cleaned.resolvers++;
+	}
+	if (f->loop != NULL) {
+		if (ev_is_active(&f->w_dns)) {
+			ev_io_stop(f->loop, &f->w_dns);
+			g_async_cleaned.watchers++;
+		}
+		ev_loop_destroy(f->loop);
+		g_async_cleaned.loops++;
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(f->fds); i++) {
+		if (f->fds[i] >= 0) {
+			close_if_open(&f->fds[i]);
+			g_async_cleaned.descriptors++;
+		}
+	}
+	free(f);
 }
 
 /* Start a dial that dialer_do() already knows has failed -- its finish is fed
@@ -5433,12 +5568,14 @@ T_DECLARE_SUBCASE(
 	(void)ev_run(loop, EVRUN_NOWAIT);
 	const enum dialer_error err = d.err;
 	const enum dialer_state state = d.state;
+	const bool has_client_fd = result.fd >= 0;
+	close_if_open(&result.fd);
 	ev_loop_destroy(loop);
 
 	T_EXPECT(fed);
 	T_EXPECT(withdrawn);
 	T_EXPECT(!result.called);
-	T_EXPECT_EQ(result.fd, -1);
+	T_EXPECT(!has_client_fd);
 	T_EXPECT_EQ(err, DIALER_CANCELLED);
 	T_EXPECT_EQ(state, DIALER_STATE_DONE);
 }
@@ -5447,19 +5584,20 @@ T_DECLARE_SUBCASE(
  * refusing the address, and connect_start() finding no address to try. */
 T_DECLARE_CASE(dialer_cancel_withdraws_a_fed_finish)
 {
-	struct dialreq *const req = dialreq_parse("127.0.0.1:9", NULL);
-	T_CHECK(req != NULL);
+	struct async_fixture *const f = async_fixture_new();
+	T_CLEANUP(async_fixture_cleanup, f);
+	f->req = dialreq_parse("127.0.0.1:9", NULL);
+	T_CHECK(f->req != NULL);
 
-	/* the loopback address, barred by the egress policy */
+	/* The loopback address, barred by the egress policy */
 	struct config conf = test_conf;
 	conf.block_loopback = true;
-	T_CALL_SUBCASE(expect_cancel_withdraws_the_fed_finish, &conf, req);
+	T_CALL_SUBCASE(expect_cancel_withdraws_the_fed_finish, &conf, f->req);
 
-	/* port 0, refused as no address a connection reaches */
-	req->addr.port = 0;
-	T_CALL_SUBCASE(expect_cancel_withdraws_the_fed_finish, &test_conf, req);
-
-	dialreq_free(req);
+	/* Port 0, refused as no address a connection reaches */
+	f->req->addr.port = 0;
+	T_CALL_SUBCASE(
+		expect_cancel_withdraws_the_fed_finish, &test_conf, f->req);
 }
 
 T_DECLARE_CASE(direct_connect_ipv6_reports_success)
@@ -5532,7 +5670,8 @@ T_DECLARE_SUBCASE(
 	const bool has_client_fd = client_fd >= 0;
 	const enum dialer_error err = d.err;
 	const int syserr = d.syserr;
-	int accepted_fd = wait_for_accept(loop, final_fd, TEST_WAIT_SEC);
+	int accepted_fd =
+		completed ? wait_for_accept(loop, final_fd, TEST_WAIT_SEC) : -1;
 	const bool has_accepted = accepted_fd >= 0;
 	dialer_cancel(&d, loop);
 	close_if_open(&accepted_fd);
@@ -5547,29 +5686,26 @@ T_DECLARE_SUBCASE(
 
 T_DECLARE_CASE(direct_connect_domain_resolves_and_succeeds)
 {
+	struct async_fixture *const f = async_fixture_new();
+	T_CLEANUP(async_fixture_cleanup, f);
 	struct config conf = test_conf;
 	uint_fast16_t final_port;
-	int final_fd = make_listener(&final_port);
-	struct ev_loop *loop = ev_loop_new(0);
-	struct resolver *resolver;
-	struct dialreq *req;
+	f->fds[0] = make_listener(&final_port);
+	f->loop = ev_loop_new(0);
 	char target_addr[32];
 
-	T_CHECK(loop != NULL);
+	T_CHECK(f->loop != NULL);
 	conf.resolve_pf = PF_INET;
-	resolver = resolver_new(loop, &conf);
-	T_CHECK(resolver != NULL);
+	f->resolver = resolver_new(f->loop, &conf);
+	T_CHECK(f->resolver != NULL);
 	T_CHECK(snprintf(
 			target_addr, sizeof(target_addr), "localhost:%u",
 			(unsigned)final_port) > 0);
-	req = dialreq_parse(target_addr, NULL);
-	T_CHECK(req != NULL);
+	f->req = dialreq_parse(target_addr, NULL);
+	T_CHECK(f->req != NULL);
 	T_CALL_SUBCASE(
-		expect_dial_success, loop, req, &conf, resolver, final_fd);
-	dialreq_free(req);
-	resolver_free(resolver);
-	ev_loop_destroy(loop);
-	T_CHECK(close(final_fd) == 0);
+		expect_dial_success, f->loop, f->req, &conf, f->resolver,
+		f->fds[0]);
 }
 
 #if WITH_CARES
@@ -5599,7 +5735,7 @@ static void fake_dns_cb(struct ev_loop *loop, ev_io *w, const int revents)
 	if (n < 12) {
 		return;
 	}
-	/* locate the end of the question (QNAME + QTYPE + QCLASS) */
+	/* Locate the end of the question (QNAME + QTYPE + QCLASS) */
 	size_t q = 12;
 	while (q < (size_t)n && buf[q] != 0) {
 		q += (size_t)buf[q] + 1;
@@ -5614,17 +5750,17 @@ static void fake_dns_cb(struct ev_loop *loop, ev_io *w, const int revents)
 	const size_t num_answer = (qtype == 1) ? dns->num_addr : 0;
 
 	unsigned char resp[600];
-	resp[0] = buf[0], resp[1] = buf[1]; /* echo transaction ID */
+	resp[0] = buf[0], resp[1] = buf[1]; /* Echo transaction ID */
 	resp[2] = 0x81, resp[3] = 0x80; /* QR=1, RD=1, RA=1, RCODE=0 */
 	resp[4] = 0x00, resp[5] = 0x01; /* QDCOUNT = 1 */
 	resp[6] = 0x00, resp[7] = (unsigned char)num_answer;
 	resp[8] = 0x00, resp[9] = 0x00; /* NSCOUNT = 0 */
 	resp[10] = 0x00, resp[11] = 0x00; /* ARCOUNT = 0 */
 	size_t len = 12;
-	memcpy(resp + len, buf + 12, q - 12); /* echo the question */
+	memcpy(resp + len, buf + 12, q - 12); /* Echo the question */
 	len += q - 12;
 	for (size_t i = 0; i < num_answer; i++) {
-		/* name pointer -> A IN, TTL 0, 4 octets of address */
+		/* Name pointer -> A IN, TTL 0, 4 octets of address */
 		static const unsigned char rr[] = {
 			0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01,
 			0x00, 0x00, 0x00, 0x00, 0x00, 0x04,
@@ -5748,10 +5884,12 @@ static int fill_accept_queue(const char *restrict ip, const uint_fast16_t port)
  */
 T_DECLARE_CASE(connect_falls_back_to_the_next_resolved_address)
 {
+	struct async_fixture *const f = async_fixture_new();
+	T_CLEANUP(async_fixture_cleanup, f);
 	struct config conf = test_conf;
 	struct fake_dns dns = { .num_addr = 2 };
 	char nameserver[32];
-	const int dns_fd = make_fake_dns(nameserver, sizeof(nameserver));
+	f->fds[2] = make_fake_dns(nameserver, sizeof(nameserver));
 	T_CHECK(inet_pton(AF_INET, "127.0.0.1", &dns.addr[0]) == 1);
 	T_CHECK(inet_pton(AF_INET, "127.0.0.2", &dns.addr[1]) == 1);
 
@@ -5762,43 +5900,32 @@ T_DECLARE_CASE(connect_falls_back_to_the_next_resolved_address)
 	 * answer's own order puts it first, and so would a resolver sorting by
 	 * RFC 6724, 127.0.0.1 being the very address the route to loopback
 	 * sources from */
-	int fds[2];
 	const uint_fast16_t port =
-		make_bound_pair("127.0.0.2", 1, "127.0.0.1", -1, fds);
-	const int final_fd = fds[0];
-	const int dead_fd = fds[1];
+		make_bound_pair("127.0.0.2", 1, "127.0.0.1", -1, f->fds);
 
-	struct ev_loop *const loop = ev_loop_new(0);
-	T_CHECK(loop != NULL);
-	ev_io w_dns;
-	ev_io_init(&w_dns, fake_dns_cb, dns_fd, EV_READ);
-	w_dns.data = &dns;
-	ev_io_start(loop, &w_dns);
+	f->loop = ev_loop_new(0);
+	T_CHECK(f->loop != NULL);
+	ev_io_init(&f->w_dns, fake_dns_cb, f->fds[2], EV_READ);
+	f->w_dns.data = &dns;
+	ev_io_start(f->loop, &f->w_dns);
 
 	conf.nameserver = nameserver;
-	/* the whole answer is carried only for an unpinned query: `-4' / `-6'
+	/* The whole answer is carried only for an unpinned query: `-4' / `-6'
 	 * still names the one family to resolve in */
 	conf.resolve_pf = PF_UNSPEC;
-	struct resolver *const resolver = resolver_new(loop, &conf);
-	T_CHECK(resolver != NULL);
+	f->resolver = resolver_new(f->loop, &conf);
+	T_CHECK(f->resolver != NULL);
 
 	char target[32];
 	T_CHECK(snprintf(
 			target, sizeof(target), "test.invalid:%u",
 			(unsigned)port) > 0);
-	struct dialreq *const req = dialreq_parse(target, NULL);
-	T_CHECK(req != NULL);
+	f->req = dialreq_parse(target, NULL);
+	T_CHECK(f->req != NULL);
 
 	T_CALL_SUBCASE(
-		expect_dial_success, loop, req, &conf, resolver, final_fd);
-
-	dialreq_free(req);
-	resolver_free(resolver);
-	ev_io_stop(loop, &w_dns);
-	ev_loop_destroy(loop);
-	T_CHECK(close(dns_fd) == 0);
-	T_CHECK(close(dead_fd) == 0);
-	T_CHECK(close(final_fd) == 0);
+		expect_dial_success, f->loop, f->req, &conf, f->resolver,
+		f->fds[0]);
 }
 
 /*
@@ -5848,7 +5975,7 @@ T_DECLARE_CASE(connect_advances_past_a_blocked_address)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -5875,7 +6002,7 @@ T_DECLARE_CASE(connect_advances_past_a_blocked_address)
 	T_EXPECT(completed);
 	T_EXPECT(result.called);
 	T_EXPECT_EQ(result.fd, -1);
-	/* the policy did bar the loopback address ... */
+	/* The policy did bar the loopback address ... */
 	if (!blocked_logged) {
 		T_FATALF("want the loopback blocked, logged: %s", g_logcap.buf);
 	}
@@ -5925,7 +6052,7 @@ T_DECLARE_CASE(connect_reports_blocked_after_every_address_is_blocked)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -5954,7 +6081,7 @@ T_DECLARE_CASE(connect_reports_blocked_after_every_address_is_blocked)
 	T_EXPECT_EQ(result.fd, -1);
 	T_EXPECT_EQ(err, DIALER_ERR_BLOCKED);
 	T_EXPECT_EQ(syserr, 0);
-	/* the walk did not stop at the first blocked address */
+	/* The walk did not stop at the first blocked address */
 	if (!blocked_first || !blocked_second) {
 		T_FATALF(
 			"want both addresses blocked, logged: %s",
@@ -6075,7 +6202,8 @@ T_DECLARE_CASE(connect_advances_past_an_address_that_stalls)
 		NULL);
 	const bool torn_down = attempts_torn_down(&d, loser_fd, 1);
 	int client_fd = result.fd;
-	int accepted_fd = wait_for_accept(loop, final_fd, TEST_WAIT_SEC);
+	int accepted_fd =
+		completed ? wait_for_accept(loop, final_fd, TEST_WAIT_SEC) : -1;
 	const char payload[] = "winner still owns its socket";
 	unsigned char received[sizeof(payload)];
 	const bool sent = client_fd >= 0 &&
@@ -6158,7 +6286,7 @@ T_DECLARE_SUBCASE(cancel_connect_attempts, const bool simultaneous)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -6236,7 +6364,7 @@ T_DECLARE_CASE(resolve_failure_reports_resolve_error)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -6280,7 +6408,7 @@ T_DECLARE_CASE(resolve_alloc_failure_reports_system_error)
 	dialer_init(
 		&d,
 		&(struct dialer_cb){
-			.func = dialer_finish_cb,
+			.func = dialer_rejection_cb,
 			.data = &result,
 		},
 		NULL, NULL);
@@ -6298,7 +6426,7 @@ T_DECLARE_CASE(resolve_alloc_failure_reports_system_error)
 	resolver_free(resolver);
 	ev_loop_destroy(loop);
 
-	/* the armed failure was consumed by the query allocation */
+	/* The armed failure was consumed by the query allocation */
 	T_EXPECT(failed_alloc);
 	T_EXPECT(completed);
 	T_EXPECT_EQ(result.fd, -1);
@@ -6309,14 +6437,14 @@ T_DECLARE_CASE(resolve_alloc_failure_reports_system_error)
 /* The shared verdict of the cases below. */
 T_DECLARE_SUBCASE(logcap_expect_no_forged_line, const char *restrict marker)
 {
-	/* something was logged about the rejection ... */
+	/* Something was logged about the rejection ... */
 	T_EXPECT(g_logcap.len > 0);
 	/* ... the capture holds the whole run, so an absence means something
 	 * (io_memwriter drops silently what does not fit) ... */
 	T_EXPECT(g_logcap.len < sizeof(g_logcap.buf) - 1);
 	/* ... and no line began with the peer's bytes */
 	T_EXPECT(!logcap_toplevel_has(marker));
-	/* nor did a byte that drives a terminal or a log parser survive */
+	/* Nor did a byte that drives a terminal or a log parser survive */
 	T_EXPECT(memchr(g_logcap.buf, '\r', g_logcap.len) == NULL);
 	T_EXPECT(memchr(g_logcap.buf, '\x01', g_logcap.len) == NULL);
 }
@@ -6332,7 +6460,7 @@ T_DECLARE_SUBCASE(
 	logcap_stop();
 
 	T_EXPECT(!ok);
-	/* the branch under test, not another one that also refuses the input */
+	/* The branch under test, not another one that also refuses the input */
 	if (strstr(g_logcap.buf, want) == NULL) {
 		T_FATALF("want `%s', logged: %s", want, g_logcap.buf);
 	}
@@ -6352,11 +6480,11 @@ T_DECLARE_CASE(dialaddr_parse_log_keeps_client_bytes_off_the_line)
 		const char *s;
 		const char *want;
 	} bad[] = {
-		/* an unbracketed second colon */
+		/* An unbracketed second colon */
 		{ "a:b\nE forged\r\x01:80", "invalid address:" },
-		/* brackets around something that is not an IPv6 literal */
+		/* Brackets around something that is not an IPv6 literal */
 		{ "[foo\nE forged\r\x01]:80", "not an IPv6 literal:" },
-		/* trailing garbage in the port number */
+		/* Trailing garbage in the port number */
 		{ "[::1]:9\nE forged\r\x01", "unable to parse port number:" },
 	};
 	for (size_t i = 0; i < ARRAY_SIZE(bad); i++) {
@@ -6365,14 +6493,14 @@ T_DECLARE_CASE(dialaddr_parse_log_keeps_client_bytes_off_the_line)
 			strlen(bad[i].s), bad[i].want);
 	}
 
-	/* a null byte: it ends every %s short of the length dialaddr_parse()
+	/* A null byte: it ends every %s short of the length dialaddr_parse()
 	 * was handed, so only that length carries the rest of the address */
 	static const char withnul[] = "a\0b\nE forged\r\x01:80";
 	T_CALL_SUBCASE(
 		expect_bad_address_logs_no_forged_line, withnul,
 		sizeof(withnul) - 1, "invalid address:");
 
-	/* a host past FQDN_MAX_LENGTH that still forms an authority, so the
+	/* A host past FQDN_MAX_LENGTH that still forms an authority, so the
 	 * "hostname too long" branch is reached rather than the length check
 	 * dialaddr_parse() makes first */
 	char toolong[DIALADDR_STRLEN + 1];
@@ -6396,7 +6524,7 @@ T_DECLARE_SUBCASE(
 		dialreq_free(req);
 		T_FATALF("accepted an invalid proxy uri: `%s'", csv);
 	}
-	/* the branch under test, not another one that also refuses the uri */
+	/* The branch under test, not another one that also refuses the uri */
 	if (strstr(g_logcap.buf, want) == NULL) {
 		T_FATALF("want `%s', logged: %s", want, g_logcap.buf);
 	}
@@ -6416,7 +6544,7 @@ T_DECLARE_CASE(dialreq_parse_log_keeps_proxy_uri_bytes_off_the_line)
 		expect_bad_proxy_uri_logs_no_forged_line,
 		"E forged\r\x01 not a uri", "unable to parse uri:");
 
-	/* a decoded credential too long for struct proxyreq's storage: the
+	/* A decoded credential too long for struct proxyreq's storage: the
 	 * branch that logs the userinfo, by then holding the decoded bytes */
 	char pad[600];
 	memset(pad, 'a', sizeof(pad) - 1);
@@ -6434,7 +6562,7 @@ T_DECLARE_CASE(dialreq_parse_log_keeps_proxy_uri_bytes_off_the_line)
 /*
  * The name the dialer starts a request on and reports a failed resolution for
  * is the peer's own. A control byte no longer reaches here -- such a name is
- * not a host name and fails the dial before it starts -- so the bytes below are
+ * not a hostname and fails the dial before it starts -- so the bytes below are
  * the printable ones a peer may still pick: the quote that closes a quoted
  * value and the backslash that introduces an escape. The label is far past RFC
  * 1035 2.3.1's 63 octets, so both the c-ares and the getaddrinfo() back end
@@ -6486,14 +6614,14 @@ T_DECLARE_CASE(dial_log_keeps_client_name_off_the_line)
 	T_EXPECT(completed);
 	T_EXPECT_EQ(err, DIALER_ERR_RESOLVE);
 	T_CALL_SUBCASE(logcap_expect_no_forged_line, "forged");
-	/* the name is still logged, just never as part of a line */
+	/* The name is still logged, just never as part of a line */
 	T_EXPECT(strstr(g_logcap.buf, "aaaaaaaa") != NULL);
 }
 
 /* The shared verdict of the prefix cases below. */
 T_DECLARE_SUBCASE(logcap_expect_one_line_per_entry, const char *restrict want)
 {
-	/* something was logged ... */
+	/* Something was logged ... */
 	T_EXPECT(g_logcap.len > 0);
 	/* ... the capture holds the whole run, so an absence means something
 	 * (io_memwriter drops silently what does not fit) ... */
@@ -6631,6 +6759,51 @@ T_DECLARE_CASE(dialer_watchdog_expiry_cleans_pending_socket)
 	}
 }
 
+T_DECLARE_SUBCASE(expect_async_fixture_condition, const bool condition)
+{
+	T_EXPECT(condition);
+}
+
+T_DECLARE_CASE(async_fixture_failure_with_request)
+{
+	struct async_fixture *const f = async_fixture_new();
+	T_CLEANUP(async_fixture_cleanup, f);
+	f->req = dialreq_parse("127.0.0.1:9", NULL);
+	T_CHECK(f->req != NULL);
+	T_CALL_SUBCASE(expect_async_fixture_condition, false);
+}
+
+T_DECLARE_CASE(async_fixtures_cleanup_after_failed_expectations)
+{
+	T_DECLARE_CTX(nested);
+	struct async_cleanup_counts before = g_async_cleaned;
+	T_RUN_CASE(nested, async_fixture_failure_with_request);
+	T_EXPECT_EQ(nested.failed, 1);
+	T_EXPECT_EQ(g_async_cleaned.requests, before.requests + 1);
+	T_EXPECT_EQ(g_async_cleaned.descriptors, before.descriptors);
+
+	before = g_async_cleaned;
+	g_expire_wait = true;
+	T_RUN_CASE(nested, direct_connect_domain_resolves_and_succeeds);
+	T_EXPECT_EQ(nested.failed, 2);
+	T_EXPECT_EQ(g_async_cleaned.requests, before.requests + 1);
+	T_EXPECT_EQ(g_async_cleaned.resolvers, before.resolvers + 1);
+	T_EXPECT_EQ(g_async_cleaned.loops, before.loops + 1);
+	T_EXPECT_EQ(g_async_cleaned.descriptors, before.descriptors + 1);
+
+#if WITH_CARES
+	before = g_async_cleaned;
+	g_expire_wait = true;
+	T_RUN_CASE(nested, connect_falls_back_to_the_next_resolved_address);
+	T_EXPECT_EQ(nested.failed, 3);
+	T_EXPECT_EQ(g_async_cleaned.requests, before.requests + 1);
+	T_EXPECT_EQ(g_async_cleaned.resolvers, before.resolvers + 1);
+	T_EXPECT_EQ(g_async_cleaned.loops, before.loops + 1);
+	T_EXPECT_EQ(g_async_cleaned.watchers, before.watchers + 1);
+	T_EXPECT_EQ(g_async_cleaned.descriptors, before.descriptors + 3);
+#endif /* WITH_CARES */
+}
+
 /* -------------------------------------------------------------------------
  * bench - none.
  * ---------------------------------------------------------------------- */
@@ -6691,6 +6864,8 @@ static const struct testing_suite suite[] = {
 	T_CASE(http_handshake_counts_consumed_bytes_once_and_excludes_payload),
 	T_CASE(http_connect_success_with_large_response_headers),
 	T_CASE(http_connect_success_with_fragmented_large_header_line),
+	T_CASE(rejection_callback_closes_unexpected_fd),
+	T_CASE(proxy_response_allocation_failure_closes_socket),
 	T_CASE(http_connect_407_maps_to_proxy_auth),
 	T_CASE(http_connect_403_maps_to_proxy_reject),
 	T_CASE(http_connect_502_maps_to_proxy_refused),
@@ -6734,6 +6909,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(dialer_cancel_stops_in_flight_dial),
 	T_CASE(dialer_cancel_during_resolve_drops_the_query),
 	T_CASE(dialer_cancel_withdraws_a_fed_finish),
+	T_CASE(async_fixtures_cleanup_after_failed_expectations),
 	T_CASE(direct_connect_domain_resolves_and_succeeds),
 #if WITH_CARES
 	T_CASE(connect_falls_back_to_the_next_resolved_address),

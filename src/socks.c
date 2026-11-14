@@ -44,7 +44,7 @@
  * progress for this long is discarded. */
 #define SOCKS_UDP_FRAG_TIMEOUT 5.0
 
-/* never rollback */
+/* Never roll back */
 enum socks_state {
 	STATE_INIT,
 	STATE_HANDSHAKE1,
@@ -52,10 +52,10 @@ enum socks_state {
 	STATE_HANDSHAKE3,
 	STATE_PROCESS,
 	STATE_CONNECT,
-	/* waiting for remote to connect to our listen socket */
+	/* Waiting for remote to connect to our listen socket */
 	STATE_BIND,
 	STATE_BIDIRECTIONAL,
-	/* relaying UDP datagrams */
+	/* Relaying UDP datagrams */
 	STATE_UDP_RELAY,
 };
 
@@ -73,7 +73,7 @@ struct socks_ctx {
 			ev_io w_socket;
 			struct {
 				uint_least8_t method;
-				/* points into rbuf, borrowed until the
+				/* Points into rbuf, borrowed until the
 				 * request is dispatched */
 				struct ruleset_credentials creds;
 			} auth;
@@ -82,7 +82,7 @@ struct socks_ctx {
 				unsigned char data[SOCKS_REQ_MAXLEN];
 			} rbuf;
 			unsigned char *next;
-			/* total size of the parsed SOCKS request, set once
+			/* Total size of the parsed SOCKS request, set once
 			 * dispatch finishes; bytes in rbuf beyond this were
 			 * pipelined by the client ahead of the reply */
 			size_t reqlen;
@@ -96,30 +96,30 @@ struct socks_ctx {
 		};
 		/* state == STATE_UDP_RELAY */
 		struct {
-			/* watches dialed_fd, the client-facing UDP socket */
+			/* Watches dialed_fd, the client-facing UDP socket */
 			ev_io w_udp;
-			/* watches accepted_fd for TCP close */
+			/* Watches accepted_fd for TCP close */
 			ev_io w_tcp;
-			/* per-association reassembly timeout: armed while a
+			/* Per-association reassembly timeout: armed while a
 			 * fragment sequence is pending, discards it on expiry */
 			ev_timer w_frag;
-			/* target-facing UDP sockets, one per address family
+			/* Target-facing UDP sockets, one per address family
 			 * (indexed by udp_out_slot), each opened on the first
 			 * datagram to a target of that family */
 			struct {
 				ev_io w_io;
 				/* -1 until opened */
 				int fd;
-				/* opening failed; not retried */
+				/* Opening failed; not retried */
 				bool failed;
 			} udp_out[2];
 			union sockaddr_max udp_peer;
 			bool udp_peer_known;
-			/* distinct target addresses the client has sent to:
+			/* Distinct target addresses the client has sent to:
 			 * bounded LRU set, most-recent first (index 0 == MRU) */
 			union sockaddr_max udp_targets[SOCKS_UDP_TARGETS_MAX];
 			uint_least8_t udp_ntargets;
-			/* scratch buffer for a single datagram in either
+			/* Scratch buffer for a single datagram in either
 			 * direction; length is tracked per recv, so no BUFFER_HDR
 			 * is needed */
 			unsigned char ubuf[IO_BUFSIZE];
@@ -141,7 +141,7 @@ ASSERT_SUPER(struct gcbase, struct socks_ctx, gcbase);
 /* Upper bound (excluding NUL) on a dialaddr rendered by format_addr(). */
 #define DIALADDR_LOG_STRLEN LOG_ESCAPE_STRLEN(DIALADDR_STRLEN)
 
-/* Upper bound (excluding NUL) on an escaped user name: SOCKS5 length-prefixes
+/* Upper bound (excluding NUL) on an escaped username: SOCKS5 length-prefixes
  * UNAME with one octet (RFC 1929 section 2) and a longer SOCKS4 user ID is
  * refused. */
 #define SOCKS_USERNAME_LOG_STRLEN LOG_ESCAPE_STRLEN(UINT8_MAX)
@@ -192,7 +192,7 @@ static int format_status(
 	(FD_PREFIX_STRLEN + 64 /* caddr sa_format buffer */ +                  \
 	 CONSTSTRLEN(" -> `'") + DIALADDR_LOG_STRLEN)
 
-/* Log with an explicit fd for the correlation prefix, for the hand-off path
+/* Log with an explicit fd for the correlation prefix, for the handoff path
  * that has already moved the accepted fd out of the context. */
 #define SOCKS_FD_LOG_F(level, ctx, fd, format, ...)                            \
 	do {                                                                   \
@@ -456,7 +456,7 @@ static int socks4a_req(struct socks_ctx *restrict ctx, const size_t off)
 	domain->len = (uint_least8_t)namelen;
 	memcpy(domain->name, name, namelen);
 
-	/* protocol finished */
+	/* Protocol finished */
 	ctx->reqlen = off + namelen + 1;
 	return 0;
 }
@@ -510,7 +510,7 @@ static int socks4_req(struct socks_ctx *restrict ctx)
 	ctx->addr.type = ATYP_INET;
 	write_uint32(&ctx->addr.in, h.address);
 
-	/* protocol finished */
+	/* Protocol finished */
 	ctx->reqlen = SOCKS4_HDR_LEN + idlen + 1;
 	return 0;
 }
@@ -520,9 +520,8 @@ static int socks5_req(struct socks_ctx *restrict ctx)
 	ASSERT(ctx->state == STATE_HANDSHAKE3);
 	const unsigned char *restrict hdr = ctx->next;
 	const size_t len = ctx->rbuf.len - (ctx->next - ctx->rbuf.data);
-	size_t want = SOCKS5_HDR_LEN;
-	if (len < want) {
-		return (int)(want - len);
+	if (len < SOCKS5_HDR_LEN) {
+		return (int)(SOCKS5_HDR_LEN - len);
 	}
 
 	struct socks5_hdr h;
@@ -566,22 +565,8 @@ static int socks5_req(struct socks_ctx *restrict ctx)
 		return -1;
 	}
 	const uint_fast8_t addrtype = h.addrtype;
-	switch (addrtype) {
-	case SOCKS5ADDR_IPV4:
-		want += sizeof(struct in_addr) + sizeof(in_port_t);
-		break;
-	case SOCKS5ADDR_IPV6:
-		want += sizeof(struct in6_addr) + sizeof(in_port_t);
-		break;
-	case SOCKS5ADDR_DOMAIN: {
-		want += 1;
-		if (len < want) {
-			return (int)(want - len);
-		}
-		const uint_fast8_t addrlen = read_uint8(hdr + SOCKS5_HDR_LEN);
-		want += (size_t)addrlen + sizeof(in_port_t);
-	} break;
-	default:
+	const size_t want = socks5_msglen(addrtype, hdr, len);
+	if (want == 0) {
 		socks5_sendrsp(ctx, SOCKS5RSP_ATYPNOSUPPORT);
 		SOCKS_CTX_LOG_F(
 			ERROR, ctx, "SOCKS5: unsupported addrtype: %" PRIuFAST8,
@@ -632,7 +617,7 @@ static int socks5_req(struct socks_ctx *restrict ctx)
 		FAILMSGF("unexpected socks5 address type: %d", addrtype);
 	}
 
-	/* protocol finished; unlike SOCKS4, ctx->next has already advanced
+	/* Protocol finished; unlike SOCKS4, ctx->next has already advanced
 	 * past the auth negotiation (and auth) stage(s), so the total size
 	 * from rbuf.data must include that offset */
 	ctx->reqlen = (size_t)(ctx->next - ctx->rbuf.data) + want;
@@ -693,7 +678,7 @@ static int socks5_auth(struct socks_ctx *restrict ctx)
 		.password_len = plen,
 	};
 
-	/* authentication is always successful because the request is unknown yet */
+	/* Authentication is always successful because the request is unknown yet */
 	/* STATUS = SUCCESS */
 	wbuf[1] = 0x00;
 	if (!send_rsp(ctx, wbuf, sizeof(wbuf))) {
@@ -808,7 +793,7 @@ static int socks_recv(struct socks_ctx *restrict ctx, const int fd)
 		return -1;
 	}
 	if (nrecv == 0) {
-		/* connection is not established yet, we do not expect EOF here */
+		/* Connection is not established yet, we do not expect EOF here */
 		SOCKS_CTX_LOG(DEBUG, ctx, "recv: early EOF");
 		return -1;
 	}
@@ -907,12 +892,12 @@ static bool bind_peer_matches_request(
 		};
 		break;
 	case ATYP_DOMAIN:
-		/* a name is not resolved here, so only its port constrains */
+		/* A name is not resolved here, so only its port constrains */
 		return peer_port_matches(peer_sa, req_port);
 	default:
 		FAILMSGF("unexpected address type: %d", ctx->addr.type);
 	}
-	/* the peer arrives unmapped, so reduce a mapped request literal too */
+	/* The peer arrives unmapped, so reduce a mapped request literal too */
 	unmap_v4mapped(&req);
 	if (addr_unspecified(&req)) {
 		return peer_port_matches(peer_sa, req_port);
@@ -979,7 +964,7 @@ bind_accept_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 			"BIND peer mismatch (expected `%s', got `%s'), allowing",
 			expect_str, peer_str);
 	}
-	/* use the error code returned by the setters, not errno */
+	/* Use the error code returned by the setters, not errno */
 	int setup_err = socket_set_cloexec(conn_fd);
 	if (setup_err == 0) {
 		setup_err = socket_set_nonblock(conn_fd);
@@ -1018,7 +1003,7 @@ bind_accept_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 	socks_start_transfer(loop, ctx);
 }
 
-/* Creates a non-blocking socket of the given type, bound to INADDR_ANY:0 on
+/* Creates a nonblocking socket of the given type, bound to INADDR_ANY:0 on
  * the specified address family. On any error, sends a SOCKS5 failure response,
  * releases the context via gc_unref, and returns -1. */
 static int socks_open_bound_fd(
@@ -1059,7 +1044,7 @@ static int socks_open_bound_fd(
 			return -1;
 		}
 	}
-	/* use the error code returned by the setters, not errno */
+	/* Use the error code returned by the setters, not errno */
 	int setup_err = socket_set_cloexec(fd);
 	if (setup_err == 0) {
 		setup_err = socket_set_nonblock(fd);
@@ -1150,7 +1135,7 @@ static bool udp_parse_addr(
 	default:
 		return false;
 	}
-	/* a target the client wrote as ::ffff:a.b.c.d is the same target it
+	/* A target the client wrote as ::ffff:a.b.c.d is the same target it
 	 * would have written as a.b.c.d, and replies arrive in this form */
 	unmap_v4mapped(sa);
 	*salen = sa_len(&sa->sa);
@@ -1170,13 +1155,15 @@ static void udp_target_remember(
 		}
 	}
 	if (i == ctx->udp_ntargets) {
-		/* not present: grow, or reuse the least-recent (last) slot */
+		/* Not present: grow, or reuse the least-recent (last) slot */
 		if (ctx->udp_ntargets < SOCKS_UDP_TARGETS_MAX) {
 			ctx->udp_ntargets++;
 		}
 		i = (size_t)ctx->udp_ntargets - 1;
+	} else if (i == 0) {
+		return;
 	}
-	/* move slot i to the front (index 0 == most recent) */
+	/* Move slot i to the front (index 0 == most recent) */
 	memmove(&ctx->udp_targets[1], &ctx->udp_targets[0],
 		i * sizeof(ctx->udp_targets[0]));
 	sa_copy(&ctx->udp_targets[0].sa, sa);
@@ -1244,7 +1231,7 @@ udp_target_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 	CHECK_REVENTS(revents, EV_READ);
 	struct socks_ctx *restrict ctx = watcher->data;
 	ASSERT(ctx->state == STATE_UDP_RELAY);
-	/* a target socket is opened only to forward a client datagram */
+	/* A target socket is opened only to forward a client datagram */
 	ASSERT(ctx->udp_peer_known);
 
 	union sockaddr_max from_sa;
@@ -1252,7 +1239,7 @@ udp_target_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 	if (!udp_recv(ctx, watcher->fd, &from_sa, &nrecv)) {
 		return;
 	}
-	/* a dual-stack socket reports an IPv4 peer as ::ffff:a.b.c.d, which
+	/* A dual-stack socket reports an IPv4 peer as ::ffff:a.b.c.d, which
 	 * matches neither a remembered target nor SOCKS5 ATYP = IPv4 */
 	unmap_v4mapped(&from_sa);
 	if (!udp_target_known(ctx, &from_sa.sa)) {
@@ -1350,7 +1337,7 @@ static int udp_out_fd(
 	if (fd < 0) {
 		err = errno;
 	} else {
-		/* use the error code returned by the setters, not errno */
+		/* Use the error code returned by the setters, not errno */
 		err = socket_set_cloexec(fd);
 		if (err == 0) {
 			err = socket_set_nonblock(fd);
@@ -1395,7 +1382,6 @@ static void udp_send_target(
 	if (fd < 0) {
 		return;
 	}
-	udp_target_remember(ctx, &target->sa);
 	ssize_t nsend;
 	do {
 		nsend = sendto(fd, buf, len, 0, &target->sa, target_len);
@@ -1403,7 +1389,7 @@ static void udp_send_target(
 	if (nsend < 0) {
 		const int err = errno;
 		if (err != EAGAIN && err != EWOULDBLOCK && err != ENOBUFS) {
-			/* client-controlled target, so a per-datagram send
+			/* Client-controlled target, so a per-datagram send
 			 * failure is remote-triggerable: log at DEBUG to avoid a
 			 * flood, matching the sibling discard paths */
 			SOCKS_CTX_LOG_F(
@@ -1412,6 +1398,7 @@ static void udp_send_target(
 		}
 		return;
 	}
+	udp_target_remember(ctx, &target->sa);
 	xfer_count(&ctx->s->byt_up, (size_t)nsend);
 }
 
@@ -1422,7 +1409,7 @@ static void udp_frag_reset(struct socks_ctx *restrict ctx)
 }
 
 /* Keep the reassembly timer armed exactly while a fragment sequence is pending:
- * each in-order fragment re-arms it (resetting the countdown), and completion
+ * each in-order fragment rearms it (resetting the countdown), and completion
  * or reset stops it. Called from the relay callback, which owns the loop. */
 static void udp_frag_timer_sync(
 	struct ev_loop *restrict loop, struct socks_ctx *restrict ctx)
@@ -1498,7 +1485,7 @@ static void udp_frag_client_recv(
 			SOCKS_CTX_LOG(
 				DEBUG, ctx,
 				"UDP frag: new sequence discards in-progress one");
-			/* drop it before parsing: udp_parse_addr clears
+			/* Drop it before parsing: udp_parse_addr clears
 			 * frag_target and can then fail */
 			udp_frag_reset(ctx);
 		}
@@ -1777,11 +1764,11 @@ static void recv_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 		return;
 	}
 	if (ret > 0) {
-		/* want more data */
+		/* Want more data */
 		return;
 	}
 
-	/* ignore further io events */
+	/* Ignore further io events */
 	ctx->state = STATE_PROCESS;
 	ev_io_stop(loop, watcher);
 	{
@@ -1805,7 +1792,7 @@ static void recv_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 				return;
 			}
 		}
-		/* other commands route as TCP CONNECT */
+		/* Other commands route as TCP CONNECT */
 		ev_idle_start(loop, &ctx->w_process);
 		return;
 	}
@@ -1863,7 +1850,7 @@ timeout_cb(struct ev_loop *restrict loop, ev_timer *watcher, const int revents)
 	gc_unref(&ctx->gcbase);
 }
 
-/* send the SOCKS success response and start the transfer; takes ownership of
+/* Send the SOCKS success response and start the transfer; takes ownership of
  * @p fd */
 static void socks_commit(
 	struct ev_loop *restrict loop, struct socks_ctx *restrict ctx,
@@ -1888,7 +1875,7 @@ static void socks_commit(
 		gc_unref(&ctx->gcbase);
 		return;
 	}
-	/* cleanup before state change */
+	/* Cleanup before state change */
 	ev_io_stop(loop, &ctx->w_socket);
 	dialreq_free(ctx->dialreq);
 	ctx->dialreq = NULL;
@@ -1953,7 +1940,7 @@ static void ruleset_cb(
 	ctx->dialreq = ctx->ruleset_callback.request.req;
 	ctx->ruleset_state = NULL;
 	if (ctx->dialreq == NULL) {
-		/* the ruleset gave up: reject by policy, which SOCKS5 answers
+		/* The ruleset gave up: reject by policy, which SOCKS5 answers
 		 * as "connection not allowed by ruleset" (RFC 1928 section 6) */
 		ctx->s->stats.num_reject_ruleset++;
 		socks_senderr(ctx, DIALER_ERR_BLOCKED, 0);
@@ -1983,7 +1970,7 @@ process_cb(struct ev_loop *restrict loop, ev_idle *watcher, const int revents)
 	}
 
 	const struct dialaddr *restrict addr = &ctx->addr;
-	/* the binding takes a null-terminated name, which the request parser
+	/* The binding takes a null-terminated name, which the request parser
 	 * guarantees by refusing a domain name carrying a null byte */
 	ASSERT(addr->type != ATYP_DOMAIN ||
 	       memchr(addr->domain.name, '\0', addr->domain.len) == NULL);
@@ -1992,7 +1979,7 @@ process_cb(struct ev_loop *restrict loop, ev_idle *watcher, const int revents)
 	ASSERT(n >= 0 && (size_t)n < sizeof(request));
 	const struct ruleset_credentials *restrict creds = &ctx->auth.creds;
 	if (LOGLEVEL(VERBOSE)) {
-		/* the user name is not null-terminated and may hold any octet
+		/* The username is not null-terminated and may hold any octet
 		 * (RFC 1929 section 2) */
 		char uname[SOCKS_USERNAME_LOG_STRLEN + 1];
 		if (creds->username != NULL) {
@@ -2026,7 +2013,7 @@ socks_ctx_stop(struct ev_loop *restrict loop, struct socks_ctx *restrict ctx)
 {
 	ev_timer_stop(loop, &ctx->w_timeout);
 #if WITH_RULESET
-	/* the union arm holding the ruleset fields is live only here */
+	/* The union arm holding the ruleset fields is live only here */
 	if (ctx->state < STATE_BIDIRECTIONAL) {
 		ruleset_request_cancel(
 			loop, &ctx->ruleset_state, &ctx->ruleset_callback);

@@ -15,7 +15,6 @@
 #include "util.h"
 
 #include "meta/minmax.h"
-#include "utils/buffer.h"
 
 #include <ev.h>
 
@@ -40,14 +39,11 @@ enum dialaddr_type {
 
 /**
  * @brief Network address structure supporting IPv4, IPv6, and domain names
- * @details A domain name is `domain.len` bytes and carries no null byte: the
- * resolver and the ruleset binding both take it as a C string, so a name
- * holding one has to be refused where it enters rather than truncated here.
- * Nor any other byte outside printable ASCII: an HTTP hop writes the name into
- * the CONNECT request-line and the Host field, which frame on the space and
- * the CRLF, so a name that cannot be written there fails the dial instead. And
- * `domain.len` is at least 1: the empty string is no host name, and writing it
- * there would leave the request-target without a host at all.
+ * @details A domain name contains `domain.len` bytes of nonempty printable
+ * ASCII. Embedded null bytes must be rejected at the input boundary because
+ * the resolver and ruleset binding consume C strings. Other nonprintable bytes
+ * are rejected because HTTP CONNECT places the name in the request-target and
+ * Host field. An empty name would leave the request-target without a host.
  */
 struct dialaddr {
 	enum dialaddr_type type;
@@ -62,7 +58,7 @@ struct dialaddr {
 /**
  * @brief Parse a string address into a dialaddr structure
  * @details The address names a destination to dial, and carries no scheme to
- * take a default port from, so the port is explicit and non-zero: RFC 6335 6
+ * take a default port from, so the port is explicit and nonzero: RFC 6335 6
  * reserves port 0 and no connection reaches it.
  * @param addr Output dialaddr structure
  * @param s Input string in "host:port" format
@@ -76,8 +72,9 @@ bool dialaddr_parse(
  * @brief Set dialaddr from a sockaddr structure
  * @param addr Output dialaddr structure
  * @param sa Input sockaddr structure
- * @param len Length of sockaddr structure
- * @return true on success, false if unsupported address family
+ * @param len Address length, at least sizeof(struct sockaddr_in) for AF_INET
+ *            or sizeof(struct sockaddr_in6) for AF_INET6
+ * @return true on success, false for an unsupported family or a short address
  */
 bool dialaddr_set(
 	struct dialaddr *restrict addr, const struct sockaddr *restrict sa,
@@ -132,7 +129,7 @@ enum proxy_protocol {
 enum dialer_error {
 	/** No error, operation successful. */
 	DIALER_OK = 0,
-	/** Operation cancelled by user. */
+	/** Operation canceled by user. */
 	DIALER_CANCELLED,
 	/** System error, check syserr for errno. */
 	DIALER_ERR_SYSTEM,
@@ -325,9 +322,10 @@ struct dialer {
 	/* Server for recording connect_ns; may be NULL */
 	struct server *server;
 	unsigned char *next;
+	/* Receive storage is owned only during proxy negotiation. */
 	struct {
-		BUFFER_HDR;
-		unsigned char data[DIALER_RBUF_SIZE];
+		unsigned char *data;
+		size_t len;
 	} rbuf;
 };
 

@@ -18,7 +18,6 @@
 #include "net/url.h"
 #include "os/clock.h"
 #include "os/socket.h"
-#include "utils/buffer.h"
 #include "utils/ctype_ascii.h"
 #include "utils/debug.h"
 #include "utils/slog.h"
@@ -44,19 +43,16 @@ const char *const proxy_protocol_str[PROTO_MAX] = {
 	[PROTO_SOCKS5] = "socks5",
 };
 
-/* True when a name can be written into every message this dialer sends. An
- * HTTP hop renders the destination into the CONNECT request-line and the Host
- * field, which RFC 9112 3 frames on the space and the CRLF, so a name carrying
- * one of those writes header fields and a whole second request of the peer's
- * choosing. A host name spells none of them to begin with: RFC 1035 2.3.1 with
- * RFC 1123 2.1 build one from ASCII letters, digits and hyphens, and RFC 5891 5
- * dials a non-ASCII name as its ASCII A-label. Admit the printable ASCII an
- * RFC 3986 host may spell, and nothing else -- and at least one byte of it.
- * Those same grammars build a name out of labels and a label out of at least
- * one character, so the empty string names nothing: written into a CONNECT it
- * leaves the request-target and the Host field without the host RFC 9110 9.3.6
- * requires them to carry, and handed to another hop it is a name that hop
- * cannot dial either. */
+/* Check that a name is safe in every message this dialer sends. HTTP CONNECT
+ * places it in the request-target and Host field, where spaces and CRLF delimit
+ * the message (RFC 9112 3). Allowing those bytes would let a peer inject header
+ * fields or another request.
+ *
+ * Require a nonempty name containing only printable ASCII. DNS names
+ * use ASCII letters, digits, and hyphens (RFC 1035 2.3.1, RFC 1123 2.1);
+ * internationalized names use ASCII A-labels (RFC 5891 5). An empty name is
+ * invalid for every hop and would omit the host required in a CONNECT
+ * request-target and Host field (RFC 9110 9.3.6). */
 static bool is_host_name(const char *restrict name, const size_t len)
 {
 	if (len == 0) {
@@ -64,7 +60,7 @@ static bool is_host_name(const char *restrict name, const size_t len)
 	}
 	for (size_t i = 0; i < len; i++) {
 		const unsigned char c = (unsigned char)name[i];
-		/* the space and the delete bound printable ASCII */
+		/* The space and the delete bound printable ASCII */
 		if (c <= '\x20' || '\x7e' < c) {
 			return false;
 		}
@@ -167,6 +163,9 @@ static bool split_authority(
 		*rbracket = '\0';
 		return true;
 	}
+	if (strpbrk(authority, "[]") != NULL) {
+		return false;
+	}
 	*bracketed = false;
 	char *const colon = strchr(authority, ':');
 	if (colon == NULL) {
@@ -178,7 +177,7 @@ static bool split_authority(
 		return true;
 	}
 	if (colon == authority || strchr(colon + 1, ':') != NULL) {
-		/* an empty host, or an unbracketed IPv6 literal that is
+		/* An empty host, or an unbracketed IPv6 literal that is
 		 * ambiguous with "host:port" */
 		return false;
 	}
@@ -206,7 +205,7 @@ bool dialaddr_parse(
 
 	char *host, *port;
 	bool bracketed;
-	/* unlike a proxy URI's authority, an address always carries a port */
+	/* Unlike a proxy URI's authority, an address always carries a port */
 	if (!split_authority(buf, &host, &port, &bracketed) || port == NULL) {
 		LOG_TXT(ERROR, s, len, "invalid address:");
 		return false;
@@ -396,7 +395,7 @@ bool dialreq_addproxy(
 	struct dialreq *restrict req, const char *restrict proxy_uri,
 	const size_t urilen)
 {
-	/* should be more than enough */
+	/* Should be more than enough */
 	if (urilen >= 1024) {
 		LOG_TXT_F(
 			ERROR, proxy_uri, urilen, 0,
@@ -482,7 +481,7 @@ dialreq_parse(const char *restrict addr, const char *restrict csv)
 	size_t n = 0;
 	if (csv != NULL) {
 		const size_t len = strlen(csv);
-		/* bound the allocation below before sizing it */
+		/* Bound the allocation below before sizing it */
 		if (len > UINT16_MAX) {
 			LOGE_F("proxy chain too long: %zu bytes", len);
 			return NULL;
@@ -514,7 +513,7 @@ dialreq_parse(const char *restrict addr, const char *restrict csv)
 		return NULL;
 	}
 	if (n > 0) {
-		/* empty elements (adjacent or trailing commas) are skipped */
+		/* Empty elements (adjacent or trailing commas) are skipped */
 		for (const char *tok = csv;;) {
 			const char *const comma = strchr(tok, ',');
 			const size_t toklen = (comma != NULL) ?
@@ -645,7 +644,7 @@ static void dialer_stop(struct dialer *restrict d, struct ev_loop *loop)
 		}
 		break;
 	case DIALER_STATE_CONNECT:
-		/* the sockets being connected are the attempts' own; the
+		/* The sockets being connected are the attempts' own; the
 		 * winner, if there is one by now, is already the dialed one */
 		attempt_stop(d, loop, d->dialed_fd);
 		break;
@@ -664,6 +663,9 @@ static void dialer_stop(struct dialer *restrict d, struct ev_loop *loop)
 	if (d->dialed_fd == -1 && d->w_socket.fd != -1) {
 		socket_close(d->w_socket.fd);
 	}
+	free(d->rbuf.data);
+	d->rbuf.data = NULL;
+	d->next = NULL;
 	d->state = DIALER_STATE_DONE;
 }
 
@@ -707,7 +709,7 @@ static int format_status(
 	if (nproxy < 0 || (size_t)nproxy >= sizeof(proxy)) {
 		return -1;
 	}
-	/* the destination is the name the peer wrote, so escape it inline:
+	/* The destination is the name the peer wrote, so escape it inline:
 	 * this is a context prefix and LOG_TXT_F()'s text extra reaches only
 	 * the terminal and stream sinks. The proxy URI is escaped alongside it
 	 * so the whole prefix is one line of printable ASCII. */
@@ -725,7 +727,7 @@ static int format_status(
  * proxy URI. */
 #define DIALER_STATUS_STRLEN                                                   \
 	(CONSTSTRLEN("connect `' over [] `'") +                                \
-	 CONSTSTRLEN("18446744073709551615") /* max size_t decimal digits */ + \
+	 CONSTSTRLEN("18446744073709551615") /* Max size_t decimal digits */ + \
 	 LOG_ESCAPE_STRLEN(DIALADDR_STRLEN) +                                  \
 	 LOG_ESCAPE_STRLEN(PROXYREQ_STRLEN))
 
@@ -801,7 +803,7 @@ static bool send_http_req(
 	const struct dialaddr *restrict addr)
 {
 	char buf[DIALER_HTTP_REQ_MAXLEN];
-	/* the request-target authority; RFC 9112 3.2 requires an HTTP/1.1
+	/* The request-target authority; RFC 9112 3.2 requires an HTTP/1.1
 	 * request to carry a Host field identical to it, and strict proxies
 	 * reject a Host-less CONNECT with 400. A domain name here is printable
 	 * ASCII (struct dialaddr), so neither can be framed by its content. */
@@ -983,7 +985,7 @@ static bool send_socks5_auth(
 	const size_t len = 1 + 1 + ulen + 1 + plen;
 	unsigned char buf[len];
 	unsigned char *restrict p = buf;
-	/* version */
+	/* Version */
 	*p++ = 0x01;
 	*p++ = (unsigned char)ulen;
 	(void)memcpy(p, proxy->username, ulen);
@@ -1093,7 +1095,7 @@ static bool send_dispatch(struct dialer *restrict d)
 
 /* Take n bytes -- already peeked by dialer_recv() -- off the socket queue.
  * n is 0 when the parser found no complete unit; a zero-length recv() is not a
- * no-op then, as a drained non-blocking socket fails it with EAGAIN. */
+ * no-op then, as a drained nonblocking socket fails it with EAGAIN. */
 static bool consume_rcvbuf(struct dialer *restrict d, const size_t n)
 {
 	if (n == 0) {
@@ -1150,7 +1152,7 @@ static int recv_http_hdr(struct dialer *restrict d)
 		last = next;
 	}
 
-	/* protocol finished */
+	/* Protocol finished */
 	if (!consume_rcvbuf(d, (size_t)(next - buf))) {
 		return -1;
 	}
@@ -1212,9 +1214,9 @@ static int recv_http_rsp(struct dialer *restrict d)
 {
 	DIALER_LOG_F(
 		DEBUG, d, "state: %d len: %zu cap: %zu", d->state, d->rbuf.len,
-		d->rbuf.cap);
+		(size_t)DIALER_RBUF_SIZE);
 	/* dialer_recv() keeps the terminator slot out of the peek window */
-	ASSERT(d->rbuf.len < d->rbuf.cap);
+	ASSERT(d->rbuf.len < DIALER_RBUF_SIZE);
 	d->rbuf.data[d->rbuf.len] = '\0';
 	/* DIALER_STATE_HANDSHAKE2 marks the final response's header block;
 	 * until then a status line is expected, interim responses included */
@@ -1344,7 +1346,7 @@ static int recv_socks4a_rsp(struct dialer *restrict d)
 		d->syserr = 0;
 		return -1;
 	}
-	/* protocol finished, remove header */
+	/* Protocol finished, remove header */
 	if (!consume_rcvbuf(d, want)) {
 		return -1;
 	}
@@ -1368,9 +1370,8 @@ static int recv_socks5_rsp(struct dialer *restrict d)
 	ASSERT(d->state == DIALER_STATE_HANDSHAKE3);
 	const unsigned char *restrict hdr = d->next;
 	const size_t len = (d->rbuf.data + d->rbuf.len) - d->next;
-	size_t want = SOCKS5_HDR_LEN;
-	if (len < want) {
-		return (int)(want - len);
+	if (len < SOCKS5_HDR_LEN) {
+		return (int)(SOCKS5_HDR_LEN - len);
 	}
 
 	struct socks5_hdr h;
@@ -1412,24 +1413,8 @@ static int recv_socks5_rsp(struct dialer *restrict d)
 		return -1;
 	}
 	const uint_fast8_t addrtype = h.addrtype;
-	switch (addrtype) {
-	case SOCKS5ADDR_IPV4:
-		want += sizeof(struct in_addr) + sizeof(in_port_t);
-		break;
-	case SOCKS5ADDR_IPV6:
-		want += sizeof(struct in6_addr) + sizeof(in_port_t);
-		break;
-	case SOCKS5ADDR_DOMAIN: {
-		/* BND.ADDR is [len][domain][port]; the length byte follows the
-		 * fixed header, so it must be present before sizing the rest */
-		if (len < want + 1) {
-			return (int)(want + 1 - len);
-		}
-		const uint_fast8_t domlen = read_uint8(hdr + want);
-		want += 1 + (size_t)domlen + sizeof(in_port_t);
-		break;
-	}
-	default:
+	const size_t want = socks5_msglen(addrtype, hdr, len);
+	if (want == 0) {
 		DIALER_LOG_F(
 			DEBUG, d, "unexpected SOCKS5 addrtype: %" PRIuFAST8,
 			addrtype);
@@ -1440,7 +1425,7 @@ static int recv_socks5_rsp(struct dialer *restrict d)
 	if (len < want) {
 		return (int)(want - len);
 	}
-	/* protocol finished */
+	/* Protocol finished */
 	if (!consume_rcvbuf(d, want)) {
 		return -1;
 	}
@@ -1580,7 +1565,7 @@ recv_dispatch(struct dialer *restrict d, const struct proxyreq *restrict proxy)
  * judged by whether the parser still wants more than the window can hold. */
 static size_t rbuf_window(const struct dialer *restrict d)
 {
-	return d->rbuf.cap - (size_t)(d->next - d->rbuf.data) - 1;
+	return DIALER_RBUF_SIZE - (size_t)(d->next - d->rbuf.data) - 1;
 }
 
 static int dialer_recv(struct dialer *restrict d)
@@ -1623,7 +1608,7 @@ static int dialer_recv(struct dialer *restrict d)
 		d->syserr = sockerr;
 		return -1;
 	}
-	/* a re-peek re-reads bytes already counted in rbuf.len, so recompute the
+	/* A re-peek rereads bytes already counted in rbuf.len, so recompute the
 	 * total relative to `buf` (== d->next) instead of accumulating nrecv */
 	d->rbuf.len = (size_t)(buf - d->rbuf.data) + (size_t)nrecv;
 	LOG_BIN_F(
@@ -1635,13 +1620,13 @@ static int dialer_recv(struct dialer *restrict d)
 		return ret;
 	}
 	if (ret == 0) {
-		/* restore default */
+		/* Restore default */
 		LOG_SOCKOPT(
 			"socket_rcvlowat", socket_rcvlowat(d->w_socket.fd, 1));
 		return 0;
 	}
 	const size_t want = (d->rbuf.data + d->rbuf.len) - d->next + ret;
-	/* want counts from d->next, so bound it by the peek window: a larger
+	/* Want counts from d->next, so bound it by the peek window: a larger
 	 * SO_RCVLOWAT could never be met by a peek, and the dial would stall */
 	if (want > rbuf_window(d)) {
 		DIALER_LOG(DEBUG, d, "recv: header too long");
@@ -1653,7 +1638,7 @@ static int dialer_recv(struct dialer *restrict d)
 	return 1;
 }
 
-/* core of the dialer state machine: the proxy handshakes (EV_READ). The
+/* Core of the dialer state machine: the proxy handshakes (EV_READ). The
  * connection that carries them is established by the attempts (EV_WRITE),
  * which hand their winning socket over here. */
 static void socket_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
@@ -1674,7 +1659,7 @@ static void socket_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 		return;
 	}
 
-	/* handshake done, advance to the next hop */
+	/* Handshake done, advance to the next hop */
 	d->rbuf.len = 0;
 	d->next = d->rbuf.data;
 	d->jump++;
@@ -1713,7 +1698,7 @@ attempt_open(struct dialer *restrict d, const struct sockaddr *restrict sa)
 		return -1;
 	}
 
-	/* use the error code returned by the setters, not errno */
+	/* Use the error code returned by the setters, not errno */
 	int setup_err = socket_set_cloexec(fd);
 	if (setup_err == 0) {
 		setup_err = socket_set_nonblock(fd);
@@ -1733,7 +1718,7 @@ attempt_open(struct dialer *restrict d, const struct sockaddr *restrict sa)
 	socket_tune_tcp(fd, conf);
 #if WITH_TCP_FASTOPEN_CONNECT
 	if (conf->tcp_fastopen_connect) {
-		/* opportunistic; falls back to a normal handshake on failure */
+		/* Opportunistic; falls back to a normal handshake on failure */
 		LOG_SOCKOPT(
 			"socket_set_fastopen_connect",
 			socket_set_fastopen_connect(fd, true));
@@ -1747,7 +1732,7 @@ attempt_open(struct dialer *restrict d, const struct sockaddr *restrict sa)
 	if (connect(fd, sa, sa_len(sa)) != 0) {
 		const int err = errno;
 		if (err != EINTR && err != EINPROGRESS) {
-			/* only at DEBUG: another address may still carry the
+			/* Only at DEBUG: another address may still carry the
 			 * dial, and the owner logs the failure that ends it */
 			if (LOGLEVEL(DEBUG)) {
 				char addr_str[64];
@@ -1776,7 +1761,7 @@ static bool attempt_next(struct dialer *restrict d, struct ev_loop *loop)
 		const size_t i = d->next_addr++;
 		const struct sockaddr *restrict sa = &d->addr[i].sa;
 		if (!check_outbound_sa(d->conf, sa)) {
-			/* the policy bars this address, not the destination:
+			/* The policy bars this address, not the destination:
 			 * carry on to the next, and report a blocked dial only
 			 * if no address is left to report anything else */
 			if (d->err == DIALER_OK) {
@@ -1794,7 +1779,7 @@ static bool attempt_next(struct dialer *restrict d, struct ev_loop *loop)
 		ev_io_start(loop, w);
 		d->num_inflight++;
 		if (d->next_addr < d->num_addr) {
-			/* let the next address join this attempt once it has
+			/* Let the next address join this attempt once it has
 			 * had the delay to itself */
 			ev_timer_again(loop, &d->w_delay);
 		} else {
@@ -1810,10 +1795,10 @@ static bool attempt_next(struct dialer *restrict d, struct ev_loop *loop)
 static void
 attempt_win(struct dialer *restrict d, struct ev_loop *loop, const int fd)
 {
-	/* the losers have nothing left to win, and the handshake wants the
+	/* The losers have nothing left to win, and the handshake wants the
 	 * dialer's one socket watcher to itself */
 	attempt_stop(d, loop, fd);
-	/* an address that failed before this one recorded its error; the dial
+	/* An address that failed before this one recorded its error; the dial
 	 * is not failing after all */
 	d->err = DIALER_OK;
 	d->syserr = 0;
@@ -1824,11 +1809,19 @@ attempt_win(struct dialer *restrict d, struct ev_loop *loop, const int fd)
 		return;
 	}
 
-	/* install fd on the watcher before dispatching: send_dispatch() sends
+	/* Install fd on the watcher before dispatching: send_dispatch() sends
 	 * the first handshake through d->w_socket.fd; on failure dialer_stop()
 	 * closes it (dialed_fd is still -1) */
 	d->state = DIALER_STATE_HANDSHAKE1;
 	ev_io_set(&d->w_socket, fd, EV_READ);
+	d->rbuf.data = malloc(DIALER_RBUF_SIZE);
+	if (d->rbuf.data == NULL) {
+		d->err = DIALER_ERR_SYSTEM;
+		d->syserr = ENOMEM;
+		ev_invoke(loop, &d->w_finish, EV_CUSTOM);
+		return;
+	}
+	d->next = d->rbuf.data;
 	if (!send_dispatch(d)) {
 		ev_invoke(loop, &d->w_finish, EV_CUSTOM);
 		return;
@@ -1836,7 +1829,7 @@ attempt_win(struct dialer *restrict d, struct ev_loop *loop, const int fd)
 	ev_io_start(loop, &d->w_socket);
 }
 
-/* connection establishment (EV_WRITE), one watcher per address in flight */
+/* Connection establishment (EV_WRITE), one watcher per address in flight */
 static void attempt_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 {
 	CHECK_REVENTS(revents, EV_WRITE);
@@ -1851,7 +1844,7 @@ static void attempt_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 	}
 
 	if (LOGLEVEL(DEBUG)) {
-		/* each attempt watches the address of the same index */
+		/* Each attempt watches the address of the same index */
 		const size_t i = (size_t)(watcher - d->w_attempt);
 		ASSERT(i < d->num_addr);
 		char addr_str[64];
@@ -1873,7 +1866,7 @@ static void attempt_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 	}
 }
 
-/* the running attempts have had their delay; let the next address race them */
+/* The running attempts have had their delay; let the next address race them */
 static void
 attempt_delay_cb(struct ev_loop *loop, ev_timer *watcher, const int revents)
 {
@@ -1885,9 +1878,9 @@ attempt_delay_cb(struct ev_loop *loop, ev_timer *watcher, const int revents)
 	}
 }
 
-/* Begin connecting: the first address is tried at once and the rest follow it
- * as the delay elapses or an attempt fails. Returns false when not one attempt
- * could be started, d->err telling which address failed how. */
+/* Try the first address immediately, then start further attempts as the delay
+ * elapses or an attempt fails. Return false if no attempt could be started;
+ * d->err describes the failure. */
 static bool connect_start(struct dialer *restrict d, struct ev_loop *loop)
 {
 	ASSERT(d->num_addr > 0);
@@ -1917,7 +1910,7 @@ static void resolve_cb(
 		return;
 	}
 
-	/* the name carries the port for every address it resolved to */
+	/* The name carries the port for every address it resolved to */
 	ASSERT(num_addr <= ARRAY_SIZE(d->addr));
 	for (size_t i = 0; i < num_addr; i++) {
 		d->addr[i] = addr[i];
@@ -1972,8 +1965,9 @@ static void dialer_reset(struct dialer *restrict d)
 	for (size_t i = 0; i < ARRAY_SIZE(d->w_attempt); i++) {
 		d->w_attempt[i].fd = -1;
 	}
-	d->next = d->rbuf.data;
-	BUF_INIT(d->rbuf, 0);
+	d->next = NULL;
+	d->rbuf.data = NULL;
+	d->rbuf.len = 0;
 }
 
 void dialer_init(
@@ -2125,7 +2119,7 @@ void dialer_cancel(struct dialer *restrict d, struct ev_loop *restrict loop)
 	if (d->state == DIALER_STATE_DONE) {
 		return;
 	}
-	LOGD_F("dialer [%p]: request cancelled", (void *)d->req);
+	LOGD_F("dialer [%p]: request canceled", (void *)d->req);
 
 	d->err = DIALER_CANCELLED;
 	d->syserr = 0;

@@ -76,6 +76,8 @@ void *test_context_malloc(const size_t size)
  * server borrowed by a context alive until that context has been finalized. */
 struct socks_fixture {
 	struct server server;
+	struct config config;
+	max_align_t resolver_tag;
 	struct ev_loop *loop;
 	int fds[64];
 	size_t num_fds;
@@ -195,7 +197,7 @@ static void fixture_begin(struct testing_ctx *_t_)
 	T_CLEANUP(fixture_cleanup, fixture);
 }
 
-/* test-only definition of struct globals, used to stub G.conf/G.ruleset */
+/* Test-only definition of struct globals, used to stub G.conf/G.ruleset */
 struct globals {
 	const struct config *conf;
 	struct resolver *resolver;
@@ -330,11 +332,11 @@ static void vclock_stop(void)
 int test_socket_set_cloexec(int fd);
 int test_socket_set_nonblock(int fd);
 
-/* no socket setup can fail this way, so a report of it can only have come from
+/* No socket setup can fail this way, so a report of it can only have come from
  * the global errno */
 enum { STALE_ERRNO = EDOM };
 
-/* one-shot failures; 0 lets the call through */
+/* One-shot failures; 0 lets the call through */
 static int g_cloexec_fail_errno;
 static int g_nonblock_fail_errno;
 static struct {
@@ -382,6 +384,7 @@ ssize_t real_sendto(
 
 static struct {
 	bool drop;
+	int error;
 	uint_least32_t calls;
 	union sockaddr_max dest;
 	socklen_t destlen;
@@ -400,7 +403,32 @@ ssize_t test_sendto(
 	memcpy(&g_udp_send.dest, dest, destlen);
 	g_udp_send.destlen = destlen;
 	g_udp_send.len = len;
+	if (g_udp_send.error != 0) {
+		errno = g_udp_send.error;
+		return -1;
+	}
 	return (ssize_t)len;
+}
+
+/* Record the entries visited by a lookup for one selected IPv4 target. */
+static struct {
+	union sockaddr_max target;
+	in_port_t ports[32];
+	size_t count;
+} g_target_scan;
+
+bool test_sa_equals(const struct sockaddr *a, const struct sockaddr *b);
+
+bool test_sa_equals(const struct sockaddr *a, const struct sockaddr *b)
+{
+	if (g_target_scan.target.sa.sa_family == AF_INET &&
+	    sa_equals(&g_target_scan.target.sa, b)) {
+		T_CHECK(a->sa_family == AF_INET);
+		T_CHECK(g_target_scan.count < ARRAY_SIZE(g_target_scan.ports));
+		g_target_scan.ports[g_target_scan.count++] =
+			ntohs(((const struct sockaddr_in *)a)->sin_port);
+	}
+	return sa_equals(a, b);
 }
 
 /* Client and target fixtures inject real datagrams even while relay output is
@@ -632,6 +660,11 @@ static struct {
 	bool dialreq_available;
 
 	enum stub_dialer_mode dialer_mode;
+	uint_least64_t *dialer_byt_sent, *dialer_byt_recv;
+	struct ev_loop *dialer_loop;
+	const struct config *dialer_conf;
+	struct resolver *dialer_resolver;
+	struct server *dialer_server;
 	enum dialer_error dialer_err;
 	int dialer_syserr;
 	int dialer_success_fd;
@@ -643,14 +676,16 @@ static struct {
 	struct ruleset_callback *ruleset_pending_cb;
 	uint_least32_t ruleset_cancel_count;
 	uint_least32_t ruleset_dispatch_count;
-	/* the credentials socks.c handed to the last ruleset_dispatch(), copied
+	/* The credentials socks.c handed to the last ruleset_dispatch(), copied
 	 * out of the request buffer they point into */
 	char *ruleset_username;
 	size_t ruleset_username_len;
 	char *ruleset_password;
 	size_t ruleset_password_len;
-	/* the request address of the last ruleset_dispatch() */
+	/* The request address of the last ruleset_dispatch() */
 	char *ruleset_request;
+	int ruleset_atype;
+	struct ruleset *dispatched_ruleset;
 	/* TCP_NODELAY and SO_KEEPALIVE on the upstream fd the last
 	 * transfer_serve() took, or -1 when none was read */
 	int xfer_dial_nodelay;
@@ -675,10 +710,11 @@ static void stub_reset(void)
 	/* Restore virtual time and logging after either a scenario or a case. */
 	vclock_stop();
 	logcap_stop();
-	/* clear an arm a prior case may have left unconsumed on a failure path */
+	/* Clear an arm a prior case may have left unconsumed on a failure path */
 	g_cloexec_fail_errno = 0;
 	g_nonblock_fail_errno = 0;
 	memset(&g_udp_send, 0, sizeof(g_udp_send));
+	memset(&g_target_scan, 0, sizeof(g_target_scan));
 	g_socket_setup.cloexec_calls = 0;
 	g_socket_setup.nonblock_calls = 0;
 	g_socket_setup.fd = -1;
@@ -697,6 +733,12 @@ static void stub_reset(void)
 	STUB.dialreq_free_count = 0;
 	STUB.dialreq_available = false;
 	STUB.dialer_mode = STUB_DIALER_NONE;
+	STUB.dialer_byt_sent = NULL;
+	STUB.dialer_byt_recv = NULL;
+	STUB.dialer_loop = NULL;
+	STUB.dialer_conf = NULL;
+	STUB.dialer_resolver = NULL;
+	STUB.dialer_server = NULL;
 	STUB.dialer_err = DIALER_OK;
 	STUB.dialer_syserr = 0;
 	STUB.dialer_success_fd = -1;
@@ -717,11 +759,13 @@ static void stub_reset(void)
 	STUB.ruleset_password_len = 0;
 	free(STUB.ruleset_request);
 	STUB.ruleset_request = NULL;
+	STUB.ruleset_atype = -1;
+	STUB.dispatched_ruleset = NULL;
 	G.ruleset = NULL;
 	test_conf_reset();
 }
 
-/* set the minimal server fields required by production code */
+/* Set the minimal server fields required by production code */
 static void test_server_init(struct server *restrict s)
 {
 	s->conf = &test_conf;
@@ -850,8 +894,8 @@ void dialer_init(
 	struct dialer *restrict d, const struct dialer_cb *callback,
 	uint_least64_t *byt_sent, uint_least64_t *byt_recv)
 {
-	(void)byt_sent;
-	(void)byt_recv;
+	STUB.dialer_byt_sent = byt_sent;
+	STUB.dialer_byt_recv = byt_recv;
 	d->finish_cb = *callback;
 	d->err = DIALER_OK;
 	d->syserr = 0;
@@ -866,9 +910,10 @@ void dialer_do(
 	free(STUB.dialer_request);
 	STUB.dialer_request = stub_dialreq_copy(req, 0);
 	T_CHECK(STUB.dialer_request != NULL);
-	(void)conf;
-	(void)resolver;
-	(void)server;
+	STUB.dialer_loop = loop;
+	STUB.dialer_conf = conf;
+	STUB.dialer_resolver = resolver;
+	STUB.dialer_server = server;
 
 	STUB.dialer_do_count++;
 	switch (STUB.dialer_mode) {
@@ -944,7 +989,7 @@ bool transfer_serve(
 			STUB.xfer_dial_keepalive = -1;
 		}
 	}
-	/* the real transfer_serve takes ownership of both fds on success and
+	/* The real transfer_serve takes ownership of both fds on success and
 	 * closes them in release_ctx; emulate that so they do not leak */
 	(void)fixture_close(acc_fd);
 	(void)fixture_close(dial_fd);
@@ -1016,8 +1061,8 @@ bool ruleset_dispatch(
 	const struct ruleset_credentials *restrict creds,
 	struct ruleset_callback *callback)
 {
-	(void)r;
-	(void)atype;
+	STUB.dispatched_ruleset = r;
+	STUB.ruleset_atype = atype;
 	free(STUB.ruleset_request);
 	STUB.ruleset_request = stub_memdup(request, strlen(request));
 	free(STUB.ruleset_username);
@@ -1097,7 +1142,7 @@ static void recv_reply_cb(struct ev_loop *loop, ev_io *w, const int revents)
 		}
 		if (n == 0) {
 			c->eof = true;
-			return; /* peer closed */
+			return; /* Peer closed */
 		}
 		if (errno == EINTR) {
 			continue;
@@ -1139,7 +1184,7 @@ static ssize_t recv_reply(
 
 /* Watchers invoked during the current drive_loop() round. A custom
  * invoke-pending callback accumulates ev_pending_count() so a round that
- * invokes none can be recognised as quiescence. */
+ * invokes none can be recognized as quiescence. */
 static unsigned int g_drive_invoked;
 
 static void drive_invoke_pending(struct ev_loop *loop)
@@ -1148,7 +1193,7 @@ static void drive_invoke_pending(struct ev_loop *loop)
 	ev_invoke_pending(loop);
 }
 
-/* Non-blocking rounds drain reachable I/O until none is ready. The step bound
+/* Nonblocking rounds drain reachable I/O until none is ready. The step bound
  * backstops a runaway watcher even when virtual time is frozen. */
 static bool drive_loop_until_quiet(struct ev_loop *loop)
 {
@@ -1226,7 +1271,7 @@ static void serve_payload_from(
 
 	T_CHECK(fixture_socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
 	T_CHECK(sv[0] >= 0 && sv[1] >= 0);
-	/* production dispatches accepted fds non-blocking; match it so the
+	/* Production dispatches accepted fds nonblocking; match it so the
 	 * EAGAIN paths in socks_recv/send_rsp are exercised */
 	T_CHECK(socket_set_nonblock(sv[0]) == 0);
 	fixture_serve(s, loop, sv[0], client_sa);
@@ -1686,7 +1731,7 @@ static size_t make_socks_payload(
 struct fuzz_socks_reach {
 	/* dialer_do() calls: a well-formed CONNECT got a dialreq */
 	size_t dialed;
-	/* sessions still active once their input was consumed, which only the
+	/* Sessions still active once their input was consumed, which only the
 	 * crossed deadline tore down */
 	size_t timed_out;
 };
@@ -1694,7 +1739,7 @@ struct fuzz_socks_reach {
 static void fuzz_socks_once(
 	struct prng *restrict p, struct fuzz_socks_reach *restrict reach)
 {
-	/* not STUB_DIALER_SUCCESS: its unconnected upstream socket would take
+	/* Not STUB_DIALER_SUCCESS: its unconnected upstream socket would take
 	 * the fuzzed pipelined bytes and raise SIGPIPE */
 	static const enum stub_dialer_mode dialer_modes[] = {
 		STUB_DIALER_NONE,
@@ -1733,7 +1778,7 @@ static void fuzz_socks_once(
 	sv[0] = -1;
 	T_CHECK(write_all(sv[1], input, len) == 0);
 	T_CHECK(shutdown(sv[1], SHUT_WR) == 0);
-	/* the whole input and its EOF are queued: run what they trigger */
+	/* The whole input and its EOF are queued: run what they trigger */
 	drive_loop(loop);
 	if (ev_run(loop, EVRUN_NOWAIT)) {
 		reach->timed_out++;
@@ -1760,7 +1805,7 @@ T_DECLARE_CASE(fuzz_socks)
 	for (size_t i = 0; i < fuzz_iterations; i++) {
 		fuzz_socks_once(&p, &reach);
 	}
-	/* a FUZZ_ITER-shortened run may draw neither shape */
+	/* A FUZZ_ITER-shortened run may draw neither shape */
 	if (fuzz_iterations >= FUZZ_DEFAULT_ITERATIONS) {
 		T_EXPECT(reach.dialed > 0);
 		T_EXPECT(reach.timed_out > 0);
@@ -1866,6 +1911,26 @@ T_DECLARE_CASE(fuzz_udp_relay)
 	}
 }
 
+T_DECLARE_CASE(socks5_message_lengths)
+{
+	unsigned char hdr[] = { SOCKS5, SOCKS5CMD_CONNECT, 0,
+				SOCKS5ADDR_DOMAIN };
+	T_EXPECT_EQ(socks5_msglen(hdr[3], hdr, sizeof(hdr)), 5u);
+
+	unsigned char domain[] = { SOCKS5, SOCKS5CMD_CONNECT, 0,
+				   SOCKS5ADDR_DOMAIN, 0 };
+	T_EXPECT_EQ(socks5_msglen(domain[3], domain, sizeof(domain)), 7u);
+	domain[4] = 255;
+	T_EXPECT_EQ(socks5_msglen(domain[3], domain, sizeof(domain)), 262u);
+
+	hdr[3] = SOCKS5ADDR_IPV4;
+	T_EXPECT_EQ(socks5_msglen(hdr[3], hdr, sizeof(hdr)), 10u);
+	hdr[3] = SOCKS5ADDR_IPV6;
+	T_EXPECT_EQ(socks5_msglen(hdr[3], hdr, sizeof(hdr)), 22u);
+	hdr[3] = 0;
+	T_EXPECT_EQ(socks5_msglen(hdr[3], hdr, sizeof(hdr)), 0u);
+}
+
 /* -------------------------------------------------------------------------
  * regression - protocol handshake, addressing, auth, bind/udp and dialer
  * error cases driven over a socketpair.
@@ -1895,7 +1960,7 @@ T_DECLARE_CASE(invalid_version_rejected)
 	{
 		unsigned char rsp[16];
 		const ssize_t n = recv_nowait(peer_fd, rsp, sizeof(rsp));
-		T_EXPECT(n == 0 || (n < 0 && errno == EAGAIN));
+		T_EXPECT_EQ(n, (ssize_t)0);
 	}
 
 	T_CHECK(fixture_close(peer_fd) == 0);
@@ -1920,7 +1985,7 @@ T_DECLARE_CASE(socks5_request_version_rejected)
 		0x05,
 		0x01,
 		0x00,
-		/* request: version 4 (wrong), CONNECT, rsv, IPv4 1.2.3.4:80 */
+		/* Request: version 4 (wrong), CONNECT, rsv, IPv4 1.2.3.4:80 */
 		0x04,
 		0x01,
 		0x00,
@@ -1947,7 +2012,7 @@ T_DECLARE_CASE(socks5_request_version_rejected)
 	serve_payload(loop, s, req, sizeof(req), &peer_fd);
 
 	{
-		/* the auth-method reply still arrives ... */
+		/* The auth-method reply still arrives ... */
 		unsigned char rsp[64];
 		const ssize_t n =
 			recv_reply(loop, peer_fd, rsp, sizeof(rsp), 2);
@@ -1960,7 +2025,7 @@ T_DECLARE_CASE(socks5_request_version_rejected)
 	}
 	drive_loop(loop);
 	{
-		/* the connection is dropped, not left half-open: rejecting the bad
+		/* The connection is dropped, not left half-open: rejecting the bad
 		 * version finalizes the session synchronously (gc_unref -> finalize
 		 * -> socket_close in recv_cb), so the peer read observes EOF, not a
 		 * still-open EAGAIN */
@@ -2118,7 +2183,7 @@ T_DECLARE_CASE(socks5_valid_ipv4_request_connect_fail_rsp)
 	T_CHECK(loop != NULL);
 	s->loop = loop;
 	stub_reset();
-	/* parse succeeds and a dialreq is built, so SOCKS5RSP_FAIL comes from
+	/* Parse succeeds and a dialreq is built, so SOCKS5RSP_FAIL comes from
 	 * the dialer failing -- not from dialreq_new() returning NULL */
 	STUB.dialreq_available = true;
 	STUB.dialer_mode = STUB_DIALER_FAIL;
@@ -2228,6 +2293,16 @@ T_DECLARE_CASE(socks5_valid_ipv6_request_connect_fail_rsp)
 	fixture_destroy(loop, s);
 }
 
+T_DECLARE_SUBCASE(expect_dialer_handoff, const struct server *s)
+{
+	T_EXPECT(STUB.dialer_byt_sent == &s->stats.byt_dial_send);
+	T_EXPECT(STUB.dialer_byt_recv == &s->stats.byt_dial_recv);
+	T_EXPECT(STUB.dialer_loop == s->loop);
+	T_EXPECT(STUB.dialer_conf == s->conf);
+	T_EXPECT(STUB.dialer_resolver == s->resolver);
+	T_EXPECT(STUB.dialer_server == s);
+}
+
 T_DECLARE_CASE(socks5_connect_inherits_base_proxy_chain)
 {
 	fixture_begin(_t_);
@@ -2244,6 +2319,9 @@ T_DECLARE_CASE(socks5_connect_inherits_base_proxy_chain)
 	struct server *const s = fixture_server();
 	s->loop = loop;
 	test_server_init(s);
+	current_fixture->config = test_conf;
+	s->conf = &current_fixture->config;
+	s->resolver = (struct resolver *)&current_fixture->resolver_tag;
 	struct dialreq *base =
 		calloc(1, sizeof(*base) + 2 * sizeof(base->proxy[0]));
 	T_CHECK(base != NULL);
@@ -2266,6 +2344,7 @@ T_DECLARE_CASE(socks5_connect_inherits_base_proxy_chain)
 	s->basereq = NULL;
 
 	T_EXPECT_EQ(STUB.dialer_do_count, 1);
+	T_CALL_SUBCASE(expect_dialer_handoff, s);
 	T_CHECK(STUB.dialer_request != NULL);
 	T_EXPECT_EQ(STUB.dialer_request->addr.type, ATYP_INET);
 	T_EXPECT_EQ(
@@ -2452,7 +2531,7 @@ T_DECLARE_CASE(socks5_connect_timeout_rsp_ttl_expired)
 	test_conf.auth_required = false;
 	test_conf.timeout = 0.02;
 
-	/* drive the request handshake under a virtual clock so the connect
+	/* Drive the request handshake under a virtual clock so the connect
 	 * timeout fires deterministically without a wall-clock wait */
 	vclock_start();
 	struct ev_loop *loop = fixture_loop_new(0);
@@ -2461,10 +2540,10 @@ T_DECLARE_CASE(socks5_connect_timeout_rsp_ttl_expired)
 	test_server_init(s);
 
 	serve_payload(loop, s, req, sizeof(req), &peer_fd);
-	/* pump until the dialer is issued: the connection is now in the connect
+	/* Pump until the dialer is issued: the connection is now in the connect
 	 * state with w_timeout armed */
 	vclock_pump_until(loop, &STUB.dialer_do_count);
-	/* cross the deadline; the next pump fires w_timeout in the connect state */
+	/* Cross the deadline; the next pump fires w_timeout in the connect state */
 	vclock_advance(test_conf.timeout + 1.0);
 
 	{
@@ -2525,7 +2604,7 @@ T_DECLARE_CASE(socks5_bind_rejected_under_ruleset)
 	};
 
 	stub_reset();
-	test_conf.socks5_bind = true; /* allowed by config... */
+	test_conf.socks5_bind = true; /* Allowed by config... */
 	G.ruleset =
 		(struct ruleset *)&test_conf; /* ...but a ruleset is active */
 
@@ -2581,6 +2660,63 @@ T_DECLARE_CASE(socks4_connect_timeout_rejected)
 	T_CHECK(fixture_close(peer_fd) == 0);
 	fixture_destroy(loop, s);
 	vclock_stop();
+}
+
+T_DECLARE_CASE(socks5_address_type_reaches_ruleset)
+{
+	fixture_begin(_t_);
+	static const struct {
+		unsigned char req[25];
+		size_t len;
+		int atype;
+		const char *request;
+	} cases[] = {
+		{ { 0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x01, 192, 0, 2, 7,
+		    0x00, 0x50 },
+		  13,
+		  ATYP_INET,
+		  "192.0.2.7:80" },
+		{ { 0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x04, 0x20, 0x01,
+		    0x0d, 0xb8, 0,    0,    0,	  0,	0,    0,    0,
+		    0,	  0,	0,    0,    1,	  0x01, 0xbb },
+		  25,
+		  ATYP_INET6,
+		  "[2001:db8::1]:443" },
+		{ { 0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x03,
+		    11,	  'e',	'x',  'a',  'm',  'p',	'l',
+		    'e',  '.',	'c',  'o',  'm',  0x00, 0x35 },
+		  21,
+		  ATYP_DOMAIN,
+		  "example.com:53" },
+	};
+	for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+		stub_reset();
+		struct ev_loop *loop = fixture_loop_new(0);
+		struct server *const s = fixture_server();
+		T_CHECK(loop != NULL);
+		G.ruleset = (struct ruleset *)&test_conf;
+		STUB.ruleset_mode = STUB_RULESET_ASYNC_OK;
+		const int peer_fd = serve_socks5_noauth(
+			loop, s, cases[i].req, cases[i].len);
+		ev_run(loop, EVRUN_NOWAIT);
+		T_CHECK(s->stats.num_request == 1);
+		T_CHECK(STUB.ruleset_dispatch_count == 0);
+		static max_align_t replacement;
+		s->ruleset = (struct ruleset *)&replacement;
+		drive_loop(loop);
+
+		T_EXPECT_EQ(STUB.ruleset_dispatch_count, 1);
+		T_EXPECT(
+			STUB.dispatched_ruleset ==
+			(struct ruleset *)&replacement);
+		T_EXPECT_EQ(STUB.ruleset_atype, cases[i].atype);
+		T_CHECK(STUB.ruleset_request != NULL);
+		T_EXPECT(strcmp(STUB.ruleset_request, cases[i].request) == 0);
+		T_EXPECT_EQ(STUB.dialer_do_count, 0);
+
+		T_CHECK(fixture_close(peer_fd) == 0);
+		fixture_destroy(loop, s);
+	}
 }
 
 T_DECLARE_CASE(socks5_ruleset_async_then_dialer_fail_noallowed)
@@ -2754,12 +2890,12 @@ T_DECLARE_CASE(socks5_ruleset_async_cancelled_on_timeout)
 	T_CHECK(loop != NULL);
 
 	peer_fd = serve_socks5_noauth(loop, s, req, sizeof(req));
-	/* pump until the async ruleset is dispatched: the connection now sits in
+	/* Pump until the async ruleset is dispatched: the connection now sits in
 	 * STATE_PROCESS holding a ruleset_state, waiting on a finish that never
 	 * comes */
 	vclock_pump_until(loop, &STUB.ruleset_dispatch_count);
 	T_EXPECT(STUB.ruleset_pending_cb != NULL);
-	/* cross the deadline; the next pump fires w_timeout in STATE_PROCESS */
+	/* Cross the deadline; the next pump fires w_timeout in STATE_PROCESS */
 	vclock_advance(test_conf.timeout + 1.0);
 
 	{
@@ -2831,7 +2967,7 @@ T_DECLARE_CASE(socks5_dialer_success_transfer_finished)
 	fixture_destroy(loop, s);
 }
 
-/* The context finalizes after the hand-off moved its descriptor out, so the
+/* The context finalizes after the handoff moved its descriptor out, so the
  * closing line has none to name. It must print no fd field at all: [fd:-1]
  * names nothing, and the remembered number may already belong to another
  * connection. Lines emitted while the context still owns the descriptor keep
@@ -2860,7 +2996,7 @@ T_DECLARE_CASE(socks5_close_log_omits_handed_off_fd)
 
 	T_EXPECT(logcap_line("closing, state=", line, sizeof(line)));
 	T_EXPECT(strstr(line, "[fd:") == NULL);
-	/* the same session named its descriptor while it still owned one */
+	/* The same session named its descriptor while it still owned one */
 	T_EXPECT(logcap_line(": connect\n", line, sizeof(line)));
 	T_EXPECT(strstr(line, "[fd:") != NULL);
 
@@ -2887,11 +3023,11 @@ T_DECLARE_CASE(socks5_pipelined_bytes_forwarded_to_upstream)
 	static const unsigned char payload[] = "hello upstream";
 	const unsigned char
 		req[] = {
-			0x05, 0x01, 0x00, /* auth negotiation: NOAUTH */
+			0x05, 0x01, 0x00, /* Auth negotiation: NOAUTH */
 			0x05, 0x01, 0x00, 0x01, 0x01, 0x02, 0x03, 0x04,
-			0x00, 0x50, /* connect 1.2.3.4:80 */
+			0x00, 0x50, /* Connect 1.2.3.4:80 */
 			'h',  'e',  'l',  'l',	'o',  ' ',  'u',  'p',
-			's',  't',  'r',  'e',	'a',  'm', /* pipelined payload */
+			's',  't',  'r',  'e',	'a',  'm', /* Pipelined payload */
 		};
 
 	/* socks5_sendrsp() calls getsockname() on the dialed fd to report a
@@ -2942,7 +3078,7 @@ T_DECLARE_CASE(socks5_pipelined_bytes_forwarded_to_upstream)
 		T_EXPECT_EQ(n, (ssize_t)sizeof(got));
 		T_EXPECT(memcmp(got, payload, sizeof(got)) == 0);
 	}
-	/* the replayed bytes bypass the relay, so only the readahead call site
+	/* The replayed bytes bypass the relay, so only the readahead call site
 	 * can count them; uncounted, they would be missing from the uplink */
 	T_EXPECT((uintmax_t)s->byt_up >= (uintmax_t)(sizeof(payload) - 1));
 
@@ -2994,9 +3130,9 @@ T_DECLARE_CASE(socks5_connect_reply_reports_outbound_sockname)
 	int ctl_listen_fd = -1, client_fd = -1, accepted_fd = -1;
 	int up_listen_fd = -1, upstream_fd = -1, upstream_peer_fd = -1;
 	const unsigned char req[] = {
-		0x05, 0x01, 0x00, /* auth negotiation: NOAUTH */
+		0x05, 0x01, 0x00, /* Auth negotiation: NOAUTH */
 		0x05, 0x01, 0x00, 0x01, 0x01,
-		0x02, 0x03, 0x04, 0x00, 0x50, /* connect 1.2.3.4:80 */
+		0x02, 0x03, 0x04, 0x00, 0x50, /* Connect 1.2.3.4:80 */
 	};
 
 	T_CHECK(loop != NULL);
@@ -3005,7 +3141,7 @@ T_DECLARE_CASE(socks5_connect_reply_reports_outbound_sockname)
 	test_conf.auth_required = false;
 	test_server_init(s);
 
-	/* control connection: the accepted fd's local host is 127.0.0.2 */
+	/* Control connection: the accepted fd's local host is 127.0.0.2 */
 	ctl_listen_fd = fixture_socket(AF_INET, SOCK_STREAM, 0);
 	T_CHECK(ctl_listen_fd >= 0);
 	T_CHECK(bind(ctl_listen_fd, (struct sockaddr *)&ctl_sa,
@@ -3027,7 +3163,7 @@ T_DECLARE_CASE(socks5_connect_reply_reports_outbound_sockname)
 	T_CHECK(fixture_close(ctl_listen_fd) == 0);
 	T_CHECK(socket_set_nonblock(accepted_fd) == 0);
 
-	/* upstream connection: both ends on 127.0.0.1 */
+	/* Upstream connection: both ends on 127.0.0.1 */
 	struct sockaddr_in up_sa = {
 		.sin_family = AF_INET,
 		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
@@ -3053,7 +3189,7 @@ T_DECLARE_CASE(socks5_connect_reply_reports_outbound_sockname)
 	T_CHECK(getsockname(
 			upstream_fd, (struct sockaddr *)&outbound,
 			&outbound_len) == 0);
-	/* the premise of the case: the two hosts really do differ */
+	/* The premise of the case: the two hosts really do differ */
 	T_CHECK(outbound.sin_addr.s_addr != ctl_sa.sin_addr.s_addr);
 
 	STUB.dialreq_available = true;
@@ -3116,7 +3252,7 @@ T_DECLARE_CASE(socks5_bind_disabled_cmdnosupport)
 	struct ev_loop *loop = fixture_loop_new(0);
 	struct server *const s = fixture_server();
 	int peer_fd = -1;
-	/* auth + BIND request (IPv4 0.0.0.0:0) */
+	/* Auth + BIND request (IPv4 0.0.0.0:0) */
 	const unsigned char req[] = {
 		0x05, 0x01, 0x00, 0x05, SOCKS5CMD_BIND, 0x00, 0x01,
 		0x00, 0x00, 0x00, 0x00, 0x00,		0x00,
@@ -3139,7 +3275,7 @@ T_DECLARE_CASE(socks5_udp_disabled_cmdnosupport)
 	struct ev_loop *loop = fixture_loop_new(0);
 	struct server *const s = fixture_server();
 	int peer_fd = -1;
-	/* auth + UDP ASSOCIATE request (IPv4 0.0.0.0:0) */
+	/* Auth + UDP ASSOCIATE request (IPv4 0.0.0.0:0) */
 	const unsigned char req[] = {
 		0x05, 0x01, 0x00, 0x05, SOCKS5CMD_UDPASSOCIATE,
 		0x00, 0x01, 0x00, 0x00, 0x00,
@@ -3187,7 +3323,7 @@ T_DECLARE_CASE(socks5_bind_first_reply_succeeded)
 		T_EXPECT_EQ(rsp[1], SOCKS5AUTH_NOAUTH);
 		T_EXPECT_EQ(rsp[2], SOCKS5);
 		T_EXPECT_EQ(rsp[3], SOCKS5RSP_SUCCEEDED);
-		T_EXPECT_EQ(rsp[4], 0x00); /* reserved */
+		T_EXPECT_EQ(rsp[4], 0x00); /* Reserved */
 		T_EXPECT_EQ(rsp[5], SOCKS5ADDR_IPV4);
 	}
 
@@ -3309,7 +3445,7 @@ T_DECLARE_CASE(socks5_bind_data_connection_tuned)
 	}
 	drive_loop(loop);
 
-	/* the accepted connection reached the transfer with the tuning set */
+	/* The accepted connection reached the transfer with the tuning set */
 	T_EXPECT_EQ(stub_xfer_count, 1);
 	T_EXPECT_EQ(STUB.xfer_dial_nodelay, 1);
 	T_EXPECT_EQ(STUB.xfer_dial_keepalive, 1);
@@ -3357,11 +3493,11 @@ T_DECLARE_CASE(socks5_bind_setup_failure_reports_setter_errno)
 	drive_loop(loop);
 	logcap_stop();
 
-	/* the armed failure was consumed, so the BIND socket is what tripped it */
+	/* The armed failure was consumed, so the BIND socket is what tripped it */
 	T_EXPECT_EQ(g_cloexec_fail_errno, 0);
 	T_EXPECT(logcap_has_errno("socket setup", EMFILE));
 	T_EXPECT(!logcap_has_errno("socket setup", STALE_ERRNO));
-	/* the line names the session it failed, like every other socks error */
+	/* The line names the session it failed, like every other socks error */
 	char line[256];
 	T_EXPECT(logcap_line("socket setup: ", line, sizeof(line)));
 	T_EXPECT(strstr(line, "[fd:") != NULL);
@@ -3429,7 +3565,7 @@ T_DECLARE_CASE(socks5_bind_accept_setup_failure_reports_setter_errno)
 	T_EXPECT(logcap_line("socket setup: ", line, sizeof(line)));
 	T_EXPECT(strstr(line, "[fd:") != NULL);
 
-	/* the second BIND reply reports the failure instead of the peer */
+	/* The second BIND reply reports the failure instead of the peer */
 	unsigned char rsp2[32];
 	const ssize_t n2 = recv_reply(loop, peer_fd, rsp2, sizeof(rsp2), 2);
 	T_EXPECT(n2 >= 2);
@@ -3456,7 +3592,7 @@ T_DECLARE_CASE(socks5_bind_pipelined_bytes_forwarded_to_peer)
 		0x05, 0x01, 0x00, 0x05, SOCKS5CMD_BIND, 0x00, 0x01,
 		0x00, 0x00, 0x00, 0x00, 0x00,		0x00,
 	};
-	/* the BIND request followed by client bytes pipelined in the same recv */
+	/* The BIND request followed by client bytes pipelined in the same recv */
 	unsigned char req[sizeof(bind_req) + sizeof(pipelined) - 1];
 	memcpy(req, bind_req, sizeof(bind_req));
 	memcpy(req + sizeof(bind_req), pipelined, sizeof(pipelined) - 1);
@@ -3507,7 +3643,7 @@ T_DECLARE_CASE(socks5_bind_pipelined_bytes_forwarded_to_peer)
 		T_EXPECT_EQ(ng, (ssize_t)sizeof(got));
 		T_EXPECT(memcmp(got, pipelined, sizeof(got)) == 0);
 	}
-	/* the replay to the peer is the BIND path's uplink, counted the same
+	/* The replay to the peer is the BIND path's uplink, counted the same
 	 * way as the CONNECT path's */
 	T_EXPECT((uintmax_t)s->byt_up >= (uintmax_t)(sizeof(pipelined) - 1));
 
@@ -3571,7 +3707,7 @@ T_DECLARE_CASE(socks5_bind_mismatch_allows)
 	T_EXPECT_EQ(rsp2[1], SOCKS5RSP_SUCCEEDED);
 	T_EXPECT_EQ(rsp2[3], SOCKS5ADDR_IPV4);
 	logcap_stop();
-	/* a request that names a host really is a constraint: 127.0.0.1 is not
+	/* A request that names a host really is a constraint: 127.0.0.1 is not
 	 * the requested 127.0.0.2, so the warning has to stand */
 	T_EXPECT(strstr(g_logcap.buf, "BIND peer mismatch") != NULL);
 
@@ -3648,7 +3784,7 @@ T_DECLARE_CASE(socks5_bind_wildcard_matches_peer_of_other_family)
 	connector_fd = connect_v6_loopback(bind_port);
 	drive_loop(loop);
 
-	/* second reply: hdr(4) + IPv6(16) + port(2) = 22 bytes */
+	/* Second reply: hdr(4) + IPv6(16) + port(2) = 22 bytes */
 	unsigned char rsp2[32];
 	const ssize_t n2 = recv_reply(loop, peer_fd, rsp2, sizeof(rsp2), 22);
 	T_EXPECT(n2 >= 22);
@@ -3801,11 +3937,11 @@ T_DECLARE_CASE(socks5_bind_timeout_ttlexpired)
 
 	{
 		unsigned char rsp[64];
-		/* first reply: method-select (2) + BIND SUCCEEDED (10); the
+		/* First reply: method-select (2) + BIND SUCCEEDED (10); the
 		 * connection then waits on w_timeout for an inbound peer */
 		size_t off = (size_t)vclock_recv(
 			loop, peer_fd, rsp, sizeof(rsp), 12);
-		/* cross the deadline; the next pump fires w_timeout -> TTL reply */
+		/* Cross the deadline; the next pump fires w_timeout -> TTL reply */
 		vclock_advance(test_conf.timeout + 1.0);
 		off += (size_t)vclock_recv(
 			loop, peer_fd, rsp + off, sizeof(rsp) - off,
@@ -3857,7 +3993,7 @@ T_DECLARE_CASE(socks5_udp_first_reply_succeeded)
 		T_EXPECT_EQ(rsp[1], SOCKS5AUTH_NOAUTH);
 		T_EXPECT_EQ(rsp[2], SOCKS5);
 		T_EXPECT_EQ(rsp[3], SOCKS5RSP_SUCCEEDED);
-		T_EXPECT_EQ(rsp[4], 0x00); /* reserved */
+		T_EXPECT_EQ(rsp[4], 0x00); /* Reserved */
 		T_EXPECT_EQ(rsp[5], SOCKS5ADDR_IPV4);
 	}
 
@@ -3994,7 +4130,7 @@ T_DECLARE_CASE(socks5_udp_relay_roundtrip)
 	const ssize_t nrsp = recv_reply(loop, peer_fd, rsp, sizeof(rsp), 12);
 	T_EXPECT(nrsp >= 12);
 	T_EXPECT_EQ(rsp[3], SOCKS5RSP_SUCCEEDED);
-	/* the handshake never reaches socks_start_transfer, so it is only
+	/* The handshake never reaches socks_start_transfer, so it is only
 	 * accounted if socks_recv counts as it reads */
 	T_EXPECT_EQ((uintmax_t)s->stats.byt_client_recv, sizeof(req));
 	in_port_t relay_port;
@@ -4032,7 +4168,7 @@ T_DECLARE_CASE(socks5_udp_relay_roundtrip)
 	}
 
 	/* Build SOCKS5 UDP packet: RSV(2)+FRAG(1)+ATYP(1)+IPv4(4)+port(2)+data */
-	unsigned char udp_pkt[10 + 5]; /* header + "hello" */
+	unsigned char udp_pkt[10 + 5]; /* Header + "hello" */
 	udp_pkt[0] = 0;
 	udp_pkt[1] = 0; /* RSV */
 	udp_pkt[2] = 0; /* FRAG */
@@ -4061,7 +4197,7 @@ T_DECLARE_CASE(socks5_udp_relay_roundtrip)
 		T_EXPECT(n == 5);
 		T_EXPECT(memcmp(buf, "hello", 5) == 0);
 	}
-	/* the payload forwarded to the target, header stripped */
+	/* The payload forwarded to the target, header stripped */
 	T_EXPECT_EQ((uintmax_t)s->byt_up, 5);
 
 	/* Target sends reply "world" back to where the datagram came from */
@@ -4083,7 +4219,7 @@ T_DECLARE_CASE(socks5_udp_relay_roundtrip)
 		T_EXPECT_EQ(buf[3], SOCKS5ADDR_IPV4);
 		T_EXPECT(memcmp(buf + 10, "world", 5) == 0);
 	}
-	/* what reached the client socket: the rebuilt header plus the payload */
+	/* What reached the client socket: the rebuilt header plus the payload */
 	T_EXPECT_EQ((uintmax_t)s->byt_down, 15);
 
 	T_CHECK(fixture_close(client_udp) == 0);
@@ -4305,11 +4441,11 @@ T_DECLARE_CASE(socks5_udp_relay_drops_oversized_datagram)
 		       relay_out.len) == (ssize_t)sizeof(big));
 	drive_loop(loop);
 	{
-		/* the truncated datagram must not reach the client */
+		/* The truncated datagram must not reach the client */
 		T_EXPECT(recv_is_empty(client_udp));
 	}
 
-	/* a normal-size reply still passes after the drop */
+	/* A normal-size reply still passes after the drop */
 	T_CHECK(sendto(target_udp, "world", 5, 0, &relay_out.sa.sa,
 		       relay_out.len) == 5);
 	drive_loop(loop);
@@ -4411,7 +4547,7 @@ T_DECLARE_CASE(socks5_udp_relay_evicts_oldest_target_at_capacity)
 		drive_loop(loop);
 	}
 
-	/* every target was sent to from the same target-facing socket */
+	/* Every target was sent to from the same target-facing socket */
 	struct relay_out relay_out;
 	{
 		unsigned char buf[8];
@@ -4430,7 +4566,7 @@ T_DECLARE_CASE(socks5_udp_relay_evicts_oldest_target_at_capacity)
 		T_EXPECT(recv_is_empty(client_udp));
 	}
 
-	/* the most-recent target's reply still passes */
+	/* The most-recent target's reply still passes */
 	T_CHECK(sendto(target_udp[NTARGET - 1], "new", 3, 0, &relay_out.sa.sa,
 		       relay_out.len) == 3);
 	drive_loop(loop);
@@ -4519,7 +4655,7 @@ T_DECLARE_CASE(socks5_udp_relay_rejects_off_ip_first_datagram)
 			.sin_family = AF_INET,
 			.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
 		};
-		/* a different loopback address (127.0.0.2) for the off-IP host */
+		/* A different loopback address (127.0.0.2) for the off-IP host */
 		const struct sockaddr_in loop2 = {
 			.sin_family = AF_INET,
 			.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1),
@@ -4537,7 +4673,7 @@ T_DECLARE_CASE(socks5_udp_relay_rejects_off_ip_first_datagram)
 			target_udp, (struct sockaddr *)&target_bound,
 			&target_bound_len) == 0);
 
-	/* a client->target datagram addressed to the target */
+	/* A client->target datagram addressed to the target */
 	unsigned char udp_pkt[10 + 5];
 	udp_pkt[0] = 0;
 	udp_pkt[1] = 0;
@@ -4547,7 +4683,7 @@ T_DECLARE_CASE(socks5_udp_relay_rejects_off_ip_first_datagram)
 	memcpy(udp_pkt + 8, &target_bound.sin_port, 2);
 	memcpy(udp_pkt + 10, "hello", 5);
 
-	/* the off-IP host sends first: its source (127.0.0.2) does not match the
+	/* The off-IP host sends first: its source (127.0.0.2) does not match the
 	 * TCP client (127.0.0.1), so the relay drops it and does not adopt it as
 	 * the client -- nothing reaches the target */
 	T_CHECK(sendto(attacker_udp, udp_pkt, sizeof(udp_pkt), 0,
@@ -4558,7 +4694,7 @@ T_DECLARE_CASE(socks5_udp_relay_rejects_off_ip_first_datagram)
 		T_EXPECT(recv_is_empty(target_udp));
 	}
 
-	/* the real client (127.0.0.1, different UDP port) is accepted and its
+	/* The real client (127.0.0.1, different UDP port) is accepted and its
 	 * datagram is forwarded to the target */
 	T_CHECK(sendto(client_udp, udp_pkt, sizeof(udp_pkt), 0,
 		       (const struct sockaddr *)&relay_sa,
@@ -4662,7 +4798,7 @@ T_DECLARE_CASE(socks5_udp_relay_roundtrip_ipv6)
 	}
 
 	/* SOCKS5 UDP packet: RSV(2)+FRAG(1)+ATYP(1)+IPv6(16)+port(2)+data */
-	unsigned char udp_pkt[22 + 5]; /* header + "hello" */
+	unsigned char udp_pkt[22 + 5]; /* Header + "hello" */
 	udp_pkt[0] = 0;
 	udp_pkt[1] = 0; /* RSV */
 	udp_pkt[2] = 0; /* FRAG */
@@ -4993,7 +5129,7 @@ T_DECLARE_CASE(socks5_udp_relay_target_socket_bound_to_netdev)
 	T_CHECK(loop != NULL);
 	test_conf.netdev = "test0";
 	const in_port_t relay_port = udp_associate_v4(loop, s, &peer_fd);
-	/* the association alone binds nothing: the client leg stays unbound */
+	/* The association alone binds nothing: the client leg stays unbound */
 	T_EXPECT_EQ(g_bind_netdev.calls, 0);
 
 	const int target_udp = udp_loopback_socket(AF_INET);
@@ -5034,7 +5170,7 @@ T_DECLARE_CASE(socks5_udp_relay_target_socket_bound_to_netdev)
 			recv_from_relay(
 				target_udp, buf, sizeof(buf), &relay_out) == 5);
 	}
-	/* bound once, with the configured device, on the socket the datagrams
+	/* Bound once, with the configured device, on the socket the datagrams
 	 * left from -- which is not the client-facing one */
 	T_EXPECT_EQ(g_bind_netdev.calls, 1);
 	T_EXPECT(g_bind_netdev.netdev != NULL);
@@ -5429,7 +5565,7 @@ T_DECLARE_CASE(socks5_udp_frag_reassembly_timeout)
 	drive_loop(loop);
 	T_EXPECT(recv_is_empty(target_udp));
 
-	/* cross the reassembly deadline; the next pump fires the timer, which
+	/* Cross the reassembly deadline; the next pump fires the timer, which
 	 * discards the partial sequence */
 	vclock_advance(10.0);
 	drive_loop(loop);
@@ -5654,7 +5790,7 @@ T_DECLARE_CASE(socks5_udp_frag_restart_recovers)
 	unsigned char frag_a[10 + 6];
 	frag_a[0] = 0;
 	frag_a[1] = 0; /* RSV */
-	frag_a[2] = 0x01; /* first */
+	frag_a[2] = 0x01; /* First */
 	frag_a[3] = SOCKS5ADDR_IPV4;
 	memcpy(frag_a + 4, &target_bound.sin_addr, 4);
 	memcpy(frag_a + 8, &target_bound.sin_port, 2);
@@ -5794,7 +5930,7 @@ static bool udp_target_recv_runs(
 	const int fd, const unsigned char *restrict fills,
 	const size_t *restrict lens, const size_t nparts)
 {
-	/* one byte of slack, so an over-long datagram is seen as such */
+	/* One byte of slack, so an over-long datagram is seen as such */
 	unsigned char buf[IO_BUFSIZE + 1];
 	const ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
 	if (n < 0) {
@@ -5823,6 +5959,43 @@ T_DECLARE_SUBCASE(
 	T_EXPECT(recv_is_empty(rig->target_udp));
 	udp_frag_send(rig, 0x82, fills[1], lens[1]);
 	T_EXPECT(udp_target_recv_runs(rig->target_udp, fills, lens, 2));
+}
+
+T_DECLARE_CASE(socks5_udp_failed_sends_preserve_target_order)
+{
+	fixture_begin(_t_);
+	struct udp_frag_rig rig = { 0 };
+	T_CALL_SUBCASE(udp_frag_rig_open, &rig);
+	g_udp_send.drop = true;
+	rig.target_sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1);
+	const size_t capacity = ARRAY_SIZE(g_target_scan.ports);
+	for (size_t i = 1; i <= capacity; i++) {
+		rig.target_sa.sin_port = htons((in_port_t)i);
+		udp_frag_send(&rig, 0, 'x', 1);
+	}
+	/* Empty datagrams also promote the oldest and keep a front hit first. */
+	rig.target_sa.sin_port = htons(1);
+	udp_frag_send(&rig, 0, 0, 0);
+	udp_frag_send(&rig, 0, 0, 0);
+
+	g_udp_send.error = ENOBUFS;
+	rig.target_sa.sin_port = htons((in_port_t)(capacity + 1));
+	udp_frag_send(&rig, 0, 'x', 1);
+	rig.target_sa.sin_port = htons(2);
+	udp_frag_send(&rig, 0, 'x', 1);
+	T_EXPECT_EQ(g_udp_send.calls, capacity + 4);
+
+	/* Looking up a new address visits every member in recency order. */
+	g_udp_send.error = 0;
+	rig.target_sa.sin_port = htons((in_port_t)(capacity + 2));
+	g_target_scan.target.in = rig.target_sa;
+	udp_frag_send(&rig, 0, 'x', 1);
+	T_EXPECT_EQ(g_target_scan.count, capacity);
+	T_EXPECT_EQ(g_target_scan.ports[0], 1);
+	for (size_t i = 1; i < capacity; i++) {
+		T_EXPECT_EQ(g_target_scan.ports[i], capacity - i + 1);
+	}
+	udp_frag_rig_close(&rig);
 }
 
 T_DECLARE_CASE(socks5_udp_fuzz_send_boundary)
@@ -5960,13 +6133,13 @@ T_DECLARE_CASE(socks5_udp_frag_overflow_discards_sequence)
 	logcap_start(LOG_LEVEL_DEBUG);
 	udp_frag_send(&rig, 0x01, 'a', IO_BUFSIZE - 2 * (IO_BUFSIZE / 3));
 	udp_frag_send(&rig, 0x02, 'b', IO_BUFSIZE / 3);
-	/* the last fragment, one byte over the buffer */
+	/* The last fragment, one byte over the buffer */
 	udp_frag_send(&rig, 0x83, 'c', IO_BUFSIZE / 3 + 1);
 	logcap_stop();
 	T_EXPECT(strstr(g_logcap.buf, "UDP frag: reassembly overflow") != NULL);
 	T_EXPECT(recv_is_empty(rig.target_udp));
 
-	/* the sequence is gone, so the fragment it expected next is stray */
+	/* The sequence is gone, so the fragment it expected next is stray */
 	udp_frag_send(&rig, 0x83, 'd', 4);
 	T_EXPECT(recv_is_empty(rig.target_udp));
 
@@ -6110,7 +6283,7 @@ T_DECLARE_CASE(socks5_udp_domain_target_discarded)
 	/* RSV(2) FRAG(1) ATYP=DOMAIN len(1) "localhost" port(2) payload */
 	unsigned char dom_pkt[4 + 1 + 9 + 2 + 4];
 	dom_pkt[0] = dom_pkt[1] = 0x00;
-	dom_pkt[2] = 0x00; /* not fragmented */
+	dom_pkt[2] = 0x00; /* Not fragmented */
 	dom_pkt[3] = SOCKS5ADDR_DOMAIN;
 	dom_pkt[4] = 9;
 	memcpy(dom_pkt + 5, "localhost", 9);
@@ -6127,7 +6300,7 @@ T_DECLARE_CASE(socks5_udp_domain_target_discarded)
 		T_EXPECT(recv_is_empty(target_udp));
 	}
 
-	/* the relay survives it: an IPv4 datagram still forwards */
+	/* The relay survives it: an IPv4 datagram still forwards */
 	unsigned char ok_pkt[10 + 5];
 	ok_pkt[0] = ok_pkt[1] = 0x00;
 	ok_pkt[2] = 0x00;
@@ -6268,7 +6441,7 @@ T_DECLARE_CASE(socks5_unknown_command_cmdnosupport)
 	struct ev_loop *loop = fixture_loop_new(0);
 	struct server *const s = fixture_server();
 	int peer_fd = -1;
-	/* auth + unknown command 0x04 + IPv4 target */
+	/* Auth + unknown command 0x04 + IPv4 target */
 	const unsigned char req[] = {
 		0x05, 0x01, 0x00, 0x05, 0x04, 0x00, 0x01,
 		0x01, 0x02, 0x03, 0x04, 0x00, 0x50,
@@ -6325,7 +6498,7 @@ T_DECLARE_CASE(socks4_connect_success_granted)
 	int peer_fd = -1;
 	const unsigned char req[] = {
 		SOCKS4, SOCKS4CMD_CONNECT,
-		0x00,	0x50, /* port 80 */
+		0x00,	0x50, /* Port 80 */
 		0x7f,	0x00,
 		0x00,	0x01, /* 127.0.0.1 */
 		'u',	's',
@@ -6365,10 +6538,10 @@ T_DECLARE_CASE(socks4_empty_userid_connect_success_granted)
 	int peer_fd = -1;
 	const unsigned char req[] = {
 		SOCKS4, SOCKS4CMD_CONNECT,
-		0x00,	0x50, /* port 80 */
+		0x00,	0x50, /* Port 80 */
 		0x7f,	0x00,
 		0x00,	0x01, /* 127.0.0.1 */
-		0x00, /* empty USERID */
+		0x00, /* Empty USERID */
 	};
 
 	stub_reset();
@@ -6401,7 +6574,7 @@ T_DECLARE_CASE(socks4_split_request_connect_success_granted)
 	struct ev_loop *loop = fixture_loop_new(0);
 	struct server *const s = fixture_server();
 	int peer_fd = -1;
-	/* split mid-header: VN+CD+port, then DSTIP+USERID+NULL */
+	/* Split mid-header: VN+CD+port, then DSTIP+USERID+NULL */
 	const unsigned char part1[] = {
 		SOCKS4,
 		SOCKS4CMD_CONNECT,
@@ -6452,16 +6625,16 @@ T_DECLARE_CASE(socks4a_split_after_userid_connect_success_granted)
 	struct ev_loop *loop = fixture_loop_new(0);
 	struct server *const s = fixture_server();
 	int peer_fd = -1;
-	/* split exactly at the userid NULL / domain name boundary */
+	/* Split exactly at the userid NULL / domain name boundary */
 	const unsigned char part1[] = {
 		SOCKS4, SOCKS4CMD_CONNECT,
-		0x01,	0xbb, /* port 443 */
+		0x01,	0xbb, /* Port 443 */
 		0x00,	0x00,
 		0x00,	0x01, /* 0.0.0.1 -> SOCKS4A marker */
 		'u',	0x00, /* USERID "u" + NULL */
 	};
 	const unsigned char part2[] = {
-		'a', '.', 'c', 'o', 'm', 0x00, /* domain + NULL */
+		'a', '.', 'c', 'o', 'm', 0x00, /* Domain + NULL */
 	};
 
 	stub_reset();
@@ -6502,13 +6675,13 @@ T_DECLARE_CASE(socks4a_domain_connect_success_granted)
 	int peer_fd = -1;
 	const unsigned char req[] = {
 		SOCKS4, SOCKS4CMD_CONNECT,
-		0x01,	0xbb, /* port 443 */
+		0x01,	0xbb, /* Port 443 */
 		0x00,	0x00,
 		0x00,	0x01, /* 0.0.0.1 -> SOCKS4A marker */
 		'u',	0x00, /* USERID "u" + NULL */
 		'a',	'.',
 		'c',	'o',
-		'm',	0x00, /* domain + NULL */
+		'm',	0x00, /* Domain + NULL */
 	};
 
 	stub_reset();
@@ -6587,13 +6760,13 @@ T_DECLARE_CASE(socks5_domain_max_length_parses)
 	req[off++] = 0x00; /* auth: 1 method, NOAUTH */
 	req[off++] = SOCKS5;
 	req[off++] = 0x01; /* CONNECT */
-	req[off++] = 0x00; /* reserved */
+	req[off++] = 0x00; /* Reserved */
 	req[off++] = 0x03; /* ATYP domain */
-	req[off++] = 0xff; /* domain length 255 */
+	req[off++] = 0xff; /* Domain length 255 */
 	memset(req + off, 'a', 255);
 	off += 255;
 	req[off++] = 0x00;
-	req[off++] = 0x50; /* port 80 */
+	req[off++] = 0x50; /* Port 80 */
 
 	T_CHECK(loop != NULL);
 	s->loop = loop;
@@ -6625,15 +6798,15 @@ T_DECLARE_CASE(socks4a_overlong_domain_rejected)
 	req[off++] = 0x04;
 	req[off++] = 0x01; /* CONNECT */
 	req[off++] = 0x00;
-	req[off++] = 0x50; /* port 80 */
+	req[off++] = 0x50; /* Port 80 */
 	req[off++] = 0x00;
 	req[off++] = 0x00;
 	req[off++] = 0x00;
 	req[off++] = 0x01; /* 0.0.0.1 -> SOCKS4A domain follows */
-	req[off++] = 0x00; /* empty userid */
+	req[off++] = 0x00; /* Empty userid */
 	memset(req + off, 'a', 300);
 	off += 300;
-	req[off++] = 0x00; /* domain terminator */
+	req[off++] = 0x00; /* Domain terminator */
 
 	T_CHECK(loop != NULL);
 	s->loop = loop;
@@ -6662,9 +6835,9 @@ T_DECLARE_CASE(socks5_zero_length_domain_parses_then_fails)
 	struct ev_loop *loop = fixture_loop_new(0);
 	struct server *const s = fixture_server();
 	int peer_fd = -1;
-	/* auth neg + CONNECT to zero-length domain:port */
+	/* Auth neg + CONNECT to zero-length domain:port */
 	const unsigned char req[] = {
-		0x05, 0x01, 0x00, /* auth negotiation */
+		0x05, 0x01, 0x00, /* Auth negotiation */
 		0x05, 0x01, 0x00, 0x03, 0x00, 0x00, 0x50,
 	};
 
@@ -6704,7 +6877,7 @@ static int probe_lowest_fd(void)
 	return fd;
 }
 
-/* Each hand-off must release its context even when the transfer refuses both
+/* Each handoff must release its context even when the transfer refuses both
  * descriptors. No GC sweep is allowed to hide a context left behind. */
 T_DECLARE_CASE(socks5_transfer_start_failure_cleans_up)
 {
@@ -6822,13 +6995,13 @@ T_DECLARE_CASE(socks5_transfer_start_releases_descriptors)
 	T_EXPECT_EQ(stub_xfer_count, 1);
 	T_CHECK(fixture_close(peer_fd) == 0);
 
-	/* the accepted end and the dialer's socket now belong to the transfer */
+	/* The accepted end and the dialer's socket now belong to the transfer */
 	T_EXPECT_EQ(probe_lowest_fd(), before);
 
 	fixture_destroy(loop, s);
 }
 
-/* The hand-off clears ctx->accepted_fd before logging, so the fd-correlation
+/* The handoff clears ctx->accepted_fd before logging, so the fd-correlation
  * prefix has to carry the descriptor explicitly rather than read it back. */
 T_DECLARE_CASE(socks5_transfer_start_log_reports_accepted_fd)
 {
@@ -6920,7 +7093,7 @@ T_DECLARE_CASE(socks5_ruleset_forward_commit_starts_transfer)
 	T_CALL_SUBCASE(expect_socks5_reply, loop, peer_fd, SOCKS5RSP_SUCCEEDED);
 	T_EXPECT_EQ(stub_xfer_count, 1);
 	T_EXPECT_EQ(s->stats.num_halfopen, (size_t)0);
-	/* the hook clears ruleset_state, so teardown must not cancel again */
+	/* The hook clears ruleset_state, so teardown must not cancel again */
 	T_EXPECT_EQ(STUB.ruleset_cancel_count, 0);
 
 	T_CHECK(fixture_close(peer_fd) == 0);
@@ -6992,8 +7165,8 @@ T_DECLARE_CASE(socks5_userpass_credentials_reach_ruleset)
 			recv_reply(loop, peer_fd, rsp, sizeof(rsp), 6);
 		T_EXPECT(n >= 6);
 		T_EXPECT_EQ(rsp[1], SOCKS5AUTH_USERPASS);
-		T_EXPECT_EQ(rsp[3], 0x00); /* auth accepted */
-		T_EXPECT_EQ(rsp[5], SOCKS5RSP_FAIL); /* rejected by ruleset */
+		T_EXPECT_EQ(rsp[3], 0x00); /* Auth accepted */
+		T_EXPECT_EQ(rsp[5], SOCKS5RSP_FAIL); /* Rejected by ruleset */
 	}
 
 	T_CHECK(fixture_close(peer_fd) == 0);
@@ -7025,7 +7198,7 @@ T_DECLARE_CASE(socks5_userpass_max_length_credentials_reach_ruleset)
 	req[reqlen++] = SOCKS5;
 	req[reqlen++] = 0x01;
 	req[reqlen++] = SOCKS5AUTH_USERPASS;
-	req[reqlen++] = 0x01; /* auth VER */
+	req[reqlen++] = 0x01; /* Auth VER */
 	req[reqlen++] = 255;
 	memcpy(req + reqlen, username, 255);
 	reqlen += 255;
@@ -7080,7 +7253,7 @@ static size_t build_socks5_userpass_req(
 	buf[n++] = SOCKS5;
 	buf[n++] = 0x01;
 	buf[n++] = SOCKS5AUTH_USERPASS;
-	buf[n++] = 0x01; /* auth VER */
+	buf[n++] = 0x01; /* Auth VER */
 	buf[n++] = (unsigned char)ulen;
 	memcpy(buf + n, user, ulen);
 	n += ulen;
@@ -7496,7 +7669,7 @@ static size_t build_socks5_userpass_domain_req(
 	buf[n++] = SOCKS5;
 	buf[n++] = 0x01;
 	buf[n++] = SOCKS5AUTH_USERPASS;
-	buf[n++] = 0x01; /* auth VER */
+	buf[n++] = 0x01; /* Auth VER */
 	buf[n++] = (unsigned char)ulen;
 	memcpy(buf + n, user, ulen);
 	n += ulen;
@@ -7517,7 +7690,7 @@ static size_t build_socks5_userpass_domain_req(
 /* The shared verdict of the escaping cases below. */
 T_DECLARE_SUBCASE(logcap_expect_one_line_per_entry, const char *restrict want)
 {
-	/* something was logged ... */
+	/* Something was logged ... */
 	T_EXPECT(g_logcap.len > 0);
 	/* ... the capture holds the whole run, so an absence means something */
 	T_EXPECT(g_logcap.len < sizeof(g_logcap.buf) - 1);
@@ -7533,7 +7706,7 @@ T_DECLARE_SUBCASE(logcap_expect_one_line_per_entry, const char *restrict want)
 	T_EXPECT(memchr(g_logcap.buf, '\x01', g_logcap.len) == NULL);
 }
 
-/* The name and the user name a client sends are arbitrary octets (RFC 1928
+/* The name and the username a client sends are arbitrary octets (RFC 1928
  * section 5, RFC 1929 section 2), and the per-request prefix every line in the
  * module carries renders the name. Spliced in verbatim, a newline in it ended
  * the line there and left everything after it an entry the client composed
@@ -7572,19 +7745,19 @@ T_DECLARE_SUBCASE(
 	drive_loop(loop);
 	logcap_stop();
 
-	/* the ruleset saw the bytes the client sent, not the escaped form */
+	/* The ruleset saw the bytes the client sent, not the escaped form */
 	T_EXPECT(STUB.ruleset_request != NULL);
 	if (STUB.ruleset_request != NULL) {
 		T_EXPECT(
 			strcmp(STUB.ruleset_request,
 			       "a\nE forged\r\x01\x80.example:80") == 0);
 	}
-	/* the request line renders both client-chosen fields escaped */
+	/* The request line renders both client-chosen fields escaped */
 	T_CALL_SUBCASE(
 		logcap_expect_one_line_per_entry,
 		"request: username=`u\\nE forged\\r\\x01\\x80' "
 		"`a\\nE forged\\r\\x01\\x80.example:80'");
-	/* and so does the status prefix the dialer failure carries */
+	/* And so does the status prefix the dialer failure carries */
 	T_CALL_SUBCASE(
 		logcap_expect_one_line_per_entry,
 		"-> `a\\nE forged\\r\\x01\\x80.example:80': dialer: ");
@@ -7636,7 +7809,7 @@ T_DECLARE_SUBCASE(
 	T_CHECK(loop != NULL);
 	peer_fd = serve_socks5_noauth(loop, s, req, n);
 
-	/* the level the daemon runs at when none is given */
+	/* The level the daemon runs at when none is given */
 	logcap_start_sink(LOG_LEVEL_NOTICE, LOGCAP_WRITER);
 	drive_loop(loop);
 	logcap_stop();
@@ -7658,17 +7831,17 @@ T_DECLARE_CASE(socks5_status_prefix_escaped_without_ruleset)
 	T_CALL_SUBCASE(
 		expect_socks5_status_prefix_escaped, ordinary,
 		sizeof(ordinary) - 1, "-> `ordinary.example.org:80': dialer: ");
-	/* the two characters the escaping itself introduces */
+	/* The two characters the escaping itself introduces */
 	static const char quoted[] = "a'b\\c.example";
 	T_CALL_SUBCASE(
 		expect_socks5_status_prefix_escaped, quoted, sizeof(quoted) - 1,
 		"-> `a\\'b\\\\c.example:80': dialer: ");
-	/* the longest name the wire format allows, with every byte of it
+	/* The longest name the wire format allows, with every byte of it
 	 * escaped: the prefix buffer is sized for exactly this, so a name is
 	 * never cut short into something shorter that reads as legitimate */
 	char longest[UINT8_MAX];
 	memset(longest, 0xff, sizeof(longest));
-	/* four characters is the widest escape any byte can need */
+	/* Four characters is the widest escape any byte can need */
 	char
 		want[CONSTSTRLEN("-> `") + 4 * sizeof(longest) +
 		     CONSTSTRLEN(":80': dialer: ") + 1];
@@ -7687,7 +7860,7 @@ T_DECLARE_CASE(socks5_status_prefix_escaped_without_ruleset)
 /* Regression: RFC 1928 section 5 calls DST.ADDR a fully qualified domain name,
  * which admits no null byte, and the resolver and the ruleset binding both take
  * the name as a C string. Carrying one truncated the request to the bytes
- * before it -- the ruleset then decided on, and the daemon dialled, a name the
+ * before it -- the ruleset then decided on, and the daemon dialed, a name the
  * client never sent -- so the request is refused instead, and no shorter name
  * is ever produced from it. */
 T_DECLARE_CASE(socks5_domain_with_null_byte_is_refused)
@@ -7726,7 +7899,7 @@ T_DECLARE_CASE(socks5_domain_with_null_byte_is_refused)
 	drive_loop(loop);
 	logcap_stop();
 
-	/* neither the ruleset nor the dialer was handed the shortened name */
+	/* Neither the ruleset nor the dialer was handed the shortened name */
 	if (STUB.ruleset_request != NULL) {
 		T_FATALF("the ruleset was handed `%s'", STUB.ruleset_request);
 	}
@@ -7949,6 +8122,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(socks_failed_expectation_cleans_fixture),
 	T_CASE(fuzz_iteration_count_parsing),
 	T_CASE(frozen_clock_progress_is_bounded),
+	T_CASE(socks5_message_lengths),
 	T_CASE(invalid_version_rejected),
 	T_CASE(socks5_request_version_rejected),
 	T_CASE(socks5_unsupported_command_rsp),
@@ -7967,6 +8141,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(socks5_bind_rejected_under_ruleset),
 	T_CASE(socks4_connect_timeout_rejected),
 	T_CASE(socks5_ruleset_reject_rsp_fail),
+	T_CASE(socks5_address_type_reaches_ruleset),
 	T_CASE(socks5_ruleset_async_then_dialer_fail_noallowed),
 	T_CASE(socks5_ruleset_async_reject_noallowed),
 	T_CASE(socks4_ruleset_async_reject_rejected),
@@ -8009,6 +8184,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(socks5_udp_relay_filters_unsolicited_source),
 	T_CASE(socks5_udp_relay_drops_oversized_datagram),
 	T_CASE(socks5_udp_relay_evicts_oldest_target_at_capacity),
+	T_CASE(socks5_udp_failed_sends_preserve_target_order),
 	T_CASE(socks5_udp_relay_rejects_off_ip_first_datagram),
 	T_CASE(socks5_udp_relay_roundtrip_ipv6),
 	T_CASE(socks5_udp_relay_ipv4_client_reaches_ipv6_target),

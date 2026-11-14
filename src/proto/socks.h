@@ -10,6 +10,7 @@
 #include "meta/minmax.h"
 
 #include <netinet/in.h>
+#include <stddef.h>
 #include <stdint.h>
 
 enum socks_version {
@@ -43,9 +44,9 @@ enum socks4_command {
 };
 
 enum socks4_response {
-	/* request granted */
+	/* Request granted */
 	SOCKS4RSP_GRANTED = 90, /* 0x5A */
-	/* request rejected or failed */
+	/* Request rejected or failed */
 	SOCKS4RSP_REJECTED = 91, /* 0x5B */
 	/* rejected: server cannot connect to identd on the client */
 	SOCKS4RSP_NOIDENTD = 92, /* 0x5C */
@@ -72,11 +73,11 @@ enum socks5_command {
 };
 
 enum socks5_response {
-	/* succeeded */
+	/* Succeeded */
 	SOCKS5RSP_SUCCEEDED = UINT8_C(0x00),
-	/* general SOCKS server failure */
+	/* General SOCKS server failure */
 	SOCKS5RSP_FAIL = UINT8_C(0x01),
-	/* connection not allowed by ruleset */
+	/* Connection not allowed by ruleset */
 	SOCKS5RSP_NOALLOWED = UINT8_C(0x02),
 	/* Network unreachable */
 	SOCKS5RSP_NETUNREACH = UINT8_C(0x03),
@@ -109,7 +110,6 @@ enum socks5_response {
 struct socks5_auth_req {
 	uint_least8_t version;
 	uint_least8_t nmethods;
-	uint_least8_t methods[];
 };
 
 struct socks5_auth_rsp {
@@ -132,7 +132,7 @@ struct socks5_hdr {
 	uint_least8_t addrtype;
 };
 
-/* wire sizes of fixed-length header regions */
+/* Wire sizes of fixed-length header regions */
 #define SOCKS4_HDR_LEN 8 /* version(1)+command(1)+port(2)+address(4) */
 #define SOCKS5_AUTH_REQ_FIXED_LEN 2 /* version(1)+nmethods(1) */
 #define SOCKS5_AUTH_RSP_LEN 2 /* version(1)+method(1) */
@@ -148,7 +148,7 @@ struct socks5_hdr {
 #define SOCKS4_RSP_MINLEN SOCKS4_HDR_LEN
 
 #define SOCKS5_REQ_MAXLEN                                                      \
-	(SOCKS5_AUTH_REQ_FIXED_LEN + 255 + /* methods */                       \
+	(SOCKS5_AUTH_REQ_FIXED_LEN + 255 + /* Methods */                       \
 	 1 + 256 + 256 + /* userpass auth */                                   \
 	 SOCKS5_HDR_LEN +                                                      \
 	 MAX(MAX(sizeof(struct in_addr) + sizeof(in_port_t),                   \
@@ -237,6 +237,30 @@ socks5hdr_read(struct socks5_hdr *restrict dst, const void *restrict src)
 	dst->command = b[1];
 	dst->reserved = b[2];
 	dst->addrtype = b[3];
+}
+
+/* With the fixed header available, return the next required request or reply
+ * length, or zero for an unsupported address type. */
+static inline size_t socks5_msglen(
+	const uint_fast8_t addrtype, const unsigned char *hdr, const size_t len)
+{
+	switch (addrtype) {
+	case SOCKS5ADDR_IPV4:
+		return SOCKS5_HDR_LEN + sizeof(struct in_addr) +
+		       sizeof(in_port_t);
+	case SOCKS5ADDR_IPV6:
+		return SOCKS5_HDR_LEN + sizeof(struct in6_addr) +
+		       sizeof(in_port_t);
+	case SOCKS5ADDR_DOMAIN:
+		if (len == SOCKS5_HDR_LEN) {
+			return SOCKS5_HDR_LEN + 1;
+		}
+		return SOCKS5_HDR_LEN + 1 +
+		       (size_t)read_uint8(hdr + SOCKS5_HDR_LEN) +
+		       sizeof(in_port_t);
+	default:
+		return 0;
+	}
 }
 
 static inline void
