@@ -59,7 +59,7 @@ static const char *const xfer_state_str[] = {
  * white-box test shares the single source of truth. */
 
 /* Per-callback byte cap. Once a pump has moved this many bytes in a single
- * wakeup it yields (breaks the loop and re-arms its watcher) rather than
+ * wakeup it yields (breaks the loop and rearms its watcher) rather than
  * draining the socket/pipe to exhaustion, so one high-throughput connection
  * pair cannot keep a worker busy -- for a duration proportional to the kernel
  * buffer/pipe size -- and starve the other sessions sharing that loop. */
@@ -82,15 +82,14 @@ struct xfer_half {
 	xfer_counter *byt_transferred;
 	bool is_uplink : 1;
 #if WITH_SPLICE
-	bool use_splice : 1;
 	struct splice_pipe pipe;
 #endif
 	size_t pos;
 	struct {
 		BUFFER_HDR;
-		unsigned char data[XFER_BUFSIZE];
+		unsigned char *data;
 	} buf;
-	/* back-pointer; set once at construction, then read-only */
+	/* Back-pointer; set once at construction, then read-only */
 	struct transfer_ctx *owner;
 };
 
@@ -98,21 +97,23 @@ struct xfer_half {
 
 struct transfer_ctx {
 #if WITH_THREADS
-	/* which worker owns this ctx; set once at construction, then read-only */
+	/* Which worker owns this ctx; set once at construction, then read-only */
 	struct xfer_worker *worker;
 #else
-	/* the engine owning this ctx; the threads build reaches it through
+	/* The engine owning this ctx; the threads build reaches it through
 	 * `worker` instead, so this exists only where it is read */
 	struct transfer *xfer;
 #endif
-	/* intrusive doubly-linked active list (xfer thread only): plink points
+	/* Intrusive doubly-linked active list (xfer thread only): plink points
 	 * at whichever pointer references this node, for O(1) unlink */
 	struct transfer_ctx *next;
 	struct transfer_ctx **plink;
 	struct xfer_half up, down;
 	unsigned n_finished;
-	/* session counter to decrement when both halves finish */
+	/* Session counter to decrement when both halves finish */
 	xfer_session_counter *num_sessions;
+	/* Storage only for halves using copy I/O. */
+	unsigned char data[];
 };
 
 /* ---------------------------------------------------------------- xfer_worker (WITH_THREADS only) */
@@ -128,7 +129,7 @@ struct xfer_worker {
 	ev_async w_invoke;
 	ev_periodic w_timejump;
 	atomic_bool stop;
-	/* worker thread only; no locking needed */
+	/* Worker thread only; no locking needed */
 	struct transfer_ctx *active_list;
 };
 #endif /* WITH_THREADS */
@@ -142,7 +143,7 @@ struct transfer {
 	struct xfer_worker workers[];
 #else /* WITH_THREADS */
 	struct ev_loop *loop;
-	/* loop thread only; no locking needed */
+	/* Loop thread only; no locking needed */
 	struct transfer_ctx *active_list;
 #endif /* WITH_THREADS */
 };
@@ -391,7 +392,7 @@ transfer_cb(struct ev_loop *restrict loop, ev_io *watcher, const int revents)
 		}
 	}
 	if (nbsend > 0) {
-		/* the still-buffered amount is what was received but not yet
+		/* The still-buffered amount is what was received but not yet
 		 * sent, not the whole buffer */
 		update_stats(h, nbsend, h->buf.len - h->pos);
 	}
@@ -566,23 +567,6 @@ static void task_xfer_start(void *data)
 	t->plink = head;
 	*head = t;
 
-#if WITH_SPLICE
-	if (t->up.use_splice) {
-		struct splice_pipe pipe;
-		if (pipe_new(&pipe)) {
-			ev_set_cb(&t->up.w_socket, pipe_cb);
-			t->up.pipe = pipe;
-		}
-	}
-	if (t->down.use_splice) {
-		struct splice_pipe pipe;
-		if (pipe_new(&pipe)) {
-			ev_set_cb(&t->down.w_socket, pipe_cb);
-			t->down.pipe = pipe;
-		}
-	}
-#endif /* WITH_SPLICE */
-
 	ev_io_start(loop, &t->up.w_socket);
 	ev_io_start(loop, &t->down.w_socket);
 }
@@ -711,7 +695,7 @@ struct transfer *
 transfer_create(struct ev_loop *restrict loop, const unsigned int nworkers)
 {
 #if WITH_THREADS
-	/* the worker array must not wrap a 32-bit size_t */
+	/* The worker array must not wrap a 32-bit size_t */
 	const size_t worksize = (size_t)nworkers * sizeof(struct xfer_worker);
 	if (worksize / sizeof(struct xfer_worker) != (size_t)nworkers ||
 	    worksize > SIZE_MAX - sizeof(struct transfer)) {
@@ -732,7 +716,7 @@ transfer_create(struct ev_loop *restrict loop, const unsigned int nworkers)
 	/* transfer.h documents nworkers >= 1; a zero would make transfer_serve's
 	 * `... % xfer->nworkers` a division by zero */
 	ASSERT(nworkers >= 1);
-	(void)loop; /* workers run their own loops; the caller's is not used */
+	(void)loop; /* Workers run their own loops; the caller's is not used */
 	xfer->nworkers = nworkers;
 	atomic_init(&xfer->next_worker, 0u);
 	memset(xfer->workers, 0, worksize);
@@ -769,7 +753,7 @@ void transfer_join(struct transfer *restrict xfer)
 				const int err = thrd_join(w->thread, NULL);
 				ASSERT(err == thrd_success);
 				(void)err;
-				/* xfer_thread_func cancelled all in-flight
+				/* xfer_thread_func canceled all in-flight
 				 * transfers for this worker. */
 			}
 			ev_async_stop(w->loop, &w->w_invoke);
@@ -795,7 +779,7 @@ static void xfer_half_init(
 	struct xfer_half *restrict h, struct transfer_ctx *restrict owner,
 	const int src_fd, const int dst_fd,
 	xfer_counter *restrict byt_transferred, const bool is_uplink,
-	const bool use_splice)
+	unsigned char *buffer)
 {
 	h->state = XFER_INIT;
 	h->src_fd = src_fd;
@@ -805,27 +789,39 @@ static void xfer_half_init(
 	h->byt_transferred = byt_transferred;
 	h->is_uplink = is_uplink;
 	h->owner = owner;
-#if WITH_SPLICE
-	h->use_splice = use_splice;
-	h->pipe = (struct splice_pipe){
-		.fd = { -1, -1 },
-		.cap = 0,
-		.len = 0,
-	};
-#else
-	(void)use_splice;
-#endif /* WITH_SPLICE */
 	h->pos = 0;
-	BUF_INIT(h->buf, 0);
+	h->buf.cap = XFER_BUFSIZE;
+	h->buf.len = 0;
+	h->buf.data = buffer;
 }
 
 bool transfer_serve(
 	struct transfer *restrict xfer, const int acc_fd, const int dial_fd,
 	const struct transfer_opts *restrict opts)
 {
-	struct transfer_ctx *restrict t = malloc(sizeof(struct transfer_ctx));
+	/* Select pipes before sizing the allocation, preserving copy fallback
+	 * and leaving socket ownership with the caller if allocation fails. */
+	size_t up_size = XFER_BUFSIZE, down_size = XFER_BUFSIZE;
+#if WITH_SPLICE
+	struct splice_pipe up_pipe = { .fd = { -1, -1 } };
+	struct splice_pipe down_pipe = { .fd = { -1, -1 } };
+	if (opts->use_splice) {
+		if (pipe_new(&up_pipe)) {
+			up_size = 0;
+		}
+		if (pipe_new(&down_pipe)) {
+			down_size = 0;
+		}
+	}
+#endif /* WITH_SPLICE */
+	struct transfer_ctx *restrict t =
+		malloc(sizeof(struct transfer_ctx) + up_size + down_size);
 	if (t == NULL) {
 		LOGOOM();
+#if WITH_SPLICE
+		pipe_close(&up_pipe);
+		pipe_close(&down_pipe);
+#endif
 		return false;
 	}
 #if !WITH_THREADS
@@ -845,10 +841,20 @@ bool transfer_serve(
 
 	xfer_half_init(
 		&t->up, t, acc_fd, dial_fd, opts->byt_up, true,
-		opts->use_splice);
+		up_size != 0 ? t->data : NULL);
 	xfer_half_init(
 		&t->down, t, dial_fd, acc_fd, opts->byt_down, false,
-		opts->use_splice);
+		down_size != 0 ? t->data + up_size : NULL);
+#if WITH_SPLICE
+	t->up.pipe = up_pipe;
+	t->down.pipe = down_pipe;
+	if (up_size == 0) {
+		ev_set_cb(&t->up.w_socket, pipe_cb);
+	}
+	if (down_size == 0) {
+		ev_set_cb(&t->down.w_socket, pipe_cb);
+	}
+#endif /* WITH_SPLICE */
 
 #if WITH_THREADS
 	struct xfer_worker *restrict worker = t->worker;
@@ -861,6 +867,10 @@ bool transfer_serve(
 		 * backpressure under a dial-completion burst), not out of memory
 		 * -- log it as such rather than letting the caller misreport OOM. */
 		LOGW("transfer: worker dispatch queue full, dropping connection");
+#if WITH_SPLICE
+		pipe_close(&t->up.pipe);
+		pipe_close(&t->down.pipe);
+#endif
 		free(t);
 		return false;
 	}

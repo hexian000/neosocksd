@@ -89,9 +89,13 @@ struct constructor_probe {
 
 static struct constructor_probe constructor;
 static bool session_alloc_fail;
+static size_t session_alloc_size;
+static unsigned int session_alloc_calls;
 
 void *test_transfer_malloc(const size_t size)
 {
+	session_alloc_size = size;
+	session_alloc_calls++;
 	if (session_alloc_fail) {
 		session_alloc_fail = false;
 		return NULL;
@@ -284,7 +288,7 @@ watchdog_cb(struct ev_loop *loop, ev_timer *watcher, const int revents)
  * observed promptly, long enough not to spin. */
 #define WAIT_POLL_INTERVAL 0.001 /* 1 ms */
 
-/* Wakes ev_run(EVRUN_ONCE) each tick so test_wait_until re-checks its
+/* Wakes ev_run(EVRUN_ONCE) each tick so test_wait_until rechecks its
  * predicate; it does no work itself. */
 static void poll_cb(struct ev_loop *loop, ev_timer *watcher, const int revents)
 {
@@ -394,16 +398,19 @@ bool test_dispatcher_invoke(struct dispatcher *d, const struct task task)
 #endif /* WITH_THREADS */
 
 #if WITH_SPLICE
-/* Pipe-failure harness: the next pipe2_failures calls fail with EMFILE, as
- * pipe2 does once the process is out of descriptors. Armed before
- * transfer_serve and read back after transfer_join, both of which order it
- * against the worker thread that consumes it. */
+/* Fail the next calls, or the selected call bits, as descriptor exhaustion
+ * does. Only transfer.c uses this injector. */
 static int pipe2_failures;
+static unsigned int pipe2_failure_mask;
 
 int test_pipe2(int fd[2], const int flags)
 {
-	if (pipe2_failures > 0) {
-		pipe2_failures--;
+	const bool selected_failure = (pipe2_failure_mask & 1u) != 0;
+	pipe2_failure_mask >>= 1;
+	if (selected_failure || pipe2_failures > 0) {
+		if (pipe2_failures > 0) {
+			pipe2_failures--;
+		}
 		errno = EMFILE;
 		return -1;
 	}
@@ -430,8 +437,43 @@ struct io_probe_state {
 
 static struct io_probe_state io_probe = { .src_fd = -1, .dst_fd = -1 };
 
+/* A finite, always-ready source isolates the callback budget from kernel
+ * socket capacity. Invoke the selected watcher's real callback twice on its
+ * owning loop, observing the yield before allowing the second invocation. */
+struct budget_probe_state {
+	bool enabled;
+	int src_fd, dst_fd;
+	size_t total, received, sent, splice_calls;
+	size_t first_received, first_sent, first_count, second_count;
+	size_t first_sessions;
+	bool first_active, second_active, payload_ok;
+	xfer_counter *bytes;
+	xfer_session_counter *sessions;
+};
+
+static struct budget_probe_state budget_probe;
+static const unsigned char budget_payload[XFER_BUFSIZE] = { 0x5a };
+
+static size_t budget_receive(const size_t len)
+{
+	size_t n = budget_probe.total - budget_probe.received;
+	if (n > len) {
+		n = len;
+	}
+	if (n > XFER_BUFSIZE) {
+		n = XFER_BUFSIZE;
+	}
+	budget_probe.received += n;
+	return n;
+}
+
 ssize_t test_recv(const int fd, void *buf, const size_t len, const int flags)
 {
+	if (budget_probe.enabled && fd == budget_probe.src_fd) {
+		const size_t n = budget_receive(len);
+		memcpy(buf, budget_payload, n);
+		return (ssize_t)n;
+	}
 	const ssize_t n = recv(fd, buf, len, flags);
 	if (fd == io_probe.src_fd) {
 		io_probe.recv_calls++;
@@ -445,6 +487,13 @@ ssize_t test_recv(const int fd, void *buf, const size_t len, const int flags)
 ssize_t
 test_send(const int fd, const void *buf, const size_t len, const int flags)
 {
+	if (budget_probe.enabled && fd == budget_probe.dst_fd) {
+		if (memcmp(buf, budget_payload, len) != 0) {
+			budget_probe.payload_ok = false;
+		}
+		budget_probe.sent += len;
+		return (ssize_t)len;
+	}
 	const ssize_t n = send(fd, buf, len, flags);
 	const int err = errno;
 	if (fd != io_probe.dst_fd || n >= 0 ||
@@ -479,6 +528,15 @@ ssize_t test_splice(
 	const int fd_in, off_t *off_in, const int fd_out, off_t *off_out,
 	const size_t len, const unsigned int flags)
 {
+	if (budget_probe.enabled && fd_in == budget_probe.src_fd) {
+		budget_probe.splice_calls++;
+		return (ssize_t)budget_receive(len);
+	}
+	if (budget_probe.enabled && fd_out == budget_probe.dst_fd) {
+		budget_probe.splice_calls++;
+		budget_probe.sent += len;
+		return (ssize_t)len;
+	}
 	if (fd_in == io_probe.src_fd && io_probe.splice_recv_error &&
 	    io_probe.received > 0) {
 		atomic_store(&io_probe.splice_error_seen, true);
@@ -520,6 +578,17 @@ ssize_t test_splice(
 void test_ev_io_start(struct ev_loop *loop, ev_io *watcher)
 {
 	ev_io_start(loop, watcher);
+	if (budget_probe.enabled && watcher->fd == budget_probe.src_fd) {
+		ev_invoke(loop, watcher, EV_READ);
+		budget_probe.first_received = budget_probe.received;
+		budget_probe.first_sent = budget_probe.sent;
+		budget_probe.first_count = (size_t)*budget_probe.bytes;
+		budget_probe.first_sessions = (size_t)*budget_probe.sessions;
+		budget_probe.first_active = ev_is_active(watcher) != 0;
+		ev_invoke(loop, watcher, EV_READ);
+		budget_probe.second_count = (size_t)*budget_probe.bytes;
+		budget_probe.second_active = ev_is_active(watcher) != 0;
+	}
 	if (watcher->fd == io_probe.dst_fd && (watcher->events & EV_WRITE)) {
 		io_probe.loop = loop;
 		io_probe.watcher = watcher;
@@ -608,6 +677,7 @@ static void fixture_finish(struct test_fixture *fixture)
 		fixture->xfer = constructor.engine;
 	}
 	fixture_join(fixture);
+	budget_probe.enabled = false;
 	if (fixture->probes_constructor) {
 #if WITH_THREADS
 		T_CHECK(sem_destroy(&constructor.entered) == 0);
@@ -639,6 +709,7 @@ static void fixture_finish(struct test_fixture *fixture)
 #endif /* WITH_THREADS */
 #if WITH_SPLICE
 	pipe2_failures = 0;
+	pipe2_failure_mask = 0;
 	pipe_close(&fixture->pipe);
 #endif
 	if (fixture->has_sigpipe) {
@@ -1085,6 +1156,79 @@ T_DECLARE_CASE(transfer_moves_payload)
 }
 
 #if WITH_SPLICE
+T_DECLARE_SUBCASE(
+	transfer_buffer_allocation, const bool use_splice,
+	const unsigned int failure_mask, size_t *allocation_size)
+{
+	const int fds_before = count_open_fds();
+	struct test_fixture *f = NULL;
+	T_CALL_SUBCASE(fixture_setup, &f);
+	f->xfer = transfer_create(f->loop, 1);
+	T_CHECK(f->xfer != NULL);
+	int acc_peer, acc_fd, dial_fd, dial_peer;
+	fixture_socketpair(f, &acc_peer, &acc_fd);
+	fixture_socketpair(f, &dial_fd, &dial_peer);
+	set_nonblock(acc_fd);
+	set_nonblock(dial_fd);
+	f->state.num_sessions = 1;
+	T_CHECK(send(acc_peer, "up", 2, 0) == 2);
+	T_CHECK(send(dial_peer, "down", 4, 0) == 4);
+	T_CHECK(shutdown(acc_peer, SHUT_WR) == 0);
+	T_CHECK(shutdown(dial_peer, SHUT_WR) == 0);
+	pipe2_failure_mask = failure_mask;
+	session_alloc_calls = 0;
+	T_CHECK(fixture_serve(
+		f, f->xfer, acc_fd, dial_fd,
+		&(struct transfer_opts){
+			.use_splice = use_splice,
+			.byt_up = &f->state.byt_up,
+			.byt_down = &f->state.byt_down,
+			.num_sessions = &f->state.num_sessions,
+		}));
+	*allocation_size = session_alloc_size;
+	T_EXPECT_EQ(session_alloc_calls, 1);
+	T_EXPECT(test_wait_until(f->loop, xfer_finished, &f->state, 1.0));
+	unsigned char up[3], down[5];
+	struct test_relay_sink up_sink = {
+		.fd = dial_peer,
+		.data = up,
+		.cap = sizeof(up),
+	};
+	struct test_relay_sink down_sink = {
+		.fd = acc_peer,
+		.data = down,
+		.cap = sizeof(down),
+	};
+	T_EXPECT(sink_reached_eof(&up_sink));
+	T_EXPECT(sink_reached_eof(&down_sink));
+	T_EXPECT_EQ(up_sink.len, 2);
+	T_EXPECT_EQ(down_sink.len, 4);
+	T_EXPECT_MEMEQ(up, "up", 2);
+	T_EXPECT_MEMEQ(down, "down", 4);
+	fixture_join(f);
+	T_EXPECT_EQ((size_t)f->state.num_sessions, 0);
+	T_EXPECT_EQ((size_t)f->state.byt_up, 2);
+	T_EXPECT_EQ((size_t)f->state.byt_down, 4);
+	T_EXPECT_EQ(pipe2_failure_mask, 0);
+	fixture_finish(f);
+	T_EXPECT_EQ(count_open_fds(), fds_before);
+}
+
+T_DECLARE_CASE(transfer_splice_allocation_tracks_copy_halves)
+{
+	size_t copy, splice, up_fallback, down_fallback, both_fallback;
+	T_CALL_SUBCASE(transfer_buffer_allocation, false, 0, &copy);
+	T_CALL_SUBCASE(transfer_buffer_allocation, true, 0, &splice);
+	T_CALL_SUBCASE(transfer_buffer_allocation, true, 1, &up_fallback);
+	T_CALL_SUBCASE(transfer_buffer_allocation, true, 2, &down_fallback);
+	T_CALL_SUBCASE(transfer_buffer_allocation, true, 3, &both_fallback);
+	T_EXPECT(splice < XFER_BUFSIZE);
+	T_EXPECT_EQ(copy, splice + (size_t)2 * XFER_BUFSIZE);
+	T_EXPECT_EQ(up_fallback, splice + XFER_BUFSIZE);
+	T_EXPECT_EQ(down_fallback, splice + XFER_BUFSIZE);
+	T_EXPECT_EQ(both_fallback, copy);
+}
+
 /* The normal FINISHED path must also release splice pipes, not only the
  * cancellation path. */
 T_DECLARE_CASE(transfer_splice_releases_pipes_on_finish)
@@ -1207,9 +1351,9 @@ T_DECLARE_CASE(transfer_splice_ctx_cancel_releases_pipes)
 	acc_fd = dial_fd = -1;
 
 	/*
-	 * transfer_join runs the worker's queued start task (creating the
-	 * pipes) before cancelling the still-active session, so release_ctx
-	 * closes the pipes on the shutdown path.
+	 * transfer_join runs the worker's queued start task before canceling
+	 * the still-active session, so release_ctx closes its pipes on the
+	 * shutdown path.
 	 */
 	fixture_join(fixture);
 	T_EXPECT_EQ((size_t)state->num_sessions, (size_t)0);
@@ -1237,7 +1381,7 @@ T_DECLARE_CASE(transfer_splice_pipe_failure_falls_back)
 	struct ev_loop *loop = fixture->loop;
 	T_CHECK(loop != NULL);
 	struct test_xfer_state *state = &fixture->state;
-	/* one byte of slack, so sink_reached_eof always has room to read into */
+	/* One byte of slack, so sink_reached_eof always has room to read into */
 	unsigned char up_out[sizeof(uplink) + 1] = { 0 };
 	unsigned char dn_out[sizeof(downlink) + 1] = { 0 };
 
@@ -1258,7 +1402,7 @@ T_DECLARE_CASE(transfer_splice_pipe_failure_falls_back)
 	struct transfer *restrict xfer = fixture->xfer;
 	T_CHECK(xfer != NULL);
 
-	/* one failure per half: neither gets a pipe */
+	/* One failure per half: neither gets a pipe */
 	pipe2_failures = 2;
 	T_CHECK(fixture_serve(
 		fixture, xfer, acc_fd, dial_fd,
@@ -1290,7 +1434,7 @@ T_DECLARE_CASE(transfer_splice_pipe_failure_falls_back)
 	T_EXPECT_MEMEQ(dn_sink.data, downlink, sizeof(downlink));
 
 	fixture_join(fixture);
-	/* both arms were consumed, so both halves really ran without a pipe */
+	/* Both arms were consumed, so both halves really ran without a pipe */
 	T_EXPECT_EQ(pipe2_failures, 0);
 	/* byt_up/byt_down are written by the worker with relaxed atomics; only
 	 * transfer_join establishes the happens-before to read them safely */
@@ -1340,7 +1484,7 @@ T_DECLARE_CASE(transfer_join_cancels_active_session)
 
 	/*
 	 * transfer_join joins the xfer thread; in-flight transfers are
-	 * cancelled and their num_sessions decrements execute before return.
+	 * canceled and their num_sessions decrements execute before return.
 	 */
 	fixture_join(fixture);
 	T_EXPECT_EQ(state->num_sessions, (size_t)0);
@@ -1389,7 +1533,7 @@ T_DECLARE_CASE(transfer_join_drains_queued_start)
 	acc_fd = dial_fd = -1;
 
 	fixture_join(fixture);
-	/* the harness stayed armed until the loop exit, so no in-loop tick can
+	/* The harness stayed armed until the loop exit, so no in-loop tick can
 	 * have run the task -- it really was still queued there */
 	T_EXPECT(!atomic_load(&skip_tick));
 	T_EXPECT_EQ((size_t)state->num_sessions, (size_t)0);
@@ -1405,7 +1549,7 @@ T_DECLARE_CASE(transfer_join_drains_queued_start)
  * for the caller to roll back, and both fds stay open for the caller to close
  * -- or, as here, to serve again once the queue has room.
  */
-T_DECLARE_CASE(transfer_serve_queue_full_keeps_fds)
+T_DECLARE_SUBCASE(serve_queue_full_keeps_fds, const bool use_splice)
 {
 	static const char uplink[] = "queue-full-uplink";
 	int acc_peer = -1, acc_fd = -1;
@@ -1415,7 +1559,7 @@ T_DECLARE_CASE(transfer_serve_queue_full_keeps_fds)
 	struct ev_loop *loop = fixture->loop;
 	T_CHECK(loop != NULL);
 	struct test_xfer_state *state = &fixture->state;
-	/* one byte of slack, so sink_reached_eof always has room to read into */
+	/* One byte of slack, so sink_reached_eof always has room to read into */
 	unsigned char up_out[sizeof(uplink) + 1] = { 0 };
 
 	fixture_socketpair(fixture, &acc_peer, &acc_fd);
@@ -1428,21 +1572,28 @@ T_DECLARE_CASE(transfer_serve_queue_full_keeps_fds)
 	struct transfer *restrict xfer = fixture->xfer;
 	T_CHECK(xfer != NULL);
 	const struct transfer_opts opts = {
+		.use_splice = use_splice,
 		.byt_up = &state->byt_up,
 		.byt_down = &state->byt_down,
 		.num_sessions = &state->num_sessions,
 	};
 
+#if WITH_SPLICE
+	const int fds_before_failure = count_open_fds();
+#endif
 	atomic_store(&fail_invoke, true);
 	T_EXPECT(!fixture_serve(fixture, xfer, acc_fd, dial_fd, &opts));
-	/* the refusal came from the dispatch queue, not an earlier failure */
+	/* The refusal came from the dispatch queue, not an earlier failure */
 	T_EXPECT(!atomic_load(&fail_invoke));
+#if WITH_SPLICE
+	T_EXPECT_EQ(count_open_fds(), fds_before_failure);
+#endif
 	T_EXPECT_EQ((size_t)state->num_sessions, (size_t)1);
-	/* neither fd was closed */
+	/* Neither fd was closed */
 	T_CHECK(fcntl(acc_fd, F_GETFD) != -1);
 	T_CHECK(fcntl(dial_fd, F_GETFD) != -1);
 
-	/* the same pair still serves a session once the queue accepts it */
+	/* The same pair still serves a session once the queue accepts it */
 	T_CHECK(send(acc_peer, uplink, sizeof(uplink), 0) ==
 		(ssize_t)sizeof(uplink));
 	T_CHECK(shutdown(acc_peer, SHUT_WR) == 0);
@@ -1464,6 +1615,14 @@ T_DECLARE_CASE(transfer_serve_queue_full_keeps_fds)
 	fixture_close(fixture, acc_peer);
 	fixture_close(fixture, dial_peer);
 	fixture_finish(fixture);
+}
+
+T_DECLARE_CASE(transfer_serve_queue_full_keeps_fds)
+{
+	T_CALL_SUBCASE(serve_queue_full_keeps_fds, false);
+#if WITH_SPLICE
+	T_CALL_SUBCASE(serve_queue_full_keeps_fds, true);
+#endif
 }
 #endif /* WITH_THREADS */
 
@@ -1812,7 +1971,7 @@ T_DECLARE_CASE(transfer_splice_backpressure_completes)
  */
 T_DECLARE_CASE(transfer_recv_buffer_saturates_completes)
 {
-	/* a multiple of XFER_BUFSIZE so the payload always overflows one recv
+	/* A multiple of XFER_BUFSIZE so the payload always overflows one recv
 	 * buffer and drives the xfer_recv cap == 0 early-return, tracking the
 	 * real buffer size instead of a hardcoded copy */
 	enum { PAYLOAD_SZ = 2 * XFER_BUFSIZE };
@@ -2082,7 +2241,7 @@ T_DECLARE_CASE(transfer_worker_sigmask_keeps_faults_deliverable)
 	fixture->has_mask = false;
 	fixture_finish(fixture);
 
-	/* the worker took the fault-class probe... */
+	/* The worker took the fault-class probe... */
 	T_EXPECT(caught);
 	T_EXPECT_EQ(signo, SIGSYS);
 	T_EXPECT_EQ(took_sys, 0);
@@ -2219,7 +2378,7 @@ T_DECLARE_SUBCASE(transfer_half_close_case, const bool use_splice)
 	struct ev_loop *loop = fixture->loop;
 	T_CHECK(loop != NULL);
 	struct test_xfer_state *state = &fixture->state;
-	/* one byte of slack, so sink_reached_eof always has room to read into */
+	/* One byte of slack, so sink_reached_eof always has room to read into */
 	unsigned char up_out[sizeof(uplink) + 1] = { 0 };
 	unsigned char dn_out[sizeof(downlink)] = { 0 };
 
@@ -2246,7 +2405,7 @@ T_DECLARE_SUBCASE(transfer_half_close_case, const bool use_splice)
 	T_CHECK(fixture_serve(fixture, xfer, acc_fd, dial_fd, &opts));
 	acc_fd = dial_fd = -1;
 
-	/* shut down the request direction only */
+	/* Shut down the request direction only */
 	T_CHECK(send(acc_peer, uplink, sizeof(uplink), 0) ==
 		(ssize_t)sizeof(uplink));
 	T_CHECK(shutdown(acc_peer, SHUT_WR) == 0);
@@ -2259,10 +2418,10 @@ T_DECLARE_SUBCASE(transfer_half_close_case, const bool use_splice)
 	T_EXPECT(test_wait_until(loop, sink_reached_eof, &up_sink, 1.0));
 	T_EXPECT_EQ(up_sink.len, sizeof(uplink));
 	T_EXPECT_MEMEQ(up_sink.data, uplink, sizeof(uplink));
-	/* only the uplink half finished; the session is still serving */
+	/* Only the uplink half finished; the session is still serving */
 	T_EXPECT_EQ((size_t)state->num_sessions, (size_t)1);
 
-	/* the response direction still relays after the half-close */
+	/* The response direction still relays after the half-close */
 	T_CHECK(send(dial_peer, downlink, sizeof(downlink), 0) ==
 		(ssize_t)sizeof(downlink));
 	struct test_relay_sink dn_sink = {
@@ -2274,7 +2433,7 @@ T_DECLARE_SUBCASE(transfer_half_close_case, const bool use_splice)
 	T_EXPECT_MEMEQ(dn_sink.data, downlink, sizeof(downlink));
 	T_EXPECT_EQ((size_t)state->num_sessions, (size_t)1);
 
-	/* the second half-close completes the session */
+	/* The second half-close completes the session */
 	T_CHECK(shutdown(dial_peer, SHUT_WR) == 0);
 	T_EXPECT(test_wait_until(loop, xfer_finished, state, 1.0));
 	T_EXPECT_EQ(
@@ -2396,7 +2555,73 @@ bench_transfer_impl(struct testing_bench *restrict _b_, const bool use_splice)
 	ev_loop_destroy(loop);
 }
 
-T_DECLARE_CASE(transfer_session_allocation_failure_recovers)
+T_DECLARE_SUBCASE(transfer_callback_budget, const bool use_splice)
+{
+	struct test_fixture *fixture = NULL;
+	T_CALL_SUBCASE(fixture_setup, &fixture);
+	int acc_peer, acc_fd, dial_fd, dial_peer;
+	fixture_socketpair(fixture, &acc_peer, &acc_fd);
+	fixture_socketpair(fixture, &dial_fd, &dial_peer);
+	set_nonblock(acc_fd);
+	set_nonblock(dial_fd);
+	T_CHECK(shutdown(dial_peer, SHUT_WR) == 0);
+	fixture->state.num_sessions = 1;
+	fixture->xfer = transfer_create(fixture->loop, 1);
+	T_EXPECT(fixture->xfer != NULL);
+	/* Pin the promised 16 MiB budget independently of its implementation
+	 * macro, with one extra receive buffer available beyond the yield. */
+	const size_t budget = (size_t)16 * 1024 * 1024;
+	budget_probe = (struct budget_probe_state){
+		.enabled = true,
+		.src_fd = acc_fd,
+		.dst_fd = dial_fd,
+		.total = budget + XFER_BUFSIZE,
+		.payload_ok = true,
+		.bytes = &fixture->state.byt_up,
+		.sessions = &fixture->state.num_sessions,
+	};
+	T_EXPECT(fixture_serve(
+		fixture, fixture->xfer, acc_fd, dial_fd,
+		&(struct transfer_opts){
+			.use_splice = use_splice,
+			.byt_up = &fixture->state.byt_up,
+			.byt_down = &fixture->state.byt_down,
+			.num_sessions = &fixture->state.num_sessions,
+		}));
+	const bool finished = test_wait_until(
+		fixture->loop, xfer_finished, &fixture->state, 1.0);
+	fixture_join(fixture);
+	T_EXPECT(finished);
+	T_EXPECT_EQ(budget_probe.first_received, budget);
+	T_EXPECT_EQ(budget_probe.first_sent, budget);
+	T_EXPECT_EQ(budget_probe.first_count, budget);
+	T_EXPECT_EQ(budget_probe.first_sessions, 1);
+	T_EXPECT(budget_probe.first_active);
+	T_EXPECT_EQ(budget_probe.received, budget_probe.total);
+	T_EXPECT_EQ(budget_probe.sent, budget_probe.total);
+	T_EXPECT_EQ(budget_probe.second_count, budget_probe.total);
+	T_EXPECT(!budget_probe.second_active);
+	T_EXPECT(budget_probe.payload_ok);
+	T_EXPECT_EQ(budget_probe.splice_calls > 0, use_splice);
+	T_EXPECT_EQ((size_t)fixture->state.byt_up, budget_probe.total);
+	T_EXPECT_EQ((size_t)fixture->state.byt_down, 0);
+	T_EXPECT_EQ((size_t)fixture->state.num_sessions, 0);
+	fixture_finish(fixture);
+}
+
+T_DECLARE_CASE(transfer_callback_yields_at_byte_budget)
+{
+	T_CALL_SUBCASE(transfer_callback_budget, false);
+}
+
+#if WITH_SPLICE
+T_DECLARE_CASE(transfer_splice_callback_yields_at_byte_budget)
+{
+	T_CALL_SUBCASE(transfer_callback_budget, true);
+}
+#endif
+
+T_DECLARE_SUBCASE(session_allocation_failure_recovers, const bool use_splice)
 {
 	struct test_fixture *f = NULL;
 	T_CALL_SUBCASE(fixture_setup, &f);
@@ -2409,13 +2634,20 @@ T_DECLARE_CASE(transfer_session_allocation_failure_recovers)
 	set_nonblock(dial_fd);
 	f->state.num_sessions = 1;
 	const struct transfer_opts opts = {
+		.use_splice = use_splice,
 		.byt_up = &f->state.byt_up,
 		.byt_down = &f->state.byt_down,
 		.num_sessions = &f->state.num_sessions,
 	};
+#if WITH_SPLICE
+	const int fds_before_failure = count_open_fds();
+#endif
 	session_alloc_fail = true;
 	T_EXPECT(!fixture_serve(f, f->xfer, acc_fd, dial_fd, &opts));
 	T_EXPECT(!session_alloc_fail);
+#if WITH_SPLICE
+	T_EXPECT_EQ(count_open_fds(), fds_before_failure);
+#endif
 	T_EXPECT(fcntl(acc_fd, F_GETFD) != -1);
 	T_EXPECT(fcntl(dial_fd, F_GETFD) != -1);
 	T_EXPECT_EQ((size_t)f->state.num_sessions, 1);
@@ -2435,6 +2667,14 @@ T_DECLARE_CASE(transfer_session_allocation_failure_recovers)
 	T_EXPECT_EQ(sink.len, 2);
 	T_EXPECT_MEMEQ(bytes, "ok", 2);
 	fixture_finish(f);
+}
+
+T_DECLARE_CASE(transfer_session_allocation_failure_recovers)
+{
+	T_CALL_SUBCASE(session_allocation_failure_recovers, false);
+#if WITH_SPLICE
+	T_CALL_SUBCASE(session_allocation_failure_recovers, true);
+#endif
 }
 
 /* -------------------------------------------------------------------------
@@ -2465,8 +2705,13 @@ static const struct testing_suite suite[] = {
 	T_CASE(transfer_create_partial_workers_rollback),
 #endif
 	T_CASE(transfer_moves_payload),
+	T_CASE(transfer_callback_yields_at_byte_budget),
+#if WITH_SPLICE
+	T_CASE(transfer_splice_callback_yields_at_byte_budget),
+#endif
 #if WITH_SPLICE
 	T_CASE(transfer_pipe_new_close),
+	T_CASE(transfer_splice_allocation_tracks_copy_halves),
 	T_CASE(transfer_splice_releases_pipes_on_finish),
 	T_CASE(transfer_splice_ctx_cancel_releases_pipes),
 	T_CASE(transfer_splice_pipe_failure_falls_back),

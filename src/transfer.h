@@ -3,7 +3,7 @@
 
 /**
  * @file transfer.h
- * @brief Bidirectional non-blocking data transfer, optionally on dedicated
+ * @brief Bidirectional nonblocking data transfer, optionally on dedicated
  * I/O threads.
  *
  * When WITH_THREADS is enabled, `struct transfer` owns I/O threads and
