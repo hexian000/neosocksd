@@ -20,6 +20,9 @@
 #include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
+#if WITH_NETDEVICE
+#include <net/if.h>
+#endif
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -32,7 +35,7 @@
 enum conf_type {
 	CONF_STRING, /* const char * */
 	CONF_INT, /* int */
-	CONF_DOUBLE, /* double */
+	CONF_DOUBLE, /* Double */
 	CONF_BOOL, /* bool */
 };
 
@@ -110,8 +113,15 @@ static bool is_valid_resolve_pf(const int resolve_pf)
 /* Field domains: bounds that depend only on the config's own fields. */
 static bool check_ranges(const struct config *restrict conf)
 {
+#if WITH_NETDEVICE
+	if (conf->netdev != NULL &&
+	    strnlen(conf->netdev, IFNAMSIZ) == IFNAMSIZ) {
+		LOGE_F("netdev name exceeds %d bytes", IFNAMSIZ - 1);
+		return false;
+	}
+#endif
 #if WITH_TCP_KEEPALIVE_PARAMS
-	/* upper bounds are the kernel's MAX_TCP_KEEPIDLE/INTVL/CNT */
+	/* Upper bounds are the kernel's MAX_TCP_KEEPIDLE/INTVL/CNT */
 	if (!RANGE_CHECK("tcp_keepidle", conf->tcp_keepidle, 0, 32767) ||
 	    !RANGE_CHECK("tcp_keepintvl", conf->tcp_keepintvl, 0, 32767) ||
 	    !RANGE_CHECK("tcp_keepcnt", conf->tcp_keepcnt, 0, 127)) {
@@ -119,7 +129,7 @@ static bool check_ranges(const struct config *restrict conf)
 	}
 #endif
 #if WITH_THREADS
-	/* the lower bound keeps transfer_serve's `... % nworkers' from dividing
+	/* The lower bound keeps transfer_serve's `... % nworkers' from dividing
 	 * by zero; the upper one keeps the worker array clear of SIZE_MAX */
 	if (!RANGE_CHECK("workers", conf->workers, 1, 1024)) {
 		return false;
@@ -214,7 +224,7 @@ static bool check_rules(const struct config *restrict conf)
 		LOGE("authentication is not supported in current mode");
 		return false;
 	}
-	/* the ruleset requirement depends on what the load installs: main()
+	/* The ruleset requirement depends on what the load installs: main()
 	 * checks it after its load, check_reload() on a reload */
 
 	return check_ranges(conf);
@@ -337,7 +347,7 @@ static void print_usage(const char *restrict argv0)
 	(void)fflush(stderr);
 }
 
-/* Parse a non-negative decimal integer in [0, INT_MAX] at *s. On success store
+/* Parse a nonnegative decimal integer in [0, INT_MAX] at *s. On success store
  * it in *out and advance *s past the consumed digits, leaving the terminator
  * for the caller to check; return false on a missing digit or on overflow. */
 static bool opt_parse_int(const char **restrict s, int *restrict out)
@@ -402,7 +412,7 @@ static bool set_log_output(const char *restrict dst)
 	} else {
 		return false;
 	}
-	/* io_filewriter closes the stream and returns NULL on OOM */
+	/* io_filewriter returns NULL on OOM without closing standard streams. */
 	struct io_stream *const w = log_filewriter(stream);
 	if (w == NULL) {
 		return false;
@@ -1095,7 +1105,7 @@ static bool print_string(const char *restrict s)
 				return false;
 			}
 		} else if (c < 0x20 || c == 0x7f) {
-			/* zero-padded to exactly 3 digits: Lua's decimal escape
+			/* Zero-padded to exactly 3 digits: Lua's decimal escape
 			 * greedily consumes up to 3 following digits, so an
 			 * unpadded \7 followed by a literal '1' re-parses as
 			 * the single escape \71 instead of \7 then '1' */
@@ -1163,7 +1173,7 @@ bool conf_print(const struct config *restrict conf)
 	if (ok) {
 		ok = fputs("}\n", stdout) != EOF;
 	}
-	/* a redirected stdout is fully buffered and the whole dump fits in it, so
+	/* A redirected stdout is fully buffered and the whole dump fits in it, so
 	 * the write errors that matter surface only here */
 	return ok && fflush(stdout) == 0 && ferror(stdout) == 0;
 }
@@ -1220,7 +1230,7 @@ bool conf_loadboot(struct config *restrict conf, const char *restrict filename)
 				       .err = 0 };
 	const int status =
 		lua_load(L, codec_lua_stream_read, &rs, "=config", "t");
-	/* the close carries errors the reader cannot see, e.g. a codec
+	/* The close carries errors the reader cannot see, e.g. a codec
 	 * detecting a truncated stream only as it finishes */
 	const int closeerr = io_stream_close(s);
 	if (status != LUA_OK) {
@@ -1229,7 +1239,7 @@ bool conf_loadboot(struct config *restrict conf, const char *restrict filename)
 		return false;
 	}
 	if (rs.err != 0 || closeerr != 0) {
-		/* the chunk lua_load() compiled is truncated by a read error;
+		/* The chunk lua_load() compiled is truncated by a read error;
 		 * codec_lua_stream_read already logged rs.err, so re-log only
 		 * closeerr, which the reader never sees (e.g. a codec detecting
 		 * a truncated stream as it finishes) */

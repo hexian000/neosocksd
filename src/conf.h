@@ -17,7 +17,7 @@ struct config {
 	char *strings;
 
 	const char *listen;
-	/* forward-mode destination, or CONF_FORWARD_ANY */
+	/* Forward-mode destination, or CONF_FORWARD_ANY */
 	const char *forward;
 	const char *proxy;
 	const char *restapi;
@@ -85,7 +85,7 @@ struct config {
 	int startup_limit_rate;
 	int startup_limit_full;
 #if WITH_THREADS
-	/* number of dedicated I/O worker threads (>= 1); ignored without
+	/* Number of dedicated I/O worker threads (>= 1); ignored without
 	 * thread support, where transfers run on the main loop */
 	int workers;
 #endif

@@ -457,7 +457,9 @@ add_unit_test(resolver_test
         ev_timer_again=test_ev_timer_again
     WITH_CARES)
 add_unit_test(util_test
-    SRCS util_test.c util.c "${CMAKE_CURRENT_BINARY_DIR}/version.c"
+    SRCS util_test.c "${CMAKE_CURRENT_BINARY_DIR}/version.c"
+    MOCK_SRCS util.c
+    MOCK_DEFINITIONS setsockopt=test_util_setsockopt
     WITH_RULESET WITH_CARES)
 add_unit_test(http_client_test
     SRCS http_client_test.c http_client.c proto/http.c proto/codec.c)

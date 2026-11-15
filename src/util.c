@@ -44,7 +44,7 @@ void init(int argc, char *const restrict argv[])
 	(void)argc;
 	(void)argv;
 	(void)setlocale(LC_ALL, "");
-	/* the numeric conventions belong to the protocols this daemon speaks --
+	/* The numeric conventions belong to the protocols this daemon speaks --
 	 * Prometheus samples, the configuration dump, the numeric options -- so
 	 * LC_NUMERIC stays in the C locale whatever the environment asks for */
 	(void)setlocale(LC_NUMERIC, "C");
@@ -61,7 +61,7 @@ void init(int argc, char *const restrict argv[])
 			static const char msg[] =
 				"init: io_filewriter() failed, logging disabled\n";
 			if (write(STDERR_FILENO, msg, sizeof(msg) - 1) < 0) {
-				/* the warning itself could not be written; there
+				/* The warning itself could not be written; there
 				 * is nothing further we can do at process init */
 			}
 		}
@@ -135,11 +135,14 @@ void modify_io_events(
 void socket_bind_netdev(const int fd, const char *restrict netdev)
 {
 #ifdef SO_BINDTODEVICE
-	char ifname[IFNAMSIZ];
-	(void)strncpy(ifname, netdev, sizeof(ifname) - 1);
-	ifname[sizeof(ifname) - 1] = '\0';
+	const size_t len = strnlen(netdev, IFNAMSIZ);
+	if (len == IFNAMSIZ) {
+		LOGW_F("[fd:%d] SO_BINDTODEVICE: name too long", fd);
+		return;
+	}
 	if (setsockopt(
-		    fd, SOL_SOCKET, SO_BINDTODEVICE, ifname, sizeof(ifname))) {
+		    fd, SOL_SOCKET, SO_BINDTODEVICE, netdev,
+		    (socklen_t)(len + 1)) != 0) {
 		const int err = errno;
 		LOGW_F("[fd:%d] SO_BINDTODEVICE: (%d) %s", fd, err,
 		       strerror(err));
@@ -157,7 +160,7 @@ void socket_set_transparent(const int fd, const bool tproxy)
 #ifdef IP_TRANSPARENT
 	int val = tproxy ? 1 : 0;
 	if (setsockopt(fd, SOL_IP, IP_TRANSPARENT, &val, sizeof(val))) {
-		/* this is a fatal error */
+		/* This is a fatal error */
 		const int err = errno;
 		FAILMSGF(
 			"[fd:%d] IP_TRANSPARENT: (%d) %s", fd, err,

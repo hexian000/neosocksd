@@ -1,7 +1,7 @@
 /* neosocksd (c) 2023-2026 He Xian <hexian000@outlook.com>
  * This code is licensed under MIT license (see LICENSE for details) */
 
-/* Unit tests for util.c; mocked: resolver; links version.c. */
+/* Unit tests for util.c; mocked: resolver and device binding; links version.c. */
 
 #include "util.h"
 
@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <locale.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
@@ -33,12 +34,44 @@
  * mock - stubs for the resolver symbols referenced by util.c.
  * ---------------------------------------------------------------------- */
 
+static unsigned resolver_init_calls, resolver_cleanup_calls;
+
 void resolver_init(void)
 {
+	resolver_init_calls++;
 }
 
 void resolver_cleanup(void)
 {
+	resolver_cleanup_calls++;
+}
+
+#ifdef SO_BINDTODEVICE
+static struct {
+	unsigned calls;
+	int fd;
+	socklen_t len;
+	char name[IFNAMSIZ];
+} device_option;
+#endif
+
+int test_util_setsockopt(
+	int fd, int level, int option, const void *value, socklen_t len)
+{
+#ifdef SO_BINDTODEVICE
+	if (level == SOL_SOCKET && option == SO_BINDTODEVICE) {
+		device_option.calls++;
+		device_option.fd = fd;
+		device_option.len = len;
+		if (len <= sizeof(device_option.name)) {
+			memcpy(device_option.name, value, len);
+		}
+		if (fd >= 0) {
+			return 0;
+		}
+	}
+#endif /* SO_BINDTODEVICE */
+	return setsockopt(fd, level, option, value, len);
 }
 
 /* -------------------------------------------------------------------------
@@ -205,13 +238,13 @@ T_DECLARE_CASE(util_init_pins_lc_numeric_to_c)
 	T_EXPECT_STREQ(numeric, "C");
 	T_EXPECT_STREQ(localeconv()->decimal_point, ".");
 	if (comma != NULL) {
-		/* the environment did reach init(): only LC_NUMERIC was pinned */
+		/* The environment did reach init(): only LC_NUMERIC was pinned */
 		const char *const monetary = setlocale(LC_MONETARY, NULL);
 		T_CHECK(monetary != NULL);
 		T_EXPECT_STREQ(monetary, comma);
 	}
 
-	/* the conversions the pin exists for */
+	/* The conversions the pin exists for */
 	char *end = NULL;
 	T_EXPECT(strtod("30.5", &end) == 30.5);
 	T_EXPECT_EQ(*end, '\0');
@@ -232,17 +265,17 @@ struct escape_case {
 T_DECLARE_CASE(util_log_escape_table)
 {
 	static const struct escape_case cases[] = {
-		/* passthrough, and the printable-range boundaries */
+		/* Passthrough, and the printable-range boundaries */
 		{ "host.example", 12, 64, "host.example" },
 		{ " ~", 2, 64, " ~" },
 		{ "\x1f", 1, 64, "\\x1f" },
 		{ "\x7f", 1, 64, "\\x7f" },
 		{ "\x00\x80\xff", 3, 64, "\\x00\\x80\\xff" },
-		/* short forms, and the quote and backslash */
+		/* Short forms, and the quote and backslash */
 		{ "\n\r\t", 3, 64, "\\n\\r\\t" },
 		{ "\\'", 2, 64, "\\\\\\'" },
 		{ "a\tb", 3, 64, "a\\tb" },
-		/* empty input, and a buffer with room for the terminator only */
+		/* Empty input, and a buffer with room for the terminator only */
 		{ "", 0, 1, "" },
 		{ "", 0, 64, "" },
 		{ "ab", 2, 1, "" },
@@ -251,12 +284,12 @@ T_DECLARE_CASE(util_log_escape_table)
 		{ "ab\n", 3, 5, "ab\\n" },
 		{ "ab\n", 3, 4, "ab" },
 		{ "ab", 2, 2, "a" },
-		/* a hex escape is dropped whole, at every short length */
+		/* A hex escape is dropped whole, at every short length */
 		{ "a\x01", 2, 6, "a\\x01" },
 		{ "a\x01", 2, 5, "a" },
 		{ "a\x01", 2, 4, "a" },
 		{ "a\x01", 2, 3, "a" },
-		/* output stops at the first escape that does not fit, even when a
+		/* Output stops at the first escape that does not fit, even when a
 		 * narrower byte after it would */
 		{ "a\x01"
 		  "b",
@@ -274,7 +307,7 @@ T_DECLARE_CASE(util_log_escape_table)
 		}
 		T_EXPECT_STREQ(buf, c->out);
 		T_EXPECT_EQ(n, strlen(c->out));
-		/* nothing is written past maxlen */
+		/* Nothing is written past maxlen */
 		T_EXPECT_EQ(buf[c->maxlen], 'Z');
 	}
 }
@@ -287,7 +320,7 @@ T_DECLARE_CASE(util_log_escape_strlen_bound)
 	(void)memset(in, '\x80', sizeof(in));
 	char buf[LOG_ESCAPE_STRLEN(sizeof(in)) + 1];
 	size_t n = log_escape(buf, sizeof(buf), in, sizeof(in));
-	/* every byte took the four-character \xHH form */
+	/* Every byte took the four-character \xHH form */
 	T_EXPECT_EQ(n, 4 * sizeof(in));
 	T_EXPECT_EQ(strlen(buf), n);
 	T_EXPECT_MEMEQ(buf + n - 4, "\\x80", 4);
@@ -308,16 +341,19 @@ T_DECLARE_CASE(util_log_escape_strlen_bound)
 	n = log_escape(buf, sizeof(buf), in, sizeof(in));
 	T_EXPECT_EQ(n, want);
 	T_EXPECT_EQ(strlen(buf), n);
-	/* the last byte, 0xff, is the last escape: nothing was cut off */
+	/* The last byte, 0xff, is the last escape: nothing was cut off */
 	T_EXPECT_MEMEQ(buf + n - 4, "\\xff", 4);
 }
 
 T_DECLARE_CASE(util_loadlibs_unloadlibs)
 {
-	/* Exercises srand64, resolver_init and resolver_cleanup (stubs). */
+	resolver_init_calls = resolver_cleanup_calls = 0;
 	loadlibs();
+	T_EXPECT_EQ(resolver_init_calls, 1u);
+	T_EXPECT_EQ(resolver_cleanup_calls, 0u);
 	unloadlibs();
-	T_EXPECT(true);
+	T_EXPECT_EQ(resolver_init_calls, 1u);
+	T_EXPECT_EQ(resolver_cleanup_calls, 1u);
 }
 
 T_DECLARE_CASE(util_modify_io_events_no_op_stop)
@@ -333,7 +369,7 @@ T_DECLARE_CASE(util_modify_io_events_no_op_stop)
 
 	ev_io *w = &fixture->io;
 	ev_io_init(w, dummy_io_cb, sv[0], EV_READ);
-	/* watcher is inactive; do NOT call ev_io_start */
+	/* Watcher is inactive; do NOT call ev_io_start */
 	T_EXPECT(!ev_is_active(w));
 
 	modify_io_events(loop, w, EV_NONE);
@@ -456,21 +492,82 @@ T_DECLARE_CASE(util_socket_tune_tcp_applies_config)
 	T_EXPECT_EQ(disabled_keepalive, 0);
 }
 
+static char device_warning[512];
+
+static void
+capture_device_warning(void *data, const unsigned char *buf, size_t len)
+{
+	(void)data;
+	T_CHECK(len < sizeof(device_warning));
+	memcpy(device_warning, buf, len);
+	device_warning[len] = '\0';
+}
+
+static void observe_device_bind(int fd, const char *name)
+{
+#ifdef SO_BINDTODEVICE
+	memset(&device_option, 0, sizeof(device_option));
+#endif
+	device_warning[0] = '\0';
+	slog_setoutput(SLOG_OUTPUT_WRITER, capture_device_warning, NULL);
+	slog_setlevel(LOG_LEVEL_WARNING);
+	socket_bind_netdev(fd, name);
+	slog_setlevel(LOG_LEVEL_SILENCE);
+	slog_setoutput(SLOG_OUTPUT_DISCARD);
+}
+
 T_DECLARE_CASE(util_socket_bind_netdev_invalid_fd)
 {
-	/* An invalid fd causes setsockopt to fail; socket_bind_netdev
-	 * must log a warning and return without crashing. */
-	socket_bind_netdev(-1, "lo");
-	T_EXPECT(true);
+	observe_device_bind(-1, "lo");
+#ifdef SO_BINDTODEVICE
+	T_EXPECT_EQ(device_option.calls, 1u);
+	T_EXPECT_EQ(device_option.fd, -1);
+	T_EXPECT(
+		device_option.len >= sizeof("lo") &&
+		device_option.len <= IFNAMSIZ);
+	T_EXPECT(memcmp(device_option.name, "lo", sizeof("lo")) == 0);
+	T_EXPECT(strstr(device_warning, "[fd:-1] SO_BINDTODEVICE:") != NULL);
+	T_EXPECT(strstr(device_warning, strerror(EBADF)) != NULL);
+#else
+	T_EXPECT(
+		strstr(device_warning, "SO_BINDTODEVICE: not supported") !=
+		NULL);
+#endif /* SO_BINDTODEVICE */
+	T_EXPECT_EQ(device_warning[0], 'W');
 }
 
 T_DECLARE_CASE(util_socket_bind_netdev_empty_name)
 {
-	/* An empty device name is a no-op on platforms without SO_BINDTODEVICE
-	 * and triggers a setsockopt call (that fails) on Linux; no crash. */
-	socket_bind_netdev(-1, "");
-	T_EXPECT(true);
+	observe_device_bind(7, "");
+#ifdef SO_BINDTODEVICE
+	T_EXPECT_EQ(device_option.calls, 1u);
+	T_EXPECT_EQ(device_option.fd, 7);
+	T_EXPECT(device_option.len >= 1 && device_option.len <= IFNAMSIZ);
+	T_EXPECT_EQ(device_option.name[0], '\0');
+#endif
+	T_EXPECT_STREQ(device_warning, "");
 }
+
+#ifdef SO_BINDTODEVICE
+T_DECLARE_CASE(util_socket_bind_netdev_name_limit)
+{
+	char name[IFNAMSIZ + 1];
+	memset(name, 'x', IFNAMSIZ);
+	name[IFNAMSIZ] = '\0';
+	observe_device_bind(7, name);
+	T_EXPECT_EQ(device_option.calls, 0u);
+	T_EXPECT(
+		strstr(device_warning, "SO_BINDTODEVICE: name too long") !=
+		NULL);
+
+	name[IFNAMSIZ - 1] = '\0';
+	observe_device_bind(7, name);
+	T_EXPECT_EQ(device_option.calls, 1u);
+	T_EXPECT_EQ(device_option.len, sizeof(device_option.name));
+	T_EXPECT(memcmp(device_option.name, name, IFNAMSIZ) == 0);
+	T_EXPECT_STREQ(device_warning, "");
+}
+#endif /* SO_BINDTODEVICE */
 
 T_DECLARE_CASE(util_socket_set_transparent_invalid_fd_aborts)
 {
@@ -483,7 +580,7 @@ T_DECLARE_CASE(util_socket_set_transparent_invalid_fd_aborts)
 		/* child: suppress the expected fatal log, then trigger it */
 		slog_setoutput(SLOG_OUTPUT_DISCARD);
 		socket_set_transparent(-1, true);
-		_exit(EXIT_SUCCESS); /* not reached */
+		_exit(EXIT_SUCCESS); /* Not reached */
 	}
 	int status = 0;
 	T_CHECK(waitpid(pid, &status, 0) == pid);
@@ -505,11 +602,11 @@ T_DECLARE_CASE(util_loop_watch_timejump_never_pending)
 	T_EXPECT(ev_is_active(w));
 	T_EXPECT(ev_periodic_at(w) > (ev_tstamp)TIMEJUMP_SENTINEL_AT / 2.0);
 
-	/* an iteration that would dispatch it aborts in timejump_cb */
+	/* An iteration that would dispatch it aborts in timejump_cb */
 	ev_run(loop, EVRUN_NOWAIT);
 	T_EXPECT(!ev_is_pending(w));
 
-	/* the sentinel is unref'd, so re-ref before stopping it */
+	/* The sentinel is unref'd, so re-ref before stopping it */
 	ev_ref(loop);
 	ev_periodic_stop(loop, w);
 }
@@ -629,7 +726,7 @@ T_DECLARE_CASE(util_forward_readahead_backpressure_fails)
 	struct util_fixture *fixture = new_fixture(_t_);
 	int *sv = fixture->sv;
 	T_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-	/* shrink both ends and make the sender non-blocking so the send returns
+	/* Shrink both ends and make the sender nonblocking so the send returns
 	 * EAGAIN instead of blocking once the buffers fill */
 	const int lo = 2048;
 	(void)setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &lo, sizeof(lo));
@@ -641,7 +738,7 @@ T_DECLARE_CASE(util_forward_readahead_backpressure_fails)
 	static unsigned char big[1u << 20]; /* 1 MiB, far beyond the buffers */
 	xfer_counter byt = 0;
 	T_EXPECT(!forward_readahead(sv[0], big, sizeof(big), &byt));
-	/* the bytes that made it out before the backpressure are counted, so a
+	/* The bytes that made it out before the backpressure are counted, so a
 	 * partial delivery is neither dropped from nor rounded up in the total */
 	T_EXPECT((uintmax_t)byt > 0);
 	T_EXPECT((uintmax_t)byt < (uintmax_t)sizeof(big));
@@ -699,6 +796,9 @@ static const struct testing_suite suite[] = {
 	T_CASE(util_socket_tune_tcp_applies_config),
 	T_CASE(util_socket_bind_netdev_invalid_fd),
 	T_CASE(util_socket_bind_netdev_empty_name),
+#ifdef SO_BINDTODEVICE
+	T_CASE(util_socket_bind_netdev_name_limit),
+#endif
 	T_CASE(util_socket_set_transparent_invalid_fd_aborts),
 	T_CASE(util_loop_watch_timejump_never_pending),
 	T_CASE(util_loop_watch_timejump_does_not_hold_loop),

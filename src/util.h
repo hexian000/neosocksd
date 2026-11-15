@@ -25,10 +25,10 @@
 
 /* Upper bound (excluding NUL) on the prefix format_fd() builds. */
 #define FD_PREFIX_STRLEN                                                       \
-	(CONSTSTRLEN("[fd:] ") + CONSTSTRLEN("-2147483648") /* max int fd */)
+	(CONSTSTRLEN("[fd:] ") + CONSTSTRLEN("-2147483648") /* Max int fd */)
 
 /* The fd-correlation prefix, empty when there is no descriptor left to name:
- * the transfer hand-off moves the accepted fd out of the context, and the
+ * the transfer handoff moves the accepted fd out of the context, and the
  * number it held may since have been reused by another connection. */
 static inline const char *
 format_fd(char *restrict buf, const size_t maxlen, const int fd)
@@ -41,9 +41,6 @@ format_fd(char *restrict buf, const size_t maxlen, const int fd)
 	(void)n;
 	return buf;
 }
-
-/* Sentinel value representing an invalid or unavailable timestamp. */
-#define TSTAMP_NIL (-1.0)
 
 /* Validate revents against accepted mask, log EV_ERROR, and early-return when
  * none of the accepted bits are set. */
@@ -84,7 +81,7 @@ format_fd(char *restrict buf, const size_t maxlen, const int fd)
  * ASCII -- `\n`, `\r` and `\t` in their short forms, anything else as `\xHH` --
  * plus the backslash that introduces an escape and the quote that would close
  * the value early. The mapping is injective, so the bytes read back
- * unambiguously, and an ordinary host name or user name passes through
+ * unambiguously, and an ordinary hostname or username passes through
  * unchanged. Unlike LOG_TXT_F()'s text extra, the result is part of the line
  * itself, so it survives the sinks that render no struct slog_extra -- as a
  * per-request context prefix must.
@@ -246,14 +243,14 @@ timejump_cb(struct ev_loop *loop, ev_periodic *watcher, const int revents)
 static inline void loop_watch_timejump(
 	struct ev_loop *restrict loop, ev_periodic *restrict sentinel)
 {
-	/* starting any ev_periodic is what makes libev set up its timerfd */
+	/* Starting any ev_periodic is what makes libev set up its timerfd */
 	ev_periodic_init(
 		sentinel, timejump_cb, TIMEJUMP_SENTINEL_AT, 0.0, NULL);
 	ev_periodic_start(loop, sentinel);
 	ev_unref(loop);
 }
 
-/* socket utilities */
+/* Socket utilities */
 void socket_bind_netdev(int fd, const char *restrict netdev);
 void socket_set_transparent(int fd, bool tproxy);
 #if WITH_TCP_KEEPALIVE_PARAMS
@@ -284,7 +281,7 @@ socket_tune_tcp(const int fd, const struct config *restrict conf)
 
 /* Forward already-buffered client bytes to a freshly dialed upstream, whose
  * send buffer should be empty. Retry successful partial sends; fail on an
- * error or zero progress rather than queueing the remainder. Count sent bytes
+ * error or zero progress rather than queuing the remainder. Count sent bytes
  * into @p byt; these bytes bypass the relay. */
 static inline bool forward_readahead(
 	const int fd, const void *restrict data, size_t len,

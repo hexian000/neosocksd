@@ -24,6 +24,9 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#if WITH_NETDEVICE
+#include <net/if.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -650,7 +653,7 @@ T_DECLARE_CASE(conf_print_flushes_the_dump)
 	T_CHECK(samefd);
 	T_CHECK(read_ok);
 	T_EXPECT(ok);
-	/* the whole dump is on the file, not still in the stdio buffer */
+	/* The whole dump is on the file, not still in the stdio buffer */
 	T_EXPECT(strncmp(dumped, "return {\n", 9) == 0);
 	T_EXPECT(strstr(dumped, "\n}\n") != NULL);
 }
@@ -884,7 +887,7 @@ T_DECLARE_CASE(conf_warns_small_tcp_buffers)
 
 	conf.tcp_sndbuf = 1024;
 	conf.tcp_rcvbuf = 4096;
-	T_EXPECT(conf_check(&conf)); /* warns but remains valid */
+	T_EXPECT(conf_check(&conf)); /* Warns but remains valid */
 }
 
 #if WITH_TCP_KEEPALIVE_PARAMS
@@ -1025,7 +1028,7 @@ T_DECLARE_CASE(conf_advise_silent_without_ruleset_or_proxy)
 	T_CHECK(noruleset != NULL);
 	T_EXPECT(strstr(noruleset, "proxy chain") == NULL);
 
-	/* a ruleset with no chain in front of it has nothing to extend */
+	/* A ruleset with no chain in front of it has nothing to extend */
 	conf.proxy = NULL;
 	char *const noproxy = capture_conf_advise(_t_, &conf, true);
 	T_CHECK(noproxy != NULL);
@@ -1051,7 +1054,7 @@ T_DECLARE_CASE(conf_advise_notes_forward_placeholder_without_ruleset)
 	T_CHECK(withruleset != NULL);
 	T_EXPECT(strstr(withruleset, "names no destination") == NULL);
 
-	/* a named destination needs no ruleset to reach */
+	/* A named destination needs no ruleset to reach */
 	conf.forward = "127.0.0.1:8080";
 	char *const fixed = capture_conf_advise(_t_, &conf, false);
 	T_CHECK(fixed != NULL);
@@ -1093,7 +1096,7 @@ T_DECLARE_CASE(conf_defers_auth_required_ruleset_check)
 	struct config conf = make_valid_conf();
 
 	conf.auth_required = true;
-	/* the ruleset requirement is enforced in main(), not conf_check();
+	/* The ruleset requirement is enforced in main(), not conf_check();
 	 * SOCKS mode supports authentication, so this passes */
 	T_EXPECT(conf_check(&conf));
 }
@@ -1278,6 +1281,13 @@ T_DECLARE_CASE(parseargs_auth_required)
 #endif /* WITH_RULESET */
 }
 
+/* Keep later fd captures free of log output, even if an expectation fails. */
+static void discard_log_output(void *data)
+{
+	(void)data;
+	slog_setoutput(SLOG_OUTPUT_DISCARD);
+}
+
 T_DECLARE_CASE(parseargs_user_daemonize_color)
 {
 	struct config conf = conf_default();
@@ -1292,15 +1302,12 @@ T_DECLARE_CASE(parseargs_user_daemonize_color)
 			 "--enable-socks5-bind",
 			 "--enable-socks5-udp" };
 
+	T_CLEANUP(discard_log_output, NULL);
 	T_EXPECT(conf_parseargs(&conf, 10, argv));
 	T_EXPECT_STREQ(conf.user_name, "nobody:nogroup");
 	T_EXPECT(conf.daemonize);
 	T_EXPECT(conf.socks5_bind);
 	T_EXPECT(conf.socks5_udp);
-
-	/* --log terminal repointed the slog sink; leave it fd-free so a later
-	 * fd capture is not corrupted (see parseargs_log_outputs) */
-	slog_setoutput(SLOG_OUTPUT_DISCARD);
 }
 
 T_DECLARE_CASE(parseargs_timeout)
@@ -1370,7 +1377,7 @@ T_DECLARE_CASE(parseargs_block_outbound)
 		T_EXPECT(!conf_parseargs(&conf, 5, argv));
 	}
 	{
-		/* argument longer than 255 chars is rejected */
+		/* Argument longer than 255 chars is rejected */
 		struct config conf = conf_default();
 		char long_arg[300];
 		memset(long_arg, 'x', sizeof(long_arg) - 1);
@@ -1381,7 +1388,7 @@ T_DECLARE_CASE(parseargs_block_outbound)
 		T_EXPECT(!conf_parseargs(&conf, 5, argv));
 	}
 	{
-		/* empty elements -- leading, adjacent and trailing commas --
+		/* Empty elements -- leading, adjacent and trailing commas --
 		 * are skipped rather than rejected as unknown class names */
 		struct config conf = conf_default();
 		char *argv[] = { "conf_test", "-l", "127.0.0.1:1080",
@@ -1394,7 +1401,7 @@ T_DECLARE_CASE(parseargs_block_outbound)
 		T_EXPECT(!conf.block_multicast);
 	}
 	{
-		/* an all-empty list clears every class */
+		/* An all-empty list clears every class */
 		struct config conf = conf_default();
 		char *argv[] = { "conf_test", "-l", "127.0.0.1:1080",
 				 "--block-outbound", "" };
@@ -1502,14 +1509,14 @@ T_DECLARE_CASE(parseargs_double_dash_and_unknown)
 		T_EXPECT(conf_parseargs(&conf, 5, argv));
 	}
 	{
-		/* unknown argument */
+		/* Unknown argument */
 		struct config conf = conf_default();
 		char *argv[] = { "conf_test", "--unknown-flag-xyz" };
 
 		T_EXPECT(!conf_parseargs(&conf, 2, argv));
 	}
 	{
-		/* missing argument for option */
+		/* Missing argument for option */
 		struct config conf = conf_default();
 		char *argv[] = { "conf_test", "-l" };
 
@@ -1521,6 +1528,7 @@ T_DECLARE_CASE(parseargs_log_outputs)
 {
 	static const char *const sinks[] = { "stdout", "stderr", "syslog",
 					     "discard" };
+	T_CLEANUP(discard_log_output, NULL);
 	for (size_t i = 0; i < ARRAY_SIZE(sinks); i++) {
 		struct config conf = conf_default();
 		char *argv[] = { "conf_test", "-l", "127.0.0.1:1080", "--log",
@@ -1528,17 +1536,12 @@ T_DECLARE_CASE(parseargs_log_outputs)
 		T_EXPECT(conf_parseargs(&conf, 5, argv));
 	}
 	{
-		/* unknown --log sink is rejected */
+		/* Unknown --log sink is rejected */
 		struct config conf = conf_default();
 		char *argv[] = { "conf_test", "-l", "127.0.0.1:1080", "--log",
 				 "nowhere" };
 		T_EXPECT(!conf_parseargs(&conf, 5, argv));
 	}
-	/* The cases above repointed the process-global slog sink at stdout/
-	 * stderr; a later test that captures fd 1 or 2 (capture_fd) would then
-	 * catch stray log lines. Leave the sink fd-free so the suite stays
-	 * order-independent. */
-	slog_setoutput(SLOG_OUTPUT_DISCARD);
 }
 
 #if WITH_LUA
@@ -1584,6 +1587,18 @@ T_DECLARE_CASE(parseargs_netdev)
 	T_EXPECT(conf_parseargs(&conf, 5, argv));
 	T_EXPECT_STREQ(conf.netdev, "eth0");
 }
+
+T_DECLARE_CASE(conf_netdev_name_limit)
+{
+	char name[IFNAMSIZ + 1];
+	memset(name, 'x', IFNAMSIZ);
+	name[IFNAMSIZ] = '\0';
+	struct config conf = make_valid_conf();
+	conf.netdev = name;
+	T_EXPECT(!conf_check(&conf));
+	name[IFNAMSIZ - 1] = '\0';
+	T_EXPECT(conf_check(&conf));
+}
 #endif /* WITH_NETDEVICE */
 
 #if WITH_REUSEPORT
@@ -1609,7 +1624,7 @@ T_DECLARE_CASE(parseargs_reuseport)
 T_DECLARE_CASE(parseargs_workers)
 {
 	{
-		/* a valid count parses and passes validation */
+		/* A valid count parses and passes validation */
 		struct config conf = conf_default();
 		char *argv[] = { "conf_test", "-l", "127.0.0.1:1080",
 				 "--workers", "4" };
@@ -1618,7 +1633,7 @@ T_DECLARE_CASE(parseargs_workers)
 		T_EXPECT(conf_check(&conf));
 	}
 	{
-		/* zero is rejected: transfer_serve() distributes with `% workers` */
+		/* Zero is rejected: transfer_serve() distributes with `% workers` */
 		struct config conf = conf_default();
 		char *argv[] = { "conf_test", "-l", "127.0.0.1:1080",
 				 "--workers", "0" };
@@ -1627,7 +1642,7 @@ T_DECLARE_CASE(parseargs_workers)
 		T_EXPECT(!conf_check(&conf));
 	}
 	{
-		/* a non-numeric argument fails the parse */
+		/* A non-numeric argument fails the parse */
 		struct config conf = conf_default();
 		char *argv[] = { "conf_test", "-l", "127.0.0.1:1080",
 				 "--workers", "bad" };
@@ -1637,7 +1652,7 @@ T_DECLARE_CASE(parseargs_workers)
 #else /* WITH_THREADS */
 T_DECLARE_CASE(parseargs_workers)
 {
-	/* without thread support --workers is an unknown option */
+	/* Without thread support --workers is an unknown option */
 	struct config conf = conf_default();
 	char *argv[] = { "conf_test", "-l", "127.0.0.1:1080", "--workers",
 			 "4" };
@@ -1892,7 +1907,7 @@ T_DECLARE_CASE(loadtable_empty_preserves_defaults)
 
 T_DECLARE_CASE(loadtable_rejects_wrong_types)
 {
-	/* integer field with a non-integer value */
+	/* Integer field with a non-integer value */
 	{
 		lua_State *L = new_conf_table(_t_);
 		T_CHECK(L != NULL);
@@ -1903,7 +1918,7 @@ T_DECLARE_CASE(loadtable_rejects_wrong_types)
 		clear_config(conf);
 		close_test_lua(L);
 	}
-	/* integer field out of the int range. Gated to a 64-bit lua_Integer:
+	/* Integer field out of the int range. Gated to a 64-bit lua_Integer:
 	 * on a LUA_32BITS build lua_Integer is int, so no representable value
 	 * is out of int range (INT_MAX + 1 would overflow the constant), and
 	 * conf_loadfromtable's INT_MIN/INT_MAX bound is correctly unreachable
@@ -1920,7 +1935,7 @@ T_DECLARE_CASE(loadtable_rejects_wrong_types)
 		close_test_lua(L);
 	}
 #endif /* !LUA_32BITS */
-	/* double field with a non-number value */
+	/* Double field with a non-number value */
 	{
 		lua_State *L = new_conf_table(_t_);
 		T_CHECK(L != NULL);
@@ -1931,7 +1946,7 @@ T_DECLARE_CASE(loadtable_rejects_wrong_types)
 		clear_config(conf);
 		close_test_lua(L);
 	}
-	/* double field with a numeric string: must be rejected too, matching
+	/* Double field with a numeric string: must be rejected too, matching
 	 * the strict CONF_INT/CONF_BOOL checks (lua_isnumber would accept it) */
 	{
 		lua_State *L = new_conf_table(_t_);
@@ -1943,7 +1958,7 @@ T_DECLARE_CASE(loadtable_rejects_wrong_types)
 		clear_config(conf);
 		close_test_lua(L);
 	}
-	/* boolean field with a non-boolean value */
+	/* Boolean field with a non-boolean value */
 	{
 		lua_State *L = new_conf_table(_t_);
 		T_CHECK(L != NULL);
@@ -1954,7 +1969,7 @@ T_DECLARE_CASE(loadtable_rejects_wrong_types)
 		clear_config(conf);
 		close_test_lua(L);
 	}
-	/* string field with a non-string value */
+	/* String field with a non-string value */
 	{
 		lua_State *L = new_conf_table(_t_);
 		T_CHECK(L != NULL);
@@ -2014,7 +2029,7 @@ T_DECLARE_CASE(loadtable_rejects_all_or_nothing_across_field_kinds)
 	T_CHECK(L != NULL);
 	lua_pushinteger(L, 5);
 	lua_setfield(L, -2, "loglevel");
-	lua_pushinteger(L, 1); /* wrong type: listen must be a string */
+	lua_pushinteger(L, 1); /* Wrong type: listen must be a string */
 	lua_setfield(L, -2, "listen");
 
 	const struct config def = conf_default();
@@ -2044,14 +2059,14 @@ T_DECLARE_CASE(loadtable_second_call_does_not_dangle_prior_string)
 	T_EXPECT_STREQ(conf->listen, "192.168.1.1:1080");
 	close_test_lua(L1);
 
-	/* second call: listen is nil this time */
+	/* Second call: listen is nil this time */
 	lua_State *L2 = new_conf_table(_t_);
 	T_CHECK(L2 != NULL);
 	lua_pushinteger(L2, 5);
 	lua_setfield(L2, -2, "loglevel");
 
 	T_EXPECT(conf_loadfromtable(L2, conf));
-	/* must still be readable: the string must have been carried into
+	/* Must still be readable: the string must have been carried into
 	 * the new block, not left dangling into the block just freed */
 	T_EXPECT(conf->listen != NULL);
 	T_EXPECT_STREQ(conf->listen, "192.168.1.1:1080");
@@ -2120,7 +2135,7 @@ T_DECLARE_CASE(loadtable_rejects_out_of_range_fields)
 		clear_config(conf);
 		close_test_lua(L);
 	}
-	/* the rejected table leaves every field of the live config alone */
+	/* The rejected table leaves every field of the live config alone */
 	{
 		lua_State *L = new_conf_table(_t_);
 		T_CHECK(L != NULL);
@@ -2136,7 +2151,7 @@ T_DECLARE_CASE(loadtable_rejects_out_of_range_fields)
 		clear_config(conf);
 		close_test_lua(L);
 	}
-	/* the boundary value itself still loads */
+	/* The boundary value itself still loads */
 	{
 		lua_State *L = new_conf_table(_t_);
 		T_CHECK(L != NULL);
@@ -2170,7 +2185,7 @@ T_DECLARE_CASE(loadtable_raises_instead_of_returning_false)
 	lua_State *restrict L = new_test_lua(_t_);
 	T_CHECK(L != NULL);
 	luaL_openlibs(L);
-	/* raises on the very first read, the unprotected cli_only scan */
+	/* Raises on the very first read, the unprotected cli_only scan */
 	static const char src[] = "return setmetatable({}, "
 				  "{ __index = function() error('boom') end })";
 	T_CHECK(load_printed_conf(L, src));
@@ -2179,7 +2194,7 @@ T_DECLARE_CASE(loadtable_raises_instead_of_returning_false)
 	lua_pushcfunction(L, loadfromtable_body);
 	lua_insert(L, -2);
 	lua_pushlightuserdata(L, &conf);
-	/* not LUA_OK: the error escaped conf_loadfromtable rather than being
+	/* Not LUA_OK: the error escaped conf_loadfromtable rather than being
 	 * turned into a false return */
 	T_EXPECT(lua_pcall(L, 2, 1, 0) != LUA_OK);
 	T_EXPECT(conf.strings == NULL);
@@ -2454,7 +2469,7 @@ T_DECLARE_CASE(reloadtable_applies_startup_checks)
 	}
 
 #if WITH_RULESET
-	/* authentication is unsupported in forward mode, ruleset or not */
+	/* Authentication is unsupported in forward mode, ruleset or not */
 	struct config conf = make_valid_conf();
 	conf.forward = "127.0.0.1:80";
 	T_EXPECT(!reload_conf("return { auth_required = true }", &conf, true));
@@ -2596,7 +2611,7 @@ T_DECLARE_CASE(loadboot_rejects_truncated_stream)
 	f->writer = NULL;
 	T_EXPECT_EQ(err, 0);
 	T_CHECK(f->buffer != NULL);
-	/* the gzip trailer is the last 8 bytes (CRC-32 + ISIZE) */
+	/* The gzip trailer is the last 8 bytes (CRC-32 + ISIZE) */
 	T_CHECK(VBUF_LEN(f->buffer) > 8);
 
 	const char *path = write_tempfile_bin(
@@ -2944,6 +2959,7 @@ static const struct testing_suite suite[] = {
 #endif
 #if WITH_NETDEVICE
 	T_CASE(parseargs_netdev),
+	T_CASE(conf_netdev_name_limit),
 #endif
 #if WITH_REUSEPORT
 	T_CASE(parseargs_reuseport),
