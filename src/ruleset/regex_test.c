@@ -308,13 +308,13 @@ T_DECLARE_CASE(regex_find_init_out_of_range)
 	lua_State *restrict L = new_lua(_t_);
 	T_CHECK(L != NULL);
 
-	/* init past the end clamps to end-of-string: no match, no results */
+	/* Init past the end clamps to end-of-string: no match, no results */
 	T_EXPECT(run_chunk(
 		L, "local r = regex.compile('ab+') "
 		   "return regex.find(r, 'ab abbb', 100)"));
 	T_EXPECT_EQ(lua_gettop(L), 0);
 
-	/* init 0 clamps to the start: matches from position 1 */
+	/* Init 0 clamps to the start: matches from position 1 */
 	T_EXPECT(run_chunk(
 		L, "local r = regex.compile('ab+') "
 		   "return (regex.find(r, 'ab abbb', 0))"));
@@ -369,7 +369,7 @@ T_DECLARE_CASE(regex_gmatch_rejects_embedded_nul_subject)
 	lua_State *restrict L = new_lua(_t_);
 	T_CHECK(L != NULL);
 
-	/* the subject is NUL-checked up front by regex.gmatch (once, not per
+	/* The subject is NUL-checked up front by regex.gmatch (once, not per
 	 * iteration), so the rejection surfaces at iterator creation */
 	const int status_load = luaL_loadstring(
 		L, "local r = regex.compile('.') "
@@ -458,7 +458,7 @@ T_DECLARE_CASE(regex_match_absent_capture_is_nil)
 	T_EXPECT(lua_isnil(L, 3));
 	lua_settop(L, 0);
 
-	/* the symmetric branch: now it is group 1 that is absent */
+	/* The symmetric branch: now it is group 1 that is absent */
 	T_EXPECT(run_chunk(
 		L, "local r = regex.compile('(a)|(b)') "
 		   "return regex.match(r, 'b')"));
@@ -913,16 +913,16 @@ T_DECLARE_CASE(regex_cstrpos_does_not_narrow_length)
 	}
 	const size_t huge = (size_t)LUA_MAXINTEGER + 1u;
 
-	/* positive 1-based index converts to pos-1, not clamp-to-end */
+	/* Positive 1-based index converts to pos-1, not clamp-to-end */
 	T_EXPECT_EQ(regex_cstrpos(1, huge), (size_t)0);
 	T_EXPECT_EQ(regex_cstrpos(5, huge), (size_t)4);
 	T_EXPECT_EQ(regex_cstrpos(LUA_MAXINTEGER, huge), huge - 2u);
 
-	/* negative index counts back from the end, no signed overflow */
+	/* Negative index counts back from the end, no signed overflow */
 	T_EXPECT_EQ(regex_cstrpos(-1, huge), huge - 1u);
 	T_EXPECT_EQ(regex_cstrpos(-2, huge), huge - 2u);
 
-	/* the largest-magnitude negative index maps to the string start */
+	/* The largest-magnitude negative index maps to the string start */
 	T_EXPECT_EQ(regex_cstrpos(LUA_MININTEGER, huge), (size_t)0);
 }
 
@@ -938,7 +938,7 @@ T_DECLARE_CASE(regex_cstrpos_does_not_narrow_position)
 {
 	const size_t len = 10;
 
-	/* the extremes of lua_Integer clamp to the two ends, at any width */
+	/* The extremes of lua_Integer clamp to the two ends, at any width */
 	T_EXPECT_EQ(regex_cstrpos(LUA_MAXINTEGER, len), len);
 	T_EXPECT_EQ(regex_cstrpos(LUA_MININTEGER, len), (size_t)0);
 

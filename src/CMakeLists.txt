@@ -485,24 +485,23 @@ if(WITH_RULESET)
         MOCK_SRCS ruleset/base.c
         MOCK_DEFINITIONS clock_gettime=test_clock_gettime
             lua_resume=test_base_resume lua_setfield=test_base_setfield
+            lua_checkstack=test_base_checkstack
         WITH_LUA WITH_CARES)
     add_unit_test(marshal_test
-        SRCS ruleset/marshal_test.c ruleset/marshal.c ruleset/base.c
+        SRCS ruleset/marshal_test.c ruleset/base.c
              proto/codec.c util.c dialer.c resolver.c
              "${CMAKE_CURRENT_BINARY_DIR}/version.c"
+        MOCK_SRCS ruleset/marshal.c
+            "${PROJECT_SOURCE_DIR}/contrib/csnippets/utils/buffer.c"
+        MOCK_DEFINITIONS realloc=test_buffer_realloc
         WITH_LUA WITH_CARES)
-    # marshal_test's OOM cases interpose realloc() to fail the vbuffer's
-    # initial realloc(NULL, size). At -O2 the compiler folds that call to a
-    # malloc() builtin, bypassing the interposer and leaving marshal()'s
-    # out-of-memory branches unverified. Keep it a real realloc() call.
-    target_compile_options(marshal_test PRIVATE
-        -fno-builtin-malloc -fno-builtin-realloc)
     add_unit_test(zlib_test
         SRCS ruleset/zlib_test.c ruleset/base.c
              proto/codec.c util.c dialer.c resolver.c
              "${CMAKE_CURRENT_BINARY_DIR}/version.c"
         MOCK_SRCS ruleset/zlib.c
-        MOCK_DEFINITIONS
+            "${PROJECT_SOURCE_DIR}/contrib/csnippets/utils/buffer.c"
+        MOCK_DEFINITIONS realloc=test_buffer_realloc
             io_memreader=test_zlib_memreader
             io_heapwriter=test_zlib_heapwriter
             io_stream_write=test_zlib_stream_write
@@ -513,12 +512,6 @@ if(WITH_RULESET)
             codec_gzip_writer=test_gzip_writer
             codec_gzip_reader=test_gzip_reader
         WITH_LUA WITH_CARES)
-    # zlib_test's OOM cases interpose realloc() the same way; keep the
-    # vbuffer's initial realloc(NULL, size) a real call, as in marshal_test.
-    target_compile_options(zlib_test PRIVATE
-        -fno-builtin-malloc -fno-builtin-realloc)
-    target_compile_options(zlib_test_mock_impl PRIVATE
-        -fno-builtin-malloc -fno-builtin-realloc)
 endif()
 
 # neosocksd binary early-exit integration tests.

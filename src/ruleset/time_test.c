@@ -28,15 +28,26 @@
  * mock - shared Lua test fixtures and a clock_gettime() test stub.
  * ---------------------------------------------------------------------- */
 
-#if HAVE_CLOCK_GETTIME && defined(CLOCK_MONOTONIC)
-/* clock_monotonic() is a static inline over this stub. Only CLOCK_MONOTONIC
- * is controlled, leaving time.unix()/process()/thread() on the real clock. */
+static bool g_fail_cpu_clocks;
+
+#if HAVE_CLOCK_GETTIME
+#ifdef CLOCK_MONOTONIC
 static unsigned g_monotonic_calls;
 static unsigned g_fail_monotonic_call; /* 0 = disabled */
-static const struct timespec *g_monotonic_readings; /* two readings, or NULL */
+static const struct timespec *g_monotonic_readings; /* Two readings, or NULL */
+
+/* Fail the n-th monotonic reading taken from now on, 0 to disarm.
+ * time.measure() takes two, one before the measured call and one after. */
+static void fail_monotonic_at(const unsigned n)
+{
+	g_monotonic_calls = 0;
+	g_fail_monotonic_call = n;
+}
+#endif /* CLOCK_MONOTONIC */
 
 int test_clock_gettime(clockid_t clk_id, struct timespec *tp)
 {
+#ifdef CLOCK_MONOTONIC
 	if (clk_id == CLOCK_MONOTONIC) {
 		g_monotonic_calls++;
 		if (g_monotonic_calls == g_fail_monotonic_call) {
@@ -48,17 +59,28 @@ int test_clock_gettime(clockid_t clk_id, struct timespec *tp)
 			return 0;
 		}
 	}
-	return clock_gettime(clk_id, tp);
+#endif /* CLOCK_MONOTONIC */
+	switch (clk_id) {
+#ifdef CLOCK_PROCESS_CPUTIME_ID
+	case CLOCK_PROCESS_CPUTIME_ID:
+		*tp = (struct timespec){ 2, 250000000 };
+		break;
+#endif
+#ifdef CLOCK_THREAD_CPUTIME_ID
+	case CLOCK_THREAD_CPUTIME_ID:
+		*tp = (struct timespec){ 1, 500000000 };
+		break;
+#endif
+	default:
+		return clock_gettime(clk_id, tp);
+	}
+	if (g_fail_cpu_clocks) {
+		errno = EINVAL;
+		return -1;
+	}
+	return 0;
 }
-
-/* Fail the n-th monotonic reading taken from now on, 0 to disarm.
- * time.measure() takes two, one before the measured call and one after. */
-static void fail_monotonic_at(const unsigned n)
-{
-	g_monotonic_calls = 0;
-	g_fail_monotonic_call = n;
-}
-#endif /* HAVE_CLOCK_GETTIME && defined(CLOCK_MONOTONIC) */
+#endif /* HAVE_CLOCK_GETTIME */
 
 static unsigned lua_close_count;
 
@@ -145,12 +167,30 @@ T_DECLARE_CASE(time_process_and_thread)
 	lua_State *restrict L = new_lua(_t_);
 	T_CHECK(L != NULL);
 
-	T_EXPECT(run_chunk(L, "return time.process(), time.thread()"));
+	const char *const chunk = "return time.process(), time.thread()";
+	T_EXPECT(run_chunk(L, chunk));
 	T_EXPECT_EQ(lua_gettop(L), 2);
-	T_EXPECT(lua_isnumber(L, 1));
-	T_EXPECT(lua_tonumber(L, 1) >= 0.0);
-	T_EXPECT(lua_isnumber(L, 2));
-	T_EXPECT(lua_tonumber(L, 2) >= -1.0);
+	g_fail_cpu_clocks = true;
+	const bool ok = run_chunk(L, chunk);
+	g_fail_cpu_clocks = false;
+	T_EXPECT(ok);
+	T_EXPECT_EQ(lua_gettop(L), 4);
+	for (int i = 1; i <= 4; i++) {
+		T_EXPECT_EQ(lua_type(L, i), LUA_TNUMBER);
+		T_EXPECT(!lua_isinteger(L, i));
+	}
+#if HAVE_CLOCK_GETTIME && defined(CLOCK_PROCESS_CPUTIME_ID)
+	T_EXPECT(lua_tonumber(L, 1) == 2.25);
+#else
+	T_EXPECT(lua_tonumber(L, 1) == -1.0);
+#endif
+#if HAVE_CLOCK_GETTIME && defined(CLOCK_THREAD_CPUTIME_ID)
+	T_EXPECT(lua_tonumber(L, 2) == 1.5);
+#else
+	T_EXPECT(lua_tonumber(L, 2) == -1.0);
+#endif
+	T_EXPECT(lua_tonumber(L, 3) == -1.0);
+	T_EXPECT(lua_tonumber(L, 4) == -1.0);
 }
 
 T_DECLARE_CASE(time_measure_basic)
@@ -200,7 +240,7 @@ T_DECLARE_CASE(time_measure_rejects_missing_function)
 	lua_State *restrict L = new_lua(_t_);
 	T_CHECK(L != NULL);
 
-	/* no function argument: must raise rather than call a bogus slot */
+	/* No function argument: must raise rather than call a bogus slot */
 	T_EXPECT(run_chunk(
 		L, "local ok, err = pcall(time.measure) "
 		   "return ok, err"));
@@ -216,7 +256,7 @@ T_DECLARE_CASE(time_measure_propagates_error)
 	lua_State *restrict L = new_lua(_t_);
 	T_CHECK(L != NULL);
 
-	/* an error raised inside the measured function must surface unchanged,
+	/* An error raised inside the measured function must surface unchanged,
 	 * not be swallowed into a -1 cost */
 	T_EXPECT(run_chunk(
 		L, "local ok, err = pcall(time.measure, "
@@ -343,9 +383,7 @@ T_DECLARE_CASE(time_measure_end_clock_failure_cost_is_float)
 /*
  * push_clock() (behind time.monotonic/process/thread/unix) hands back its
  * clock-failure placeholder as a float, the same subtype the success path
- * returns and the subtype math.type()/marshal() discriminate. Only
- * CLOCK_MONOTONIC can be failed here, so time.monotonic() stands in for the
- * shared helper.
+ * returns and the subtype math.type()/marshal() discriminate.
  */
 T_DECLARE_CASE(time_monotonic_clock_failure_is_float)
 {

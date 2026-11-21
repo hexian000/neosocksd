@@ -62,7 +62,7 @@ static int regex_compile(lua_State *restrict L)
 	const char *restrict const pattern = luaL_checklstring(L, 1, &len);
 	check_no_nul(L, pattern, len);
 	int cflags = (int)luaL_optinteger(L, 2, REG_EXTENDED | REG_NEWLINE);
-	/* find/match/gmatch all report match offsets, which REG_NOSUB makes
+	/* Find/match/gmatch all report match offsets, which REG_NOSUB makes
 	 * regexec() leave unset in pmatch; strip it so those offsets are never
 	 * read from an uninitialized regmatch_t */
 	cflags &= ~REG_NOSUB;
@@ -243,7 +243,7 @@ static int gmatch_aux(lua_State *restrict L)
 	const size_t init = regex_cstrpos(pos, len);
 	int eflags = match_eflags(reg, s, init);
 	s += init;
-	/* the subject was NUL-checked once in regex_gmatch */
+	/* The subject was NUL-checked once in regex_gmatch */
 	const size_t nmatch = check_matches(L, &reg->preg);
 	regmatch_t local_matches[16];
 	regmatch_t *restrict const matches =

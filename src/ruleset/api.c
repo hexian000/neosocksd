@@ -178,7 +178,7 @@ static int api_splithostport(lua_State *restrict L)
 		 * rejects %z, and its only integer form (%I) is lua_Integer, which
 		 * narrows a size_t past LUA_MAXINTEGER (an int on a LUA_32BITS
 		 * build) -- exactly this large-len branch. */
-		char lenbuf[24]; /* fits 2^64 in decimal */
+		char lenbuf[24]; /* Fits 2^64 in decimal */
 		(void)snprintf(lenbuf, sizeof(lenbuf), "%zu", len);
 		(void)lua_pushfstring(L, "address too long: %s bytes", lenbuf);
 		return lua_error(L);
@@ -239,7 +239,7 @@ static int api_config(lua_State *restrict L)
 static int api_stats(lua_State *restrict L)
 {
 	const struct ruleset *restrict r = aux_getruleset(L);
-	/* started defaults to the "not started" sentinel so uptime reads 0 when
+	/* Started defaults to the "not started" sentinel so uptime reads 0 when
 	 * no server is attached yet (ruleset loads before ruleset_setserver) */
 	struct server_stats stats = { .started = -1 };
 	uint_fast64_t num_dns_query = 0, num_dns_success = 0;

@@ -46,11 +46,17 @@
 
 static struct {
 	bool invoke_called;
+	struct ev_loop *invoke_loop;
+	struct server_stats *invoke_stats;
 	struct dialreq *req;
 	char payload[256];
 	size_t payload_len;
 	const struct config *conf;
 	struct resolver *resolver;
+	unsigned server_stats_calls;
+	const struct server *stats_server;
+	unsigned resolver_stats_calls;
+	const struct resolver *stats_resolver;
 	struct server_stats stats;
 	struct resolver_stats resolver_stats;
 } G = {
@@ -74,10 +80,16 @@ static void reset_globals(void)
 		G.req = NULL;
 	}
 	G.invoke_called = false;
+	G.invoke_loop = NULL;
+	G.invoke_stats = NULL;
 	G.payload[0] = '\0';
 	G.payload_len = 0;
 	G.conf = NULL;
 	G.resolver = NULL;
+	G.server_stats_calls = 0;
+	G.stats_server = NULL;
+	G.resolver_stats_calls = 0;
+	G.stats_resolver = NULL;
 	G.stats = (struct server_stats){ 0 };
 	G.resolver_stats = (struct resolver_stats){
 		.num_query = 7,
@@ -232,7 +244,8 @@ bool dialaddr_parse(
 
 const struct resolver_stats *resolver_stats(const struct resolver *restrict r)
 {
-	(void)r;
+	G.resolver_stats_calls++;
+	G.stats_resolver = r;
 	return &G.resolver_stats;
 }
 
@@ -241,7 +254,8 @@ const struct resolver_stats *resolver_stats(const struct resolver *restrict r)
 void server_stats(
 	const struct server *restrict s, struct server_stats *restrict out)
 {
-	(void)s;
+	G.server_stats_calls++;
+	G.stats_server = s;
 	*out = G.stats;
 }
 
@@ -252,7 +266,8 @@ void api_client_invoke(
 	const void *restrict payload, const size_t len,
 	const struct api_client_opts *restrict opts)
 {
-	(void)loop;
+	G.invoke_loop = loop;
+	G.invoke_stats = opts->stats;
 	G.invoke_called = true;
 	G.req = req;
 	G.payload_len =
@@ -404,6 +419,38 @@ T_DECLARE_CASE(api_resolve_valid)
 	T_EXPECT_STREQ(lua_tostring(L, 1), "127.0.0.1");
 }
 
+T_DECLARE_CASE(api_resolve_uses_configured_family)
+{
+	static struct config conf;
+	conf = (struct config){ 0 };
+	static struct ruleset r;
+	r = (struct ruleset){ 0 };
+	struct ev_loop *const loop = new_loop(_t_);
+	lua_State *restrict L = new_ruleset_lua(_t_, &r, &conf, loop);
+	const struct {
+		int family;
+		const char *accepted;
+		const char *rejected;
+		const char *address;
+	} cases[] = {
+		{ PF_INET, "return neosocksd.resolve('127.0.0.1')",
+		  "return neosocksd.resolve('::1')", "127.0.0.1" },
+		{ PF_INET6, "return neosocksd.resolve('::1')",
+		  "return neosocksd.resolve('127.0.0.1')", "::1" },
+	};
+
+	/* Numeric hosts exercise the real resolver without external DNS. */
+	for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+		conf.resolve_pf = cases[i].family;
+		T_CHECK(run_chunk(L, cases[i].accepted));
+		T_EXPECT_EQ(lua_gettop(L), 1);
+		T_EXPECT_STREQ(lua_tostring(L, 1), cases[i].address);
+		lua_settop(L, 0);
+		T_CHECK(run_chunk(L, cases[i].rejected));
+		T_EXPECT_EQ(lua_gettop(L), 0);
+	}
+}
+
 T_DECLARE_CASE(api_resolve_invalid)
 {
 	static struct config conf;
@@ -463,7 +510,7 @@ T_DECLARE_CASE(api_parse_ipv4_invalid)
 	lua_State *restrict L = new_lua(_t_);
 	T_CHECK(L != NULL);
 
-	/* each of these should return zero values */
+	/* Each of these should return zero values */
 	T_EXPECT(run_chunk(
 		L, "local a = neosocksd.parse_ipv4('999.0.0.1') "
 		   "local b = neosocksd.parse_ipv4('abc') "
@@ -575,7 +622,7 @@ T_DECLARE_CASE(api_splithostport_invalid)
 	lua_State *restrict L = new_lua(_t_);
 	T_CHECK(L != NULL);
 
-	/* missing port – must raise a Lua error caught by pcall */
+	/* Missing port – must raise a Lua error caught by pcall */
 	const int rc_load = luaL_loadstring(
 		L, "local ok, err = pcall(neosocksd.splithostport, 'noport') "
 		   "return ok, err");
@@ -651,7 +698,7 @@ T_DECLARE_CASE(api_splithostport_too_long)
 	T_EXPECT_EQ(lua_gettop(L), 2);
 	T_EXPECT(lua_toboolean(L, 1) == 0);
 	T_EXPECT(lua_type(L, 2) == LUA_TSTRING);
-	/* the exact count, not just "too long": this branch fires precisely
+	/* The exact count, not just "too long": this branch fires precisely
 	 * when len is large, so the reported value must not be narrowed. The
 	 * message also proves lua_pushfstring accepted the specifier -- it
 	 * implements its own limited formatter and raises "invalid option" on
@@ -716,7 +763,7 @@ T_DECLARE_CASE(api_config_reflects_ruleset_conf)
 	T_EXPECT(lua_toboolean(L, 3) != 0);
 
 #if WITH_THREADS
-	/* the worker count is reflected like every other config field */
+	/* The worker count is reflected like every other config field */
 	T_EXPECT(run_chunk(L, "return neosocksd.config().workers"));
 	T_EXPECT_EQ(lua_tointeger(L, -1), 3);
 #endif
@@ -753,7 +800,7 @@ T_DECLARE_CASE(api_config_exports_tcp_keepalive_params)
 	T_EXPECT_EQ(lua_tointeger(L, 3), 5);
 	lua_settop(L, 0);
 
-	/* the system default reads back as 0, not as an absent field */
+	/* The system default reads back as 0, not as an absent field */
 	conf.tcp_keepidle = 0;
 	conf.tcp_keepintvl = 0;
 	conf.tcp_keepcnt = 0;
@@ -812,7 +859,7 @@ T_DECLARE_CASE(api_stats_now_and_setinterval_use_ruleset_state)
 	static struct ruleset r;
 	r = (struct ruleset){ 0 };
 	struct server server = {
-		.resolver = (struct resolver *)0x1234,
+		.resolver = (struct resolver *)0x5678,
 	};
 	struct ev_loop *const loop = new_loop(_t_);
 	lua_State *restrict L = new_ruleset_lua(_t_, &r, &conf, loop);
@@ -831,13 +878,17 @@ T_DECLARE_CASE(api_stats_now_and_setinterval_use_ruleset_state)
 		L,
 		"local s = neosocksd.stats() "
 		"return s.num_sessions, s.num_dns_query, s.num_dns_success, s.bytes_allocated, s.num_object, neosocksd.now(), s.uptime, s.byt_up, s.byt_down"));
+	T_EXPECT_EQ(G.server_stats_calls, 1);
+	T_EXPECT(G.stats_server == &server);
+	T_EXPECT_EQ(G.resolver_stats_calls, 1);
+	T_EXPECT(G.stats_resolver == server.resolver);
 	T_EXPECT_EQ(lua_tointeger(L, 1), 3);
 	T_EXPECT_EQ(lua_tointeger(L, 2), 7);
 	T_EXPECT_EQ(lua_tointeger(L, 3), 5);
 	T_EXPECT_EQ(lua_tointeger(L, 4), 4096);
 	T_EXPECT_EQ(lua_tointeger(L, 5), 33);
 	T_EXPECT(lua_tonumber(L, 6) > 0.0);
-	/* server started (started > 0): uptime is a real elapsed duration */
+	/* Server started (started > 0): uptime is a real elapsed duration */
 	T_EXPECT(lua_tonumber(L, 7) > 0.0);
 	T_EXPECT(lua_isinteger(L, 8));
 	T_EXPECT_EQ(lua_tointeger(L, 8), byt_up);
@@ -845,17 +896,38 @@ T_DECLARE_CASE(api_stats_now_and_setinterval_use_ruleset_state)
 	T_EXPECT_EQ(lua_tointeger(L, 9), byt_down);
 	lua_settop(L, 0);
 
-	/* no server attached: uptime falls back to 0 instead of a raw
+	/* An attached server can have no DNS resolver even when the ruleset does. */
+	reset_globals();
+	server.resolver = NULL;
+	G.stats.num_sessions = 4;
+	T_EXPECT(run_chunk(
+		L,
+		"local s = neosocksd.stats() "
+		"return s.num_sessions, s.num_dns_query, s.num_dns_success"));
+	T_EXPECT_EQ(G.server_stats_calls, 1);
+	T_EXPECT(G.stats_server == &server);
+	T_EXPECT_EQ(G.resolver_stats_calls, 0);
+	T_EXPECT_EQ(lua_tointeger(L, 1), 4);
+	T_EXPECT_EQ(lua_tointeger(L, 2), 0);
+	T_EXPECT_EQ(lua_tointeger(L, 3), 0);
+	lua_settop(L, 0);
+	reset_globals();
+
+	/* No server attached: uptime falls back to 0 instead of a raw
 	 * monotonic clock reading */
 	r.server = NULL;
 	T_EXPECT(run_chunk(
 		L,
-		"local s = neosocksd.stats() return s.uptime, s.byt_up, s.byt_down"));
+		"local s = neosocksd.stats() return s.uptime, s.byt_up, s.byt_down, s.num_dns_query, s.num_dns_success"));
+	T_EXPECT_EQ(G.server_stats_calls, 0);
+	T_EXPECT_EQ(G.resolver_stats_calls, 0);
 	T_EXPECT(lua_tonumber(L, 1) == 0.0);
 	T_EXPECT(lua_isinteger(L, 2));
 	T_EXPECT_EQ(lua_tointeger(L, 2), 0);
 	T_EXPECT(lua_isinteger(L, 3));
 	T_EXPECT_EQ(lua_tointeger(L, 3), 0);
+	T_EXPECT_EQ(lua_tointeger(L, 4), 0);
+	T_EXPECT_EQ(lua_tointeger(L, 5), 0);
 	lua_settop(L, 0);
 	r.server = &server;
 
@@ -866,12 +938,12 @@ T_DECLARE_CASE(api_stats_now_and_setinterval_use_ruleset_state)
 	T_EXPECT(ev_is_active(&r.w_ticker));
 	T_EXPECT_EQ(r.w_ticker.repeat, 0.25);
 
-	/* the disable branch (!isnormal: 0/NaN/inf) must stop both watchers and
+	/* The disable branch (!isnormal: 0/NaN/inf) must stop both watchers and
 	 * start neither -- reached here from an active w_ticker */
 	T_EXPECT(run_chunk(L, "return neosocksd.setinterval(0)"));
 	T_EXPECT(!ev_is_active(&r.w_ticker));
 	T_EXPECT(!ev_is_active(&r.w_idle));
-	/* and from an active w_idle, via a NaN interval */
+	/* And from an active w_idle, via a NaN interval */
 	T_EXPECT(run_chunk(L, "return neosocksd.setinterval(-1)"));
 	T_EXPECT(ev_is_active(&r.w_idle));
 	T_EXPECT(run_chunk(L, "return neosocksd.setinterval(0/0)"));
@@ -904,6 +976,8 @@ T_DECLARE_CASE(api_invoke_and_async_real_paths)
 	T_EXPECT_STREQ(G.payload, "return 1");
 	T_EXPECT_EQ(G.req->addr.type, ATYP_INET);
 	T_EXPECT_EQ(G.req->addr.port, UINT16_C(80));
+	T_EXPECT(G.invoke_loop == loop);
+	T_EXPECT(G.invoke_stats == NULL);
 	T_EXPECT_EQ(G.conf, &conf);
 	T_EXPECT_EQ(G.resolver, r.resolver);
 	T_EXPECT(lua_toboolean(L, 1) != 0);
@@ -913,6 +987,17 @@ T_DECLARE_CASE(api_invoke_and_async_real_paths)
 	T_EXPECT(lua_toboolean(L, 4) != 0);
 	T_EXPECT_EQ(lua_tointeger(L, 5), 7);
 	lua_settop(L, 0);
+
+	static struct server server;
+	r.server = &server;
+	reset_globals();
+	T_EXPECT(run_chunk(L, "neosocksd.invoke('return 2', '127.0.0.1:81')"));
+	T_EXPECT(G.invoke_called);
+	T_EXPECT(G.invoke_loop == loop);
+	T_EXPECT(G.invoke_stats == &server.stats);
+	T_EXPECT(G.conf == &conf);
+	T_EXPECT(G.resolver == r.resolver);
+	r.server = NULL;
 
 	/* invoke with an unparseable target raises ERR_INVALID_ADDR */
 	T_EXPECT(run_chunk(
@@ -939,6 +1024,92 @@ T_DECLARE_CASE(api_invoke_and_async_real_paths)
 	lua_settop(L, 0);
 
 	reset_globals();
+}
+
+T_DECLARE_SUBCASE(
+	check_async_finish_error, const bool traceback, const bool worker_fails)
+{
+	static struct config conf;
+	conf = (struct config){ .traceback = traceback };
+	static struct ruleset r;
+	r = (struct ruleset){ 0 };
+	struct ev_loop *loop = new_loop(_t_);
+	lua_State *L = new_ruleset_lua(_t_, &r, &conf, loop);
+	lua_pushboolean(L, worker_fails);
+	lua_setglobal(L, "worker_fails");
+	T_CHECK(run_chunk(
+		L,
+		"worker_calls, finish_calls = 0, 0 "
+		"finish_error = setmetatable({}, {__tostring = function() return 'finish failure' end}) "
+		"local co, err = neosocksd.async("
+		"  function(ok, value) "
+		"    finish_calls = finish_calls + 1; finish_ok, finish_value = ok, value "
+		"    error(finish_error, 0) "
+		"  end, "
+		"  function() "
+		"    worker_calls = worker_calls + 1 "
+		"    if worker_fails then error('worker failure', 0) end "
+		"    return 7 "
+		"  end) "
+		"failed_co = co "
+		"return co, err, worker_calls, finish_calls, finish_ok, finish_value"));
+	T_EXPECT(lua_isthread(L, 1));
+	T_EXPECT(lua_isnil(L, 2));
+	T_EXPECT_EQ(lua_tointeger(L, 3), 1);
+	T_EXPECT_EQ(lua_tointeger(L, 4), 1);
+	T_EXPECT_EQ(lua_toboolean(L, 5) != 0, !worker_fails);
+	if (worker_fails) {
+		const char *err = lua_tostring(L, 6);
+		T_CHECK(err != NULL);
+		T_EXPECT(strstr(err, "worker failure") != NULL);
+	} else {
+		T_EXPECT_EQ(lua_tointeger(L, 6), 7);
+	}
+	T_CHECK(lua_isthread(L, 1));
+	T_EXPECT_EQ(lua_status(lua_tothread(L, 1)), LUA_YIELD);
+	T_EXPECT_EQ(r.vmstats.num_thread_active, (size_t)0);
+	lua_rawgeti(L, LUA_REGISTRYINDEX, RIDX_LASTERROR);
+	if (traceback) {
+		const char *err = lua_tostring(L, -1);
+		T_CHECK(err != NULL);
+		T_EXPECT(strstr(err, "finish failure") != NULL);
+		T_EXPECT(strstr(err, "stack traceback:") != NULL);
+		T_EXPECT(strstr(err, "worker failure") == NULL);
+	} else {
+		lua_getglobal(L, "finish_error");
+		T_EXPECT(lua_rawequal(L, -1, -2));
+	}
+	lua_settop(L, 0);
+	T_CHECK(run_chunk(
+		L,
+		"local co, err = neosocksd.async("
+		"  function(ok, value) "
+		"    finish_calls = finish_calls + 1; finish_ok, finish_value = ok, value "
+		"  end, "
+		"  function() worker_calls = worker_calls + 1; return 11 end) "
+		"return co == failed_co, err, worker_calls, finish_calls, finish_ok, finish_value"));
+	T_EXPECT(lua_toboolean(L, 1));
+	T_EXPECT(lua_isnil(L, 2));
+	T_EXPECT_EQ(lua_tointeger(L, 3), 2);
+	T_EXPECT_EQ(lua_tointeger(L, 4), 2);
+	T_EXPECT(lua_toboolean(L, 5));
+	T_EXPECT_EQ(lua_tointeger(L, 6), 11);
+	T_EXPECT_EQ(r.vmstats.num_thread_active, (size_t)0);
+	T_EXPECT_EQ(r.vmstats.num_thread_peak, (size_t)1);
+	lua_settop(L, 0);
+	lua_pushnil(L);
+	lua_setglobal(L, "failed_co");
+	lua_gc(L, LUA_GCCOLLECT, 0);
+	lua_gc(L, LUA_GCCOLLECT, 0);
+	T_EXPECT_EQ(r.vmstats.num_thread_active, (size_t)0);
+}
+
+T_DECLARE_CASE(api_async_finish_errors_preserve_error_and_reuse_thread)
+{
+	T_CALL_SUBCASE(check_async_finish_error, false, false);
+	T_CALL_SUBCASE(check_async_finish_error, false, true);
+	T_CALL_SUBCASE(check_async_finish_error, true, false);
+	T_CALL_SUBCASE(check_async_finish_error, true, true);
 }
 
 #if LUA_VERSION_NUM >= 504
@@ -1098,6 +1269,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(api_failed_expectation_closes_lua),
 	T_CASE(api_module_opens),
 	T_CASE(api_resolve_valid),
+	T_CASE(api_resolve_uses_configured_family),
 	T_CASE(api_resolve_invalid),
 	T_CASE(api_resolve_rejects_embedded_nul),
 	T_CASE(api_parse_ipv4_valid),
@@ -1120,6 +1292,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(api_now_is_float),
 	T_CASE(api_stats_now_and_setinterval_use_ruleset_state),
 	T_CASE(api_invoke_and_async_real_paths),
+	T_CASE(api_async_finish_errors_preserve_error_and_reuse_thread),
 #if LUA_VERSION_NUM >= 504
 	T_CASE(api_async_replaces_caller_closed_idle_threads),
 #endif

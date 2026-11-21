@@ -48,12 +48,12 @@ static int time_unix(lua_State *restrict L)
 	return push_clock(L, clock_unix);
 }
 
-/* cost, ... = time.measure(f, ...) */
+/* Cost, ... = time.measure(f, ...) */
 static int time_measure(lua_State *restrict L)
 {
 	luaL_checktype(L, 1, LUA_TFUNCTION);
 	const int nargs = lua_gettop(L) - 1;
-	/* the cost slot is a float on every path, including the clock-failure
+	/* The cost slot is a float on every path, including the clock-failure
 	 * one that returns this placeholder unreplaced */
 	lua_pushnumber(L, -1.0);
 	lua_insert(L, 1);
@@ -84,7 +84,7 @@ int luaopen_time(lua_State *restrict L)
 		{ "thread", time_thread },
 		{ "unix", time_unix },
 
-		{ "measure", time_measure }, /* uses monotonic time */
+		{ "measure", time_measure }, /* Uses monotonic time */
 		{ NULL, NULL },
 	};
 	luaL_newlib(L, timelib);

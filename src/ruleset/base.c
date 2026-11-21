@@ -90,7 +90,7 @@ void aux_setsandboxenv(lua_State *restrict L)
 	lua_newtable(L);
 	lua_newtable(L);
 	aux_getregtable(L, LUA_RIDX_GLOBALS);
-	/* lua stack: ... chunk env mt _G */
+	/* Lua stack: ... chunk env mt _G */
 	lua_setfield(L, -2, "__index");
 	lua_setmetatable(L, -2);
 	const char *const upvalue = lua_setupvalue(L, -2, 1);
@@ -148,7 +148,7 @@ static int thread_main_k(lua_State *L, int status, lua_KContext ctx);
 static int
 thread_call_k(lua_State *restrict L, int status, const lua_KContext ctx)
 {
-	/* lua stack: errfunc? finish ? ... */
+	/* Lua stack: errfunc? finish ? ... */
 	/* LUA_MULTRET only reserves space for the returned values. */
 	luaL_checkstack(L, 3, "async completion");
 	int errfunc = 0;
@@ -170,12 +170,12 @@ thread_call_k(lua_State *restrict L, int status, const lua_KContext ctx)
 		}
 	}
 
-	/* cache the thread for reuse */
+	/* Cache the thread for reuse */
 	aux_getregtable(L, RIDX_IDLE_THREAD);
 	lua_pushthread(L);
 	lua_pushboolean(L, 1);
 	lua_rawset(L, -3);
-	/* thread transitions from active to idle -- decrement only after the
+	/* Thread transitions from active to idle -- decrement only after the
 	 * caching above succeeds. aux_getregtable may raise ERR_BAD_REGISTRY
 	 * and unwind out of lua_resume; the callers then treat the non-OK
 	 * status as "died without reaching here" and decrement themselves, so
@@ -189,7 +189,7 @@ static int
 thread_main_k(lua_State *restrict L, int status, const lua_KContext ctx)
 {
 	ASSERT(status == LUA_YIELD);
-	/* lua stack: errfunc finish ? func ... */
+	/* Lua stack: errfunc finish ? func ... */
 	const int errfunc = lua_isfunction(L, 1) ? 1 : 0;
 	const int n = lua_gettop(L);
 	const int nargs = n - 4;
@@ -246,7 +246,7 @@ lua_State *aux_getthread(lua_State *restrict L)
 		lua_pop(L, 1);
 		lua_pushvalue(L, -1);
 		lua_pushnil(L);
-		/* lua stack: RIDX_IDLE_THREAD co co nil */
+		/* Lua stack: RIDX_IDLE_THREAD co co nil */
 		lua_rawset(L, -4);
 		lua_replace(L, -2);
 		co = lua_tothread(L, -1);
@@ -283,11 +283,11 @@ int aux_load(
 	const int status =
 		lua_load(L, codec_lua_stream_read, &rs, chunkname, "t");
 	if (status != LUA_OK) {
-		/* compile error: message is already on the stack */
+		/* Compile error: message is already on the stack */
 		return status;
 	}
 	if (rs.err != 0) {
-		/* the chunk lua_load() compiled is truncated by a read error */
+		/* The chunk lua_load() compiled is truncated by a read error */
 		lua_pop(L, 1);
 		lua_pushfstring(L, "read error (%d)", rs.err);
 		return LUA_ERRERR;
@@ -298,7 +298,7 @@ int aux_load(
 /* addr = format_addr(sa) */
 int aux_format_addr(lua_State *restrict L)
 {
-	/* lua stack: ... sa */
+	/* Lua stack: ... sa */
 	const struct sockaddr *restrict sa = lua_touserdata(L, -1);
 	if (sa == NULL) {
 		return 0;
@@ -338,9 +338,9 @@ int aux_format_addr(lua_State *restrict L)
 bool aux_todialreq(lua_State *restrict L, const int n)
 {
 	ASSERT(n > 0);
-	/* lua stack: ... addr proxyN ... proxy1 */
+	/* Lua stack: ... addr proxyN ... proxy1 */
 	if (lua_isnil(L, -n)) {
-		/* a nil address rejects the request (NULL dialreq) */
+		/* A nil address rejects the request (NULL dialreq) */
 		lua_pop(L, n);
 		lua_pushlightuserdata(L, NULL);
 		return true;
@@ -361,7 +361,7 @@ bool aux_todialreq(lua_State *restrict L, const int n)
 		}
 	}
 
-	/* no lua errors now */
+	/* No lua errors now */
 	struct ruleset *restrict const r = aux_getruleset(L);
 	struct dialreq *restrict req = dialreq_new(r->basereq, (size_t)(n - 1));
 	if (req == NULL) {
@@ -388,7 +388,7 @@ bool aux_todialreq(lua_State *restrict L, const int n)
 
 int aux_traceback(lua_State *restrict L)
 {
-	/* unlike a message handler, neosocksd.traceback() may be called
+	/* Unlike a message handler, neosocksd.traceback() may be called
 	 * without an error object */
 	const char *restrict const err =
 		(lua_gettop(L) < 1) ? "(no error object)" : aux_errmsg(L, -1);
@@ -422,7 +422,7 @@ static int protected_describe(lua_State *restrict L)
 const char *aux_errmsg(lua_State *restrict L, const int idx)
 {
 	const int arg = lua_absindex(L, idx);
-	/* the common case, and the only one that needs no allocation */
+	/* The common case, and the only one that needs no allocation */
 	if (lua_type(L, arg) == LUA_TSTRING) {
 		return lua_tostring(L, arg);
 	}
@@ -436,7 +436,7 @@ const char *aux_errmsg(lua_State *restrict L, const int idx)
 			    lua_type(L, -1) == LUA_TSTRING) {
 				return lua_tostring(L, -1);
 			}
-			/* the failed call's error object, or a __tostring
+			/* The failed call's error object, or a __tostring
 			 * result that is not a string */
 			lua_pop(L, 1);
 		}
@@ -501,7 +501,7 @@ int aux_async(
 {
 	struct ruleset *restrict r = aux_getruleset(L);
 	struct thread_state *state = thread_getstate(from, L);
-	/* grow the coroutine stack for errfunc + finish + placeholder + func +
+	/* Grow the coroutine stack for errfunc + finish + placeholder + func +
 	 * narg args before the lua_xmove()s below, which do not grow the target
 	 * and whose bounds assert is compiled out in release builds. narg is
 	 * caller-controlled via neosocksd.async(). */
@@ -521,7 +521,7 @@ int aux_async(
 	lua_xmove(from, L, 1 + narg);
 	const int status = aux_resume(L, from, 4 + narg);
 	if (status != LUA_OK && status != LUA_YIELD) {
-		/* catastrophic failure: thread died without passing through
+		/* Catastrophic failure: thread died without passing through
 		 * thread_call_k, so its bookkeeping was never cleared. Drop the
 		 * active count and remove the forward-context entry keyed by the
 		 * coroutine pointer, so a later lua_newthread() reusing that
@@ -616,7 +616,7 @@ void ruleset_resume(struct ruleset *restrict r, void *ctx, const int narg, ...)
 	const int status = aux_resume(co, NULL, narg);
 	if (status != LUA_OK && status != LUA_YIELD) {
 		lua_rawseti(co, LUA_REGISTRYINDEX, RIDX_LASTERROR);
-		/* catastrophic failure: thread died without passing through
+		/* Catastrophic failure: thread died without passing through
 		 * thread_call_k. Drop the active count and clear the registry
 		 * entries keyed by the abandoned coroutine (forward context) and
 		 * the async userdata (await context), so a reused pointer cannot

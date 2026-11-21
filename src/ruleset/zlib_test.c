@@ -26,7 +26,6 @@
 #include <lauxlib.h>
 #include <lua.h>
 #include <lualib.h>
-#include <malloc.h>
 
 #include <errno.h>
 #include <stdbool.h>
@@ -69,45 +68,28 @@ static bool run_chunk(lua_State *restrict L, const char *restrict chunk)
 	return status_call == LUA_OK;
 }
 
-/* ---- realloc fault injection ----
- * zlib_transcode()'s output vbuffer calls libc realloc() directly (VBUF_NEW,
- * and the heapwriter's VBUF_APPEND growth), so interposing realloc() here
- * drives its out-of-memory branches. The codec streams, memreader and
- * heapwriter allocate with malloc(), so they are unaffected. To keep it
- * deterministic the OOM tests run on a Lua state whose allocator never calls
- * realloc() (isolated_alloc below), so an armed failure hits only the vbuffer
- * and never a Lua-internal allocation. The passthrough is reimplemented over
- * malloc()/free() so it needs no libc-internal symbol. */
+/* The test build redirects zlib_transcode()'s vbuffer allocations here, including
+ * growth in buffer.c. Lua and the codec streams use their normal allocators. */
 static size_t g_userdata_alloc_size;
 static unsigned g_realloc_calls;
 static unsigned
 	g_realloc_fail_from; /* 0 = disabled; else fail call number >= N */
 
-void *realloc(void *ptr, size_t size)
+void *test_buffer_realloc(void *ptr, size_t size)
 {
+	if (size == 0) {
+		free(ptr);
+		return NULL;
+	}
 	g_realloc_calls++;
 	if (g_realloc_fail_from != 0 &&
 	    g_realloc_calls >= g_realloc_fail_from) {
 		return NULL;
 	}
-	if (size == 0) {
-		free(ptr);
-		return NULL;
-	}
-	void *const np = malloc(size);
-	if (np == NULL) {
-		return NULL;
-	}
-	if (ptr != NULL) {
-		const size_t oldsize = malloc_usable_size(ptr);
-		memcpy(np, ptr, oldsize < size ? oldsize : size);
-		free(ptr);
-	}
-	return np;
+	return realloc(ptr, size);
 }
 
-/* A Lua allocator that never calls realloc(), so the fault injection above
- * only ever affects zlib_transcode()'s vbuffer. */
+/* Observe Lua userdata allocation sizes independently of the vbuffer seam. */
 static void *isolated_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
 {
 	(void)ud;
@@ -373,6 +355,49 @@ T_DECLARE_SUBCASE(
  * regression - compress/decompress binding cases.
  * ---------------------------------------------------------------------- */
 
+static void *allocator_probe;
+
+static void cleanup_allocator_probe(void *data)
+{
+	(void)data;
+	free(allocator_probe);
+	allocator_probe = NULL;
+	g_realloc_fail_from = 0;
+}
+
+T_DECLARE_CASE(buffer_allocator_preserves_contents_and_failure_ownership)
+{
+	T_CLEANUP(cleanup_allocator_probe, NULL);
+	static const char sample[] = "allocation contents survive growth";
+	allocator_probe = test_buffer_realloc(NULL, sizeof(sample));
+	T_CHECK(allocator_probe != NULL);
+	memcpy(allocator_probe, sample, sizeof(sample));
+
+	void *next = test_buffer_realloc(allocator_probe, 1024);
+	T_CHECK(next != NULL);
+	allocator_probe = next;
+	T_EXPECT_MEMEQ(allocator_probe, sample, sizeof(sample));
+
+	g_realloc_fail_from = g_realloc_calls + 1;
+	T_EXPECT(test_buffer_realloc(allocator_probe, 2048) == NULL);
+	T_EXPECT_MEMEQ(allocator_probe, sample, sizeof(sample));
+	/* The seam must leave ordinary library allocations unaffected. */
+	next = realloc(allocator_probe, 2048);
+	T_CHECK(next != NULL);
+	allocator_probe = next;
+	T_EXPECT_MEMEQ(allocator_probe, sample, sizeof(sample));
+	g_realloc_fail_from = 0;
+
+	next = test_buffer_realloc(allocator_probe, 8);
+	T_CHECK(next != NULL);
+	allocator_probe = next;
+	T_EXPECT_MEMEQ(allocator_probe, sample, 8);
+	g_realloc_fail_from = g_realloc_calls + 1;
+	next = test_buffer_realloc(allocator_probe, 0);
+	allocator_probe = NULL;
+	T_EXPECT(next == NULL);
+}
+
 T_DECLARE_CASE(zlib_module_opens)
 {
 	lua_State *restrict L = new_lua(_t_);
@@ -534,7 +559,7 @@ T_DECLARE_CASE(zlib_uncompress_truncated)
 	T_EXPECT_STREQ(lua_tostring(L, 2), "string");
 }
 
-/* gunzip counterpart of zlib_uncompress_truncated. */
+/* Gunzip counterpart of zlib_uncompress_truncated. */
 T_DECLARE_CASE(gunzip_truncated)
 {
 	lua_State *restrict L = new_lua(_t_);
@@ -612,7 +637,7 @@ T_DECLARE_CASE(zlib_encode_oom_on_buffer_alloc)
 	lua_State *restrict L = new_lua_isolated(_t_);
 	T_CHECK(L != NULL);
 
-	/* fail VBUF_NEW, the first vbuffer realloc */
+	/* Fail VBUF_NEW, the first vbuffer realloc */
 	T_CALL_SUBCASE(
 		expect_realloc_failure, L, "return zlib.compress('x')", 1,
 		"out of memory");
@@ -643,7 +668,7 @@ T_DECLARE_CASE(zlib_decode_oom_on_buffer_grow)
 		"gunzip error");
 	T_EXPECT_EQ(lua_gettop(L), 0);
 
-	/* the state stays usable once the injection is disarmed */
+	/* The state stays usable once the injection is disarmed */
 	T_EXPECT(run_chunk(L, "return #zlib.uncompress(z), #zlib.gunzip(gz)"));
 	T_EXPECT_EQ(lua_gettop(L), 2);
 	T_EXPECT_EQ(lua_tointeger(L, 1), 1 << 16);
@@ -785,6 +810,7 @@ T_DECLARE_CASE(zlib_failed_expectation_closes_lua)
 }
 
 static const struct testing_suite suite[] = {
+	T_CASE(buffer_allocator_preserves_contents_and_failure_ownership),
 	T_CASE(zlib_failed_expectation_closes_lua),
 	T_CASE(zlib_transforms_use_small_cleanup_userdata),
 	T_CASE(zlib_encode_write_and_close_failures),

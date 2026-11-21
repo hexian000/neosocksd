@@ -76,6 +76,20 @@ static bool thread_guard_oom;
 static size_t bootstrap_failures;
 static lua_Alloc bootstrap_alloc;
 
+static lua_State *stack_reject_thread;
+static size_t stack_reject_calls;
+static int stack_reject_slots;
+
+int test_base_checkstack(lua_State *L, int n)
+{
+	if (L == stack_reject_thread) {
+		stack_reject_calls++;
+		stack_reject_slots = n;
+		return 0;
+	}
+	return lua_checkstack(L, n);
+}
+
 static void *
 bootstrap_failing_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
 {
@@ -138,6 +152,7 @@ static int test_close(lua_State *restrict L)
 /* thread_call_k dispatches the finish function as finish(ok, results...); this
  * records that contract so a case can assert the dispatch actually happened. */
 struct async_finish_record {
+	bool worker_called;
 	bool called;
 	bool ok;
 	int nargs;
@@ -156,6 +171,7 @@ static int async_finish(lua_State *restrict L)
 
 static int async_worker(lua_State *restrict L)
 {
+	async_finish_state.worker_called = true;
 	lua_pushinteger(L, 99);
 	return 1;
 }
@@ -550,15 +566,15 @@ T_DECLARE_CASE(base_aux_traceback_renders_error_object)
 		"ruleset:1: boom");
 	T_CALL_SUBCASE(check_traceback, L, "return 42", "42");
 	T_CALL_SUBCASE(check_traceback, L, "return nil", "nil");
-	/* an object without __tostring: type and address */
+	/* An object without __tostring: type and address */
 	T_CALL_SUBCASE(check_traceback, L, "return {}", "table: ");
-	/* a working __tostring is the message the operator asked for */
+	/* A working __tostring is the message the operator asked for */
 	T_CALL_SUBCASE(
 		check_traceback, L,
 		"return setmetatable({ code = 42 }, { __tostring = "
 		"function(self) return 'denied code=' .. self.code end })",
 		"denied code=42");
-	/* a __tostring that raises, and one that returns a non-string */
+	/* A __tostring that raises, and one that returns a non-string */
 	T_CALL_SUBCASE(
 		check_traceback, L,
 		"return setmetatable({}, { __tostring = function() error('tostring boom') end })",
@@ -631,30 +647,30 @@ T_DECLARE_CASE(base_aux_errmsg_renders_every_error_object)
 	lua_State *restrict L = new_lua(_t_);
 	T_CHECK(L != NULL);
 
-	/* a string message passes through untouched */
+	/* A string message passes through untouched */
 	T_CALL_SUBCASE(
 		check_errmsg, L, "return 'ruleset:1: boom'", "ruleset:1: boom");
-	/* other primitives render as tostring() would */
+	/* Other primitives render as tostring() would */
 	T_CALL_SUBCASE(check_errmsg, L, "return 42", "42");
 	T_CALL_SUBCASE(check_errmsg, L, "return nil", "nil");
-	/* an object without __tostring: type and address */
+	/* An object without __tostring: type and address */
 	T_CALL_SUBCASE(check_errmsg, L, "return {}", "table: ");
-	/* a working __tostring is honored */
+	/* A working __tostring is honored */
 	T_CALL_SUBCASE(
 		check_errmsg, L,
 		"return setmetatable({}, { __tostring = function() return 'denied' end })",
 		"denied");
-	/* a __tostring that raises must not take the message down with it */
+	/* A __tostring that raises must not take the message down with it */
 	T_CALL_SUBCASE(
 		check_errmsg, L,
 		"return setmetatable({}, { __tostring = function() error('nested') end })",
 		"(unprintable table: ");
-	/* nor one that returns a non-string, which luaL_tolstring rejects */
+	/* Nor one that returns a non-string, which luaL_tolstring rejects */
 	T_CALL_SUBCASE(
 		check_errmsg, L,
 		"return setmetatable({}, { __tostring = function() return {} end })",
 		"(unprintable table: ");
-	/* the same holds for a non-table carrier */
+	/* The same holds for a non-table carrier */
 	T_CALL_SUBCASE(
 		check_errmsg, L,
 		"local co = coroutine.create(function() end) "
@@ -727,12 +743,12 @@ T_DECLARE_CASE(base_aux_errmsg_out_of_memory)
 			"return setmetatable({}, { __tostring = function() error('nested') end })") ==
 		LUA_OK);
 	T_CHECK(lua_pcall(L, 0, 1, 0) == LUA_OK);
-	/* the same object renders through the fallback while memory is
+	/* The same object renders through the fallback while memory is
 	 * available, so the literal below is the shortage talking */
 	static const char want[] = "(unprintable table: ";
 	T_EXPECT(strncmp(aux_errmsg(L, 1), want, sizeof(want) - 1) == 0);
 	lua_settop(L, 1);
-	/* reserve the stack in advance, so the rendering itself is what fails */
+	/* Reserve the stack in advance, so the rendering itself is what fails */
 	T_CHECK(lua_checkstack(L, 8));
 
 	failing = true;
@@ -805,7 +821,7 @@ T_DECLARE_CASE(base_aux_todialreq_overflow_pops_stack)
 		lua_pushstring(L, "example.com:80");
 	}
 	T_EXPECT(!aux_todialreq(L, n));
-	T_EXPECT_EQ(lua_gettop(L), base); /* the n arguments must be popped */
+	T_EXPECT_EQ(lua_gettop(L), base); /* The n arguments must be popped */
 }
 
 /* Regression: aux_todialreq's string-content rejection branches (over-long
@@ -821,7 +837,7 @@ T_DECLARE_CASE(base_aux_todialreq_rejects_bad_strings_pops_stack)
 	lua_State *restrict L = new_ruleset_lua(_t_, &r);
 	const int base = lua_gettop(L);
 
-	/* an address longer than the 1024-byte cap is rejected before any
+	/* An address longer than the 1024-byte cap is rejected before any
 	 * dialreq is built */
 	char big[2000];
 	memset(big, 'a', sizeof(big));
@@ -829,13 +845,13 @@ T_DECLARE_CASE(base_aux_todialreq_rejects_bad_strings_pops_stack)
 	T_EXPECT(!aux_todialreq(L, 1));
 	T_EXPECT_EQ(lua_gettop(L), base);
 
-	/* a proxy URI the dialer cannot parse (unknown scheme) is rejected */
+	/* A proxy URI the dialer cannot parse (unknown scheme) is rejected */
 	lua_pushstring(L, "example.com:80");
 	lua_pushstring(L, "bogus://127.0.0.1:1080");
 	T_EXPECT(!aux_todialreq(L, 2));
 	T_EXPECT_EQ(lua_gettop(L), base);
 
-	/* a target address the dialer cannot parse (no host:port) is rejected */
+	/* A target address the dialer cannot parse (no host:port) is rejected */
 	lua_pushstring(L, "no-colon-no-port");
 	T_EXPECT(!aux_todialreq(L, 1));
 	T_EXPECT_EQ(lua_gettop(L), base);
@@ -909,7 +925,7 @@ T_DECLARE_CASE(base_aux_async_reuses_idle_thread)
 	T_EXPECT_EQ(aux_async(co1, L, 0, 2), LUA_YIELD);
 	T_EXPECT_EQ(r.vmstats.num_thread_active, (size_t)0);
 	T_EXPECT_EQ(r.vmstats.num_thread_peak, (size_t)1);
-	/* the worker's return value is routed to finish as (ok, results...) */
+	/* The worker's return value is routed to finish as (ok, results...) */
 	T_EXPECT(async_finish_state.called);
 	T_EXPECT(async_finish_state.ok);
 	T_EXPECT_EQ(async_finish_state.nargs, 2);
@@ -969,7 +985,7 @@ T_DECLARE_CASE(base_aux_async_grows_thread_stack_for_args)
 	r = (struct ruleset){ .conf = &conf };
 	lua_State *restrict L = new_ruleset_lua(_t_, &r);
 
-	/* large enough that, without the checkstack, the xmove runs off the end
+	/* Large enough that, without the checkstack, the xmove runs off the end
 	 * of a fresh coroutine's stack into unmapped memory (a smaller overrun
 	 * can land in allocator slack and go unnoticed) */
 	enum { NARG = 20000 };
@@ -989,6 +1005,73 @@ T_DECLARE_CASE(base_aux_async_grows_thread_stack_for_args)
 	T_EXPECT_EQ(async_finish_state.result, (lua_Integer)99);
 }
 
+static int async_start_thunk(lua_State *L)
+{
+	lua_State *co = lua_tothread(L, 1);
+	return aux_async(co, L, lua_gettop(L) - 3, 2);
+}
+
+T_DECLARE_CASE(base_aux_async_rejected_stack_growth_cleans_up)
+{
+	static struct config conf;
+	conf = (struct config){ 0 };
+	static struct ruleset r;
+	r = (struct ruleset){ .conf = &conf };
+	lua_State *L = new_ruleset_lua(_t_, &r);
+	lua_newtable(L);
+	lua_rawseti(L, LUA_REGISTRYINDEX, RIDX_FORWARD_CONTEXT);
+	lua_State *co = aux_getthread(L);
+	T_EXPECT_EQ(r.vmstats.num_thread_active, (size_t)1);
+	int forward_state = 0;
+	aux_setforward(L, co, &forward_state);
+	enum { NARG = 128 };
+	T_CHECK(lua_checkstack(L, NARG + 8));
+	lua_pushcfunction(L, async_start_thunk);
+	lua_pushvalue(L, 1);
+	lua_pushcfunction(L, async_finish);
+	lua_pushcfunction(L, async_worker);
+	for (int i = 0; i < NARG; i++) {
+		lua_pushinteger(L, i);
+	}
+	async_finish_state = (struct async_finish_record){ 0 };
+	stack_reject_calls = 0;
+	stack_reject_slots = 0;
+	/* Refuse only the target's reservation; error handling and the caller's
+	 * stack use Lua normally, without allocator timing assumptions. */
+	stack_reject_thread = co;
+	const int status = lua_pcall(L, NARG + 3, 0, 0);
+	stack_reject_thread = NULL;
+	T_EXPECT_EQ(status, LUA_ERRRUN);
+	T_EXPECT_STREQ(lua_tostring(L, -1), "async: too many arguments");
+	T_EXPECT_EQ(stack_reject_calls, (size_t)1);
+	T_EXPECT_EQ(stack_reject_slots, NARG + 4);
+	T_EXPECT(!async_finish_state.worker_called);
+	T_EXPECT(!async_finish_state.called);
+	T_EXPECT_EQ(r.vmstats.num_thread_active, (size_t)0);
+	lua_pop(L, 1);
+	lua_rawgeti(L, LUA_REGISTRYINDEX, RIDX_FORWARD_CONTEXT);
+	lua_rawgetp(L, -1, co);
+	T_EXPECT(lua_isnil(L, -1));
+	lua_pop(L, 2);
+
+	/* Keep the rejected coroutine rooted while a fresh checkout runs. */
+	lua_State *retry = aux_getthread(L);
+	T_EXPECT_EQ(r.vmstats.num_thread_active, (size_t)1);
+	lua_pushcfunction(L, async_finish);
+	lua_pushcfunction(L, async_worker);
+	T_EXPECT_EQ(aux_async(retry, L, 0, 3), LUA_YIELD);
+	T_EXPECT(async_finish_state.worker_called);
+	T_EXPECT(async_finish_state.called);
+	T_EXPECT(async_finish_state.ok);
+	T_EXPECT_EQ(async_finish_state.result, (lua_Integer)99);
+	T_EXPECT_EQ(r.vmstats.num_thread_active, (size_t)0);
+	T_EXPECT_EQ(r.vmstats.num_thread_peak, (size_t)1);
+	lua_settop(L, 0);
+	lua_gc(L, LUA_GCCOLLECT, 0);
+	lua_gc(L, LUA_GCCOLLECT, 0);
+	T_EXPECT_EQ(r.vmstats.num_thread_active, (size_t)0);
+}
+
 T_DECLARE_CASE(base_aux_getregtable_rejects_non_table)
 {
 	static struct config conf;
@@ -997,7 +1080,7 @@ T_DECLARE_CASE(base_aux_getregtable_rejects_non_table)
 	r = (struct ruleset){ .conf = &conf };
 	lua_State *restrict L = new_ruleset_lua(_t_, &r);
 
-	/* a non-table registry slot must raise ERR_BAD_REGISTRY */
+	/* A non-table registry slot must raise ERR_BAD_REGISTRY */
 	lua_pushboolean(L, 1);
 	lua_rawseti(L, LUA_REGISTRYINDEX, RIDX_IDLE_THREAD);
 
@@ -1016,7 +1099,7 @@ T_DECLARE_CASE(base_aux_forward_context_roundtrip)
 	lua_newtable(L);
 	lua_rawseti(L, LUA_REGISTRYINDEX, RIDX_FORWARD_CONTEXT);
 
-	/* nothing pinned yet */
+	/* Nothing pinned yet */
 	T_EXPECT(aux_getforward(L) == NULL);
 
 	/* set -> get returns the same pointer (keyed by the current thread) */
@@ -1024,7 +1107,7 @@ T_DECLARE_CASE(base_aux_forward_context_roundtrip)
 	aux_setforward(L, L, &state);
 	T_EXPECT_EQ(aux_getforward(L), &state);
 
-	/* set NULL -> get returns NULL */
+	/* Set NULL -> get returns NULL */
 	aux_setforward(L, L, NULL);
 	T_EXPECT(aux_getforward(L) == NULL);
 }
@@ -1038,7 +1121,7 @@ T_DECLARE_CASE(base_ruleset_pcall_success_and_error)
 	lua_State *restrict L = new_ruleset_lua(_t_, &r);
 	r.L = L;
 
-	/* success path returns true and records one event */
+	/* Success path returns true and records one event */
 	T_EXPECT(ruleset_pcall(&r, pcall_push_result, 0, 1));
 	T_EXPECT_EQ(r.vmstats.num_events, (size_t)1);
 
@@ -1118,19 +1201,19 @@ T_DECLARE_CASE(base_ruleset_resume_wakes_coroutine)
 	lua_State *restrict L = new_ruleset_lua(_t_, &r);
 	r.L = L;
 
-	/* create a coroutine that yields and pin it in the await context */
+	/* Create a coroutine that yields and pin it in the await context */
 	lua_State *const co = lua_newthread(L);
 	int ctx_key = 0;
 	lua_rawgeti(L, LUA_REGISTRYINDEX, RIDX_AWAIT_CONTEXT);
 	lua_pushvalue(L, -2); /* co */
 	lua_rawsetp(L, -2, &ctx_key);
-	lua_pop(L, 1); /* pop the await-context table; co ref remains */
+	lua_pop(L, 1); /* Pop the await-context table; co ref remains */
 
 	lua_pushcfunction(co, resume_yield);
 	/* aux_resume wraps the 3-arg (Lua 5.3) vs 4-arg (5.4+) lua_resume split */
 	T_CHECK(aux_resume(co, L, 0) == LUA_YIELD);
 	lua_pop(L,
-		1); /* drop the co reference (still kept alive by the table) */
+		1); /* Drop the co reference (still kept alive by the table) */
 
 	/* ruleset_resume looks co up by ctx and drives it to completion */
 #if HAVE_CLOCK_GETTIME && defined(CLOCK_MONOTONIC)
@@ -1174,11 +1257,11 @@ T_DECLARE_CASE(base_aux_async_catastrophic_failure_cleanup)
 	lua_State *const co = aux_getthread(L);
 	T_EXPECT_EQ(r.vmstats.num_thread_active, (size_t)1);
 
-	/* register a forward context for co, as cfunc_request would */
+	/* Register a forward context for co, as cfunc_request would */
 	int fwd_state = 0;
 	aux_setforward(L, co, &fwd_state);
 
-	/* corrupt the idle-thread cache so thread_call_k raises after decrement
+	/* Corrupt the idle-thread cache so thread_call_k raises after decrement
 	 * point moves; forces the catastrophic-resume path */
 	lua_pushboolean(L, 1);
 	lua_rawseti(L, LUA_REGISTRYINDEX, RIDX_IDLE_THREAD);
@@ -1187,14 +1270,14 @@ T_DECLARE_CASE(base_aux_async_catastrophic_failure_cleanup)
 	lua_pushcfunction(L, async_worker);
 	const int status = aux_async(co, L, 0, 2);
 	T_EXPECT(status != LUA_OK && status != LUA_YIELD);
-	/* the raise happens in the re-caching after the finish dispatch */
+	/* The raise happens in the re-caching after the finish dispatch */
 	T_EXPECT(async_finish_state.called);
 
-	/* decremented exactly once (0), not double-counted (SIZE_MAX) */
+	/* Decremented exactly once (0), not double-counted (SIZE_MAX) */
 	T_EXPECT_EQ(r.vmstats.num_thread_active, (size_t)0);
 
 	lua_settop(L, 0);
-	/* the abandoned coroutine's forward-context entry is cleared */
+	/* The abandoned coroutine's forward-context entry is cleared */
 	lua_rawgeti(L, LUA_REGISTRYINDEX, RIDX_FORWARD_CONTEXT);
 	lua_rawgetp(L, -1, co);
 	T_EXPECT(lua_isnil(L, -1));
@@ -1247,7 +1330,7 @@ T_DECLARE_CASE(base_aux_load_reports_mid_stream_read_error)
 	T_EXPECT_EQ(aux_load(L, &ok.stream, "=ok"), LUA_OK);
 	lua_settop(L, 0);
 
-	/* a read error after that same valid prefix must fail the load */
+	/* A read error after that same valid prefix must fail the load */
 	struct fault_stream bad = {
 		.stream = { .vftable = &fault_stream_vftable, .data = &bad },
 		.text = "return 1",
@@ -1271,7 +1354,7 @@ T_DECLARE_CASE(base_ruleset_resume_bad_await_context)
 	lua_State *restrict L = new_ruleset_lua(_t_, &r);
 	r.L = L;
 
-	/* corrupt the await-context slot to a non-table */
+	/* Corrupt the await-context slot to a non-table */
 	lua_pushboolean(L, 1);
 	lua_rawseti(L, LUA_REGISTRYINDEX, RIDX_AWAIT_CONTEXT);
 
@@ -1279,7 +1362,7 @@ T_DECLARE_CASE(base_ruleset_resume_bad_await_context)
 	r.vmstats.num_thread_active = 3;
 	ruleset_resume(&r, &ctx_key, 0);
 
-	/* the early error path does not decrement the active count */
+	/* The early error path does not decrement the active count */
 	T_EXPECT_EQ(r.vmstats.num_thread_active, (size_t)3);
 	lua_rawgeti(L, LUA_REGISTRYINDEX, RIDX_LASTERROR);
 	T_EXPECT(lua_isstring(L, -1));
@@ -1298,7 +1381,7 @@ T_DECLARE_CASE(base_ruleset_resume_context_lost)
 	lua_State *restrict L = new_ruleset_lua(_t_, &r);
 	r.L = L;
 
-	int ctx_key = 0; /* never registered in the await context */
+	int ctx_key = 0; /* Never registered in the await context */
 	r.vmstats.num_thread_active = 3;
 	ruleset_resume(&r, &ctx_key, 0);
 
@@ -1330,19 +1413,19 @@ T_DECLARE_CASE(base_ruleset_resume_unpooled_failure)
 
 	lua_State *const co = lua_newthread(L);
 	int ctx_key = 0;
-	/* pin co in the await context under ctx_key */
+	/* Pin co in the await context under ctx_key */
 	lua_rawgeti(L, LUA_REGISTRYINDEX, RIDX_AWAIT_CONTEXT);
 	lua_pushvalue(L, -2); /* co */
 	lua_rawsetp(L, -2, &ctx_key);
 	lua_pop(L, 1);
-	/* and register a forward-context entry for co */
+	/* And register a forward-context entry for co */
 	int fwd_state = 0;
 	aux_setforward(L, co, &fwd_state);
 
-	/* start the coroutine so it yields with an error-raising continuation */
+	/* Start the coroutine so it yields with an error-raising continuation */
 	lua_pushcfunction(co, resume_yield_then_error);
 	T_CHECK(aux_resume(co, L, 0) == LUA_YIELD);
-	lua_pop(L, 1); /* drop co ref (kept alive by the tables) */
+	lua_pop(L, 1); /* Drop co ref (kept alive by the tables) */
 
 	T_EXPECT_EQ(r->vmstats.num_thread_active, 0);
 #if HAVE_CLOCK_GETTIME && defined(CLOCK_MONOTONIC)
@@ -1366,17 +1449,17 @@ T_DECLARE_CASE(base_ruleset_resume_unpooled_failure)
 	T_EXPECT_EQ(r->vmstats.num_thread_active, 0);
 
 	lua_settop(L, 0);
-	/* forward-context entry for co cleared */
+	/* Forward-context entry for co cleared */
 	lua_rawgeti(L, LUA_REGISTRYINDEX, RIDX_FORWARD_CONTEXT);
 	lua_rawgetp(L, -1, co);
 	T_EXPECT(lua_isnil(L, -1));
 	lua_pop(L, 2);
-	/* await-context entry for ctx cleared */
+	/* Await-context entry for ctx cleared */
 	lua_rawgeti(L, LUA_REGISTRYINDEX, RIDX_AWAIT_CONTEXT);
 	lua_rawgetp(L, -1, &ctx_key);
 	T_EXPECT(lua_isnil(L, -1));
 	lua_pop(L, 2);
-	/* the error was stored in the coroutine's RIDX_LASTERROR */
+	/* The error was stored in the coroutine's RIDX_LASTERROR */
 	lua_rawgeti(co, LUA_REGISTRYINDEX, RIDX_LASTERROR);
 	T_EXPECT(!lua_isnil(co, -1));
 }
@@ -1493,6 +1576,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(base_aux_getthread_replaces_closed_idle_thread),
 #endif
 	T_CASE(base_aux_async_grows_thread_stack_for_args),
+	T_CASE(base_aux_async_rejected_stack_growth_cleans_up),
 	T_CASE(base_aux_getregtable_rejects_non_table),
 	T_CASE(base_aux_forward_context_roundtrip),
 	T_CASE(base_ruleset_pcall_success_and_error),

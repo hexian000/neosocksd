@@ -21,7 +21,6 @@
 #include <lauxlib.h>
 #include <lua.h>
 #include <lualib.h>
-#include <malloc.h>
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -67,45 +66,30 @@ static bool run_chunk(lua_State *restrict L, const char *restrict chunk)
 	return status_call == LUA_OK;
 }
 
-/* ---- realloc fault injection ----
- * marshal()'s vbuffer calls libc realloc() directly, so interposing realloc()
- * here drives its out-of-memory branches. To keep it deterministic the OOM
- * tests run on a Lua state whose allocator never calls realloc()
- * (isolated_alloc below), so an armed failure hits only the vbuffer and never
- * a Lua-internal allocation. The passthrough is reimplemented over
- * malloc()/free() so it needs no libc-internal symbol. */
+/* The test build redirects marshal()'s vbuffer allocations here, including
+ * growth in buffer.c. Lua and the codec streams use their normal allocators. */
 static unsigned g_realloc_calls;
 static unsigned
 	g_realloc_fail_from; /* 0 = disabled; else fail call number >= N */
 
-void *realloc(void *ptr, size_t size)
+void *test_buffer_realloc(void *ptr, size_t size)
 {
+	if (size == 0) {
+		free(ptr);
+		return NULL;
+	}
 	g_realloc_calls++;
 	if (g_realloc_fail_from != 0 &&
 	    g_realloc_calls >= g_realloc_fail_from) {
 		return NULL;
 	}
-	if (size == 0) {
-		free(ptr);
-		return NULL;
-	}
-	void *const np = malloc(size);
-	if (np == NULL) {
-		return NULL;
-	}
-	if (ptr != NULL) {
-		const size_t oldsize = malloc_usable_size(ptr);
-		memcpy(np, ptr, oldsize < size ? oldsize : size);
-		free(ptr);
-	}
-	return np;
+	return realloc(ptr, size);
 }
 
 static unsigned g_lua_table_allocations;
 static bool g_fail_lua_tables;
 
-/* A Lua allocator that never calls realloc(), so the fault injection above
- * only ever affects marshal()'s vbuffer. */
+/* Observe table allocation failures independently of the vbuffer seam. */
 static void *isolated_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
 {
 	(void)ud;
@@ -154,6 +138,49 @@ static lua_State *new_lua_isolated(void)
 /* -------------------------------------------------------------------------
  * regression - value (de)serialization round-trip cases.
  * ---------------------------------------------------------------------- */
+
+static void *allocator_probe;
+
+static void cleanup_allocator_probe(void *data)
+{
+	(void)data;
+	free(allocator_probe);
+	allocator_probe = NULL;
+	g_realloc_fail_from = 0;
+}
+
+T_DECLARE_CASE(buffer_allocator_preserves_contents_and_failure_ownership)
+{
+	T_CLEANUP(cleanup_allocator_probe, NULL);
+	static const char sample[] = "allocation contents survive growth";
+	allocator_probe = test_buffer_realloc(NULL, sizeof(sample));
+	T_CHECK(allocator_probe != NULL);
+	memcpy(allocator_probe, sample, sizeof(sample));
+
+	void *next = test_buffer_realloc(allocator_probe, 1024);
+	T_CHECK(next != NULL);
+	allocator_probe = next;
+	T_EXPECT_MEMEQ(allocator_probe, sample, sizeof(sample));
+
+	g_realloc_fail_from = g_realloc_calls + 1;
+	T_EXPECT(test_buffer_realloc(allocator_probe, 2048) == NULL);
+	T_EXPECT_MEMEQ(allocator_probe, sample, sizeof(sample));
+	/* The seam must leave ordinary library allocations unaffected. */
+	next = realloc(allocator_probe, 2048);
+	T_CHECK(next != NULL);
+	allocator_probe = next;
+	T_EXPECT_MEMEQ(allocator_probe, sample, sizeof(sample));
+	g_realloc_fail_from = 0;
+
+	next = test_buffer_realloc(allocator_probe, 8);
+	T_CHECK(next != NULL);
+	allocator_probe = next;
+	T_EXPECT_MEMEQ(allocator_probe, sample, 8);
+	g_realloc_fail_from = g_realloc_calls + 1;
+	next = test_buffer_realloc(allocator_probe, 0);
+	allocator_probe = NULL;
+	T_EXPECT(next == NULL);
+}
 
 T_DECLARE_CASE(marshal_module_opens)
 {
@@ -444,9 +471,9 @@ T_DECLARE_CASE(marshal_float_zero)
 	T_EXPECT(lua_toboolean(L, 1) != 0);
 }
 
-/* marshal_number()'s hex-float tail is reached by every non-zero finite float:
+/* marshal_number()'s hex-float tail is reached by every nonzero finite float:
  * fpclassify() returns zero, NaN and infinity earlier, so frexp() always yields
- * a non-zero [0.5, 1) fraction there and the [1, 2) exponent adjustment is
+ * a nonzero [0.5, 1) fraction there and the [1, 2) exponent adjustment is
  * unconditional. Pin the whole float domain against a regression in that tail:
  * signed zeros, subnormals, the normal extremes, integral floats,
  * 17-significant-digit values and the non-finite forms. Values are compared,
@@ -522,7 +549,7 @@ T_DECLARE_CASE(marshal_string_roundtrip)
 	T_EXPECT(lua_toboolean(L, 1) != 0);
 	lua_settop(L, 0);
 
-	/* multi-byte safe runs batched around escapes must round-trip and a
+	/* Multi-byte safe runs batched around escapes must round-trip and a
 	 * plain string with no escapes is emitted verbatim between quotes */
 	T_EXPECT(run_chunk(
 		L, "local s = 'hello \"world\"\\n\\tfoo bar' "
@@ -545,7 +572,7 @@ T_DECLARE_CASE(marshal_string_escape_before_digit)
 	T_EXPECT_STREQ(lua_tostring(L, 1), "\"\\0012\"");
 	lua_settop(L, 0);
 
-	/* every byte value, each followed by a digit, covers the escape width
+	/* Every byte value, each followed by a digit, covers the escape width
 	 * for all escaped classes and the pass-through of the rest */
 	T_EXPECT(run_chunk(
 		L, "local t = {} "
@@ -646,7 +673,7 @@ T_DECLARE_CASE(marshal_table_with_metatable_warns)
 	T_CHECK(L != NULL);
 	T_CLEANUP(close_lua, L);
 
-	/* A metatable is not marshalled but the plain table still round-trips;
+	/* A metatable is not marshaled but the plain table still round-trips;
 	 * this also exercises the metatable warning path. */
 	T_EXPECT(run_chunk(
 		L,
@@ -695,10 +722,10 @@ T_DECLARE_CASE(marshal_reports_oom_on_buffer_alloc)
 	T_CHECK(L != NULL);
 	T_CLEANUP(close_lua, L);
 
-	/* precompile so the armed window contains only the marshal() call */
+	/* Precompile so the armed window contains only the marshal() call */
 	T_CHECK(luaL_loadstring(L, "return marshal('x')") == LUA_OK);
 	g_realloc_calls = 0;
-	g_realloc_fail_from = 1; /* fail VBUF_NEW, the first vbuffer realloc */
+	g_realloc_fail_from = 1; /* Fail VBUF_NEW, the first vbuffer realloc */
 	const int status = lua_pcall(L, 0, LUA_MULTRET, 0);
 	g_realloc_fail_from = 0;
 
@@ -713,7 +740,7 @@ T_DECLARE_CASE(marshal_reports_oom_on_buffer_grow)
 	T_CHECK(L != NULL);
 	T_CLEANUP(close_lua, L);
 
-	/* a value larger than the 1KiB initial buffer forces a grow */
+	/* A value larger than the 1KiB initial buffer forces a grow */
 	T_CHECK(run_chunk(L, "big = string.rep('x', 4096)"));
 	T_CHECK(luaL_loadstring(L, "return marshal(big)") == LUA_OK);
 	g_realloc_calls = 0;
@@ -731,6 +758,7 @@ T_DECLARE_CASE(marshal_reports_oom_on_buffer_grow)
  * ---------------------------------------------------------------------- */
 
 static const struct testing_suite suite[] = {
+	T_CASE(buffer_allocator_preserves_contents_and_failure_ownership),
 	T_CASE(marshal_module_opens),
 	T_CASE(marshal_nil_and_bool),
 	T_CASE(marshal_failed_assertion_closes_lua),

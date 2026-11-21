@@ -32,12 +32,12 @@ marshal_string(lua_State *restrict L, struct vbuffer *restrict *restrict pvbuf)
 
 	VBUF_APPENDSTR(*pvbuf, "\"");
 	const char *restrict const end = str + len;
-	/* start of the current run of bytes that need no escaping */
+	/* Start of the current run of bytes that need no escaping */
 	const char *restrict run = str;
 	for (const char *restrict p = str; p < end; p++) {
 		const unsigned char ch = (unsigned char)*p;
 		if (ch != '"' && ch != '\\' && !iscntrl(ch)) {
-			/* extend the safe run and batch it in one append */
+			/* Extend the safe run and batch it in one append */
 			continue;
 		}
 		if (p > run) {
@@ -51,7 +51,7 @@ marshal_string(lua_State *restrict L, struct vbuffer *restrict *restrict pvbuf)
 			unsigned char *s = &buf[sizeof(buf)];
 			uint_fast8_t x = ch;
 
-			/* Build decimal representation backwards: \ddd */
+			/* Build decimal representation backward: \ddd */
 			*--s = (unsigned char)('0' + x % 10);
 			x /= 10;
 			*--s = (unsigned char)('0' + x % 10);
@@ -103,15 +103,15 @@ marshal_number(lua_State *restrict L, struct vbuffer *restrict *restrict pvbuf)
 		/* Decimal is compact for small magnitudes; hexadecimal is more
 		 * compact for large ones and is the only correct form for a value
 		 * with no positive counterpart (LUA_MININTEGER, whose magnitude is
-		 * LUA_MAXINTEGER + 1): the sign was skipped above, so it rides on the
-		 * unsigned bit pattern, which load() wraps back around.
+		 * LUA_MAXINTEGER + 1). With the sign skipped above, its unsigned bit
+		 * pattern is preserved and load() restores the signed value.
 		 *
 		 * Clamp the decimal cutoff to the widest positive integer. On a 64-bit
-		 * lua_Integer this is the bare 10^12 literal (behaviour unchanged); on
-		 * a 32-bit one it becomes LUA_MAXINTEGER, which keeps the comparison
-		 * from being a tautology (lua_Unsigned cannot reach 10^12 there) and
-		 * keeps the compactness optimization live. Either way LUA_MININTEGER's
-		 * magnitude exceeds the cutoff, so it needs no special case. */
+		 * lua_Integer the cutoff is 10^12; on a 32-bit one it is LUA_MAXINTEGER.
+		 * This keeps the comparison meaningful when lua_Unsigned cannot reach
+		 * 10^12 and retains the compact decimal form for small magnitudes.
+		 * LUA_MININTEGER's magnitude exceeds either cutoff, so it needs no
+		 * special case. */
 		const lua_Unsigned decimal_max =
 			(lua_Unsigned)LUA_MAXINTEGER < UINTMAX_C(999999999999) ?
 				(lua_Unsigned)LUA_MAXINTEGER :
@@ -161,7 +161,7 @@ marshal_number(lua_State *restrict L, struct vbuffer *restrict *restrict pvbuf)
 		break;
 	}
 
-	/* hexadecimal floating point: [-]0xh.hhhp[+-]d */
+	/* Hexadecimal floating point: [-]0xh.hhhp[+-]d */
 	unsigned char *s = buf;
 
 	const char *p = prefix;
@@ -175,7 +175,7 @@ marshal_number(lua_State *restrict L, struct vbuffer *restrict *restrict pvbuf)
 	}
 
 	int e2 = 0;
-	/* zero, NaN and infinity returned above, so frexp() gives a non-zero
+	/* Zero, NaN and infinity returned above, so frexp() gives a nonzero
 	 * [0.5, 1) fraction here; shift it to [1, 2) and match the exponent. */
 	x = frexp(x, &e2) * 2;
 	e2--;
@@ -209,7 +209,7 @@ marshal_number(lua_State *restrict L, struct vbuffer *restrict *restrict pvbuf)
 	VBUF_APPEND(*pvbuf, estr, (size_t)(bufend - estr));
 }
 
-/* marshal a table into constructor syntax: {value1,value2,[key]=value,...} */
+/* Marshal a table into constructor syntax: {value1,value2,[key]=value,...} */
 static void
 marshal_table(lua_State *restrict L, struct vbuffer *restrict *restrict pvbuf)
 {
@@ -227,7 +227,7 @@ marshal_table(lua_State *restrict L, struct vbuffer *restrict *restrict pvbuf)
 		lua_error(L);
 		return;
 	}
-	/* discard the nil left by the not-visited lookup; the traversal below
+	/* Discard the nil left by the not-visited lookup; the traversal below
 	 * pushes its own explicit nil as lua_next's first key */
 	lua_pop(L, 1);
 
@@ -236,9 +236,9 @@ marshal_table(lua_State *restrict L, struct vbuffer *restrict *restrict pvbuf)
 	lua_rawset(L, IDX_VISITED);
 
 	VBUF_APPENDSTR(*pvbuf, "{");
-	/* consecutive integer keys from 1 use array syntax */
+	/* Consecutive integer keys from 1 use array syntax */
 	lua_Integer i = 1;
-	lua_pushnil(L); /* first key for lua_next */
+	lua_pushnil(L); /* First key for lua_next */
 	while (lua_next(L, idx) != 0) {
 		if (lua_isinteger(L, -2) && lua_tointeger(L, -2) == i) {
 			/* Increment the expected index. */
@@ -305,12 +305,12 @@ static int marshal_value(lua_State *restrict L)
 
 	case LUA_TTABLE:
 #if HAVE_LUA_WARNING
-		/* metatables are not marshalled */
+		/* Metatables are not marshaled */
 		if (lua_getmetatable(L, idx)) {
 			lua_warning(L, "marshal: ", 1);
 			lua_warning(L, luaL_tolstring(L, idx, NULL), 1);
 			lua_warning(L, " has a metatable", 0);
-			/* pop both the metatable and luaL_tolstring's result */
+			/* Pop both the metatable and luaL_tolstring's result */
 			lua_pop(L, 2);
 		}
 #endif /* HAVE_LUA_WARNING */
@@ -360,7 +360,7 @@ static int api_marshal(lua_State *restrict L)
 		return lua_error(L);
 	}
 
-	/* lua stack: args... buffer */
+	/* Lua stack: args... buffer */
 
 	/* IDX_BUFFER: buffer userdata */
 	lua_pushvalue(L, -1);
@@ -376,7 +376,7 @@ static int api_marshal(lua_State *restrict L)
 	ASSERT(upvalue != NULL);
 	(void)upvalue;
 
-	/* lua stack: args... buffer closure */
+	/* Lua stack: args... buffer closure */
 
 	int i = 1;
 	for (; i < n; i++) {
