@@ -63,7 +63,10 @@ static struct {
 	bool accept_fail_sticky;
 	/* accept() calls the interposer saw */
 	uint_least32_t accept_calls;
-	/* one-shot socket-setter failures; 0 lets the call through */
+	unsigned synthetic_accepts;
+	int synthetic_error;
+	int synthetic_setup_error;
+	/* One-shot socket-setter failures; 0 lets the call through */
 	int cloexec_fail_errno;
 	int nonblock_fail_errno;
 	bool dialreq_parse_ok;
@@ -98,6 +101,18 @@ static int dialreq_dummy_tag;
 int test_accept(int fd, struct sockaddr *addr, socklen_t *addrlen)
 {
 	CONTROL.accept_calls++;
+	if (CONTROL.synthetic_accepts > 0) {
+		CONTROL.synthetic_accepts--;
+		if (CONTROL.synthetic_error != 0) {
+			errno = CONTROL.synthetic_error;
+			return -1;
+		}
+		CONTROL.nonblock_fail_errno = CONTROL.synthetic_setup_error;
+		if (getsockname(fd, addr, addrlen) != 0) {
+			return -1;
+		}
+		return dup(fd);
+	}
 	const int err = CONTROL.accept_fail_errno;
 	if (err == 0) {
 		return accept(fd, addr, addrlen);
@@ -772,6 +787,44 @@ T_DECLARE_CASE(server_accept_cb_drains_backlog_in_one_invocation)
 	}
 	server_stop(s);
 	fixture_finish(fixture);
+}
+
+T_DECLARE_CASE(server_accept_cb_yields_and_resumes)
+{
+	for (unsigned mode = 0; mode < 4; mode++) {
+		struct server_fixture *fixture = fixture_new(_t_);
+		struct ev_loop *loop = fixture->loop;
+		struct config conf = make_conf("127.0.0.1:0");
+		struct server *s = &fixture->server;
+		control_reset();
+		conf.max_sessions = (mode == 1) ? 1 : 0;
+		T_EXPECT(server_init(s, loop, &conf, NULL, NULL, NULL, NULL));
+		s->num_sessions = (mode == 1) ? 1 : 0;
+		CONTROL.synthetic_accepts = 257;
+		CONTROL.synthetic_error = (mode == 3) ? EINTR : 0;
+		CONTROL.synthetic_setup_error = (mode == 2) ? EIO : 0;
+		struct listener *l = &s->listeners[0];
+
+		ev_invoke(loop, &l->w_accept, EV_READ);
+		T_EXPECT_EQ(CONTROL.accept_calls, 128);
+		T_EXPECT_EQ(CONTROL.synthetic_accepts, 129);
+		T_EXPECT_EQ(l->stats.num_accept, (mode == 3) ? 0 : 128);
+		T_EXPECT_EQ(l->stats.num_serve, (mode == 0) ? 128 : 0);
+		T_EXPECT(ev_is_active(&l->w_accept));
+		T_EXPECT(!ev_is_active(&l->w_timer));
+
+		ev_invoke(loop, &l->w_accept, EV_READ);
+		T_EXPECT_EQ(CONTROL.accept_calls, 256);
+		T_EXPECT_EQ(CONTROL.synthetic_accepts, 1);
+		ev_invoke(loop, &l->w_accept, EV_READ);
+		T_EXPECT_EQ(CONTROL.accept_calls, 258);
+		T_EXPECT_EQ(CONTROL.synthetic_accepts, 0);
+		T_EXPECT_EQ(l->stats.num_accept, (mode == 3) ? 0 : 257);
+		T_EXPECT_EQ(l->stats.num_serve, (mode == 0) ? 257 : 0);
+		T_EXPECT(ev_is_active(&l->w_accept));
+		s->num_sessions = 0;
+		fixture_finish(fixture);
+	}
 }
 
 T_DECLARE_CASE(server_rejects_when_full_startup_limit_exceeded)
@@ -1849,6 +1902,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(server_failed_expectation_cleans_fixture),
 	T_CASE(server_rejects_when_session_limit_exceeded),
 	T_CASE(server_accept_cb_drains_backlog_in_one_invocation),
+	T_CASE(server_accept_cb_yields_and_resumes),
 	T_CASE(server_rejects_when_at_max_sessions),
 	T_CASE(server_allows_when_below_max_sessions),
 	T_CASE(server_rejects_when_halfopen_reaches_max_sessions),

@@ -41,6 +41,9 @@
  * listener itself rather than to one incoming connection. */
 #define LISTENER_BACKOFF 0.5
 
+/* Count every accept attempt so busy listeners yield to the other watchers. */
+#define ACCEPT_BATCH_SIZE 128
+
 static bool is_startup_limited(const struct server *restrict s)
 {
 	const struct config *restrict conf = s->conf;
@@ -114,7 +117,7 @@ static void accept_cb(
 	struct server *restrict s = l->server;
 	const struct config *restrict conf = s->conf;
 
-	for (;;) {
+	for (size_t i = 0; i < ACCEPT_BATCH_SIZE; i++) {
 		union sockaddr_max addr;
 		socklen_t addrlen = sizeof(addr);
 		const int fd = accept(watcher->fd, &addr.sa, &addrlen);
