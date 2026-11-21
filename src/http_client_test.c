@@ -38,7 +38,7 @@ static struct config test_conf = {
 	.timeout = T_TIMEOUT_SECONDS,
 };
 
-/* the plain client every case builds: no byte counters, no resolver */
+/* The plain client every case builds: no byte counters, no resolver */
 static const struct http_client_opts test_opts = {
 	.conf = &test_conf,
 };
@@ -47,10 +47,15 @@ static struct {
 	int dialer_result_fd;
 	enum dialer_error dialer_err;
 	int dialer_syserr;
-	/* when true, dialer_do records the call but does not complete, leaving
+	/* When true, dialer_do records the call but does not complete, leaving
 	 * the client in STATE_CLIENT_CONNECT so cancel/timeout-during-connect can
 	 * be observed */
 	bool dialer_pending;
+	const struct dialreq *dial_req;
+	const struct config *dial_conf;
+	struct resolver *dial_resolver;
+	struct server *dial_server;
+	struct ev_loop *dial_loop;
 	int_least32_t dialer_do_calls;
 	int_least32_t dialer_cancel_calls;
 	int_least32_t dialreq_free_calls;
@@ -70,6 +75,11 @@ static void stub_reset(void)
 	S.dialer_err = DIALER_ERR_CONNECT;
 	S.dialer_syserr = ECONNREFUSED;
 	S.dialer_pending = false;
+	S.dial_req = NULL;
+	S.dial_conf = NULL;
+	S.dial_resolver = NULL;
+	S.dial_server = NULL;
+	S.dial_loop = NULL;
 	S.dialer_do_calls = 0;
 	S.dialer_cancel_calls = 0;
 	S.dialreq_free_calls = 0;
@@ -99,18 +109,19 @@ void dialer_do(
 	const struct dialreq *req, const struct config *conf,
 	struct resolver *resolver, struct server *server)
 {
-	(void)req;
-	(void)conf;
-	(void)resolver;
-	(void)server;
+	S.dial_req = req;
+	S.dial_conf = conf;
+	S.dial_resolver = resolver;
+	S.dial_server = server;
+	S.dial_loop = loop;
 	S.dialer_do_calls++;
 	if (S.dialer_pending) {
-		/* stay in-flight: the client remains in STATE_CLIENT_CONNECT */
+		/* Stay in-flight: the client remains in STATE_CLIENT_CONNECT */
 		return;
 	}
 	d->err = S.dialer_err;
 	d->syserr = S.dialer_syserr;
-	/* a request dials once: fail any further dial rather than hand back
+	/* A request dials once: fail any further dial rather than hand back
 	 * an fd the client has already closed, so a stray redial surfaces as
 	 * a "connection failed" result */
 	const int fd = (S.dialer_do_calls == 1) ? S.dialer_result_fd : -1;
@@ -143,7 +154,7 @@ static bool fd_set_nonblock(const int fd)
 
 struct cb_result {
 	bool called;
-	/* copy of the error message: errmsg may point into send_cb's stack
+	/* Copy of the error message: errmsg may point into send_cb's stack
 	 * buffer, whose lifetime ends before the test reads it, so it must be
 	 * copied here (like the body below) rather than stored as a pointer */
 	bool has_errmsg;
@@ -151,7 +162,7 @@ struct cb_result {
 	size_t errlen;
 	bool has_conn;
 	char rsp_code[8];
-	/* copy of the parsed response body, captured while conn is still valid
+	/* Copy of the parsed response body, captured while conn is still valid
 	 * (http_client_cleanup frees conn->cbuf right after the callback) */
 	bool has_body;
 	size_t body_len;
@@ -211,7 +222,7 @@ static void fixture_finish(struct client_fixture *f)
 		if (f->ctx.loop != NULL &&
 		    (f->ctx.state != STATE_CLIENT_INIT ||
 		     f->ctx.conn.cbuf != NULL || f->ctx.dialreq != NULL)) {
-			http_client_cancel(&f->ctx, f->loop);
+			http_client_cancel(&f->ctx);
 		}
 		fixture_close_peer(f);
 		ev_loop_destroy(f->loop);
@@ -239,7 +250,7 @@ static struct client_fixture *fixture_new(struct testing_ctx *_t_)
 	return f;
 }
 
-/* whether the callback reported exactly the error message msg */
+/* Whether the callback reported exactly the error message msg */
 static bool
 result_errmsg_is(const struct cb_result *restrict r, const char *msg)
 {
@@ -283,6 +294,33 @@ static bool record_header_cb(void *data, const char *key, char *value)
  * regression - request lifecycle and dialer-outcome handling.
  * ---------------------------------------------------------------------- */
 
+T_DECLARE_CASE(http_client_preserves_dial_collaborators)
+{
+	struct client_fixture *fixture = fixture_new(_t_);
+	stub_reset();
+	S.dialer_pending = true;
+	const struct config conf = { .timeout = 2.0 };
+	const struct http_client_opts opts = {
+		.conf = &conf,
+		.resolver = (struct resolver *)0x5678,
+	};
+	const struct http_client_cb cb = { .func = capture_cb,
+					   .data = &fixture->result };
+	http_client_init(
+		&fixture->ctx, fixture->loop, (struct http_parsehdr_cb){ 0 },
+		&cb, &opts);
+	struct dialreq *req = calloc(1, sizeof(*req));
+	T_CHECK(req != NULL);
+	http_client_do(&fixture->ctx, req);
+	T_EXPECT(S.dial_req == req);
+	T_EXPECT(S.dial_conf == &conf);
+	T_EXPECT(S.dial_resolver == opts.resolver);
+	T_EXPECT(S.dial_loop == fixture->loop);
+	T_EXPECT(S.dial_server == NULL);
+	http_client_cancel(&fixture->ctx);
+	T_EXPECT_EQ(S.dialreq_free_calls, 1);
+}
+
 T_DECLARE_CASE(http_client_init_state)
 {
 	struct client_fixture *fixture = fixture_new(_t_);
@@ -322,8 +360,8 @@ T_DECLARE_CASE(http_client_cancel_noop)
 	};
 
 	http_client_init(ctx, loop, no_hdr, &cb, &test_opts);
-	http_client_cancel(ctx, loop);
-	/* cancel should not invoke the user callback */
+	http_client_cancel(ctx);
+	/* Cancel should not invoke the user callback */
 	T_EXPECT(!result->called);
 	T_EXPECT_EQ(ctx->state, STATE_CLIENT_INIT);
 
@@ -351,7 +389,7 @@ T_DECLARE_CASE(http_client_dialer_fail_calls_cb)
 	struct dialreq *req = calloc(1, sizeof(struct dialreq));
 	T_CHECK(req != NULL);
 	/* dialer_do stub immediately fires finish_cb with fd=-1 */
-	http_client_do(ctx, loop, req);
+	http_client_do(ctx, req);
 
 	T_EXPECT(result->called);
 	T_EXPECT(result->has_errmsg);
@@ -394,13 +432,13 @@ T_DECLARE_CASE(http_client_timeout_finishes_with_error)
 
 	struct dialreq *req = calloc(1, sizeof(struct dialreq));
 	T_CHECK(req != NULL);
-	http_client_do(ctx, loop, req);
+	http_client_do(ctx, req);
 
-	/* the request goes out but the peer never responds: no callback yet */
+	/* The request goes out but the peer never responds: no callback yet */
 	ev_run(loop, EVRUN_NOWAIT);
 	T_EXPECT(!result->called);
 
-	/* fire the request timeout deterministically instead of waiting out
+	/* Fire the request timeout deterministically instead of waiting out
 	 * test_conf.timeout */
 	ev_feed_event(loop, &ctx->w_timeout, EV_TIMER);
 	ev_run(loop, EVRUN_NOWAIT);
@@ -409,10 +447,10 @@ T_DECLARE_CASE(http_client_timeout_finishes_with_error)
 	T_CHECK(result->has_errmsg);
 	T_EXPECT_EQ(result->errlen, sizeof("timeout") - 1);
 	T_EXPECT_MEMEQ(result->errmsg, "timeout", sizeof("timeout") - 1);
-	/* an error finish delivers no connection */
+	/* An error finish delivers no connection */
 	T_EXPECT(!result->has_conn);
 
-	/* the connection fd and dialreq are owned and released by http_client */
+	/* The connection fd and dialreq are owned and released by http_client */
 	fixture_close_peer(fixture);
 	fixture_finish(fixture);
 }
@@ -462,7 +500,7 @@ T_DECLARE_CASE(http_client_reset_mid_request_reports_error)
 
 	struct dialreq *req = calloc(1, sizeof(struct dialreq));
 	T_CHECK(req != NULL);
-	http_client_do(ctx, loop, req);
+	http_client_do(ctx, req);
 
 	/* This case exercises the write error, not the request deadline, but
 	 * http_client_do just armed it: were it left running, a stall longer
@@ -486,10 +524,10 @@ T_DECLARE_CASE(http_client_reset_mid_request_reports_error)
 	T_CHECK(ctx->conn.cpos > 0);
 	T_CHECK(ctx->conn.cpos < sizeof(body));
 
-	/* the peer disappears mid-transfer */
+	/* The peer disappears mid-transfer */
 	fixture_close_peer(fixture);
 
-	/* the next write hits the dead peer and finishes the request */
+	/* The next write hits the dead peer and finishes the request */
 	for (int i = 0; i < 20 && !result->called; i++) {
 		ev_run(loop, EVRUN_NOWAIT);
 	}
@@ -532,9 +570,9 @@ T_DECLARE_CASE(http_client_full_request_response)
 
 	struct dialreq *req = calloc(1, sizeof(struct dialreq));
 	T_CHECK(req != NULL);
-	http_client_do(ctx, loop, req);
+	http_client_do(ctx, req);
 
-	/* drive the request out, then reply with a complete response */
+	/* Drive the request out, then reply with a complete response */
 	for (int i = 0; i < 20 && ctx->state == STATE_CLIENT_REQUEST; i++) {
 		ev_run(loop, EVRUN_ONCE);
 	}
@@ -587,7 +625,7 @@ T_DECLARE_SUBCASE(interim_responses, const bool split)
 	BUF_APPEND(ctx->conn.wbuf, request, sizeof(request) - 1);
 	struct dialreq *req = calloc(1, sizeof(struct dialreq));
 	T_CHECK(req != NULL);
-	http_client_do(ctx, loop, req);
+	http_client_do(ctx, req);
 	for (int i = 0; i < 20 && ctx->state == STATE_CLIENT_REQUEST; i++) {
 		ev_run(loop, EVRUN_ONCE);
 	}
@@ -686,7 +724,7 @@ T_DECLARE_CASE(http_client_forwards_response_headers)
 
 	struct dialreq *req = calloc(1, sizeof(struct dialreq));
 	T_CHECK(req != NULL);
-	http_client_do(ctx, loop, req);
+	http_client_do(ctx, req);
 
 	for (int i = 0; i < 20 && ctx->state == STATE_CLIENT_REQUEST; i++) {
 		ev_run(loop, EVRUN_ONCE);
@@ -745,7 +783,7 @@ T_DECLARE_CASE(http_client_delivers_response_body)
 
 	struct dialreq *req = calloc(1, sizeof(struct dialreq));
 	T_CHECK(req != NULL);
-	http_client_do(ctx, loop, req);
+	http_client_do(ctx, req);
 
 	for (int i = 0; i < 20 && ctx->state == STATE_CLIENT_REQUEST; i++) {
 		ev_run(loop, EVRUN_ONCE);
@@ -800,19 +838,19 @@ T_DECLARE_CASE(http_client_recv_eof_reports_error)
 
 	struct dialreq *req = calloc(1, sizeof(struct dialreq));
 	T_CHECK(req != NULL);
-	http_client_do(ctx, loop, req);
+	http_client_do(ctx, req);
 
 	for (int i = 0; i < 20 && ctx->state == STATE_CLIENT_REQUEST; i++) {
 		ev_run(loop, EVRUN_ONCE);
 	}
-	/* peer closes without responding */
+	/* Peer closes without responding */
 	fixture_close_peer(fixture);
 
 	for (int i = 0; i < 50 && !result->called; i++) {
 		ev_run(loop, EVRUN_ONCE);
 	}
 	T_EXPECT(result->called);
-	/* the exact message tells the EOF path from the request deadline, which
+	/* The exact message tells the EOF path from the request deadline, which
 	 * would also finish a stalled request with an error */
 	T_EXPECT(result_errmsg_is(result, "error receiving response"));
 	T_EXPECT(!result->has_conn);
@@ -854,13 +892,13 @@ T_DECLARE_CASE(http_client_write_error_reports_strerror)
 
 	struct dialreq *req = calloc(1, sizeof(struct dialreq));
 	T_CHECK(req != NULL);
-	http_client_do(ctx, loop, req);
+	http_client_do(ctx, req);
 
 	for (int i = 0; i < 50 && !result->called; i++) {
 		ev_run(loop, EVRUN_ONCE);
 	}
 	T_EXPECT(result->called);
-	/* the exact message tells the write error from the request deadline */
+	/* The exact message tells the write error from the request deadline */
 	T_EXPECT(result_errmsg_is(result, strerror(EPIPE)));
 	T_EXPECT(!result->has_conn);
 	T_EXPECT_EQ(S.dialer_do_calls, 1);
@@ -893,7 +931,7 @@ static void run_request_with_response(
 
 	struct dialreq *req = calloc(1, sizeof(struct dialreq));
 	T_CHECK(req != NULL);
-	http_client_do(ctx, loop, req);
+	http_client_do(ctx, req);
 
 	for (int i = 0; i < 20 && ctx->state == STATE_CLIENT_REQUEST; i++) {
 		ev_run(loop, EVRUN_ONCE);
@@ -988,7 +1026,7 @@ T_DECLARE_CASE(http_client_non_http1_status_reports_error)
 	fixture_finish(fixture);
 }
 
-/* Cancelling while the dial is still in flight (STATE_CLIENT_CONNECT) must
+/* Canceling while the dial is still in flight (STATE_CLIENT_CONNECT) must
  * cancel the dialer and fire no callback -- http_client_stop's dialer_cancel
  * branch, unreachable with a synchronously-completing dialer stub. */
 T_DECLARE_CASE(http_client_cancel_during_connect_cancels_dialer)
@@ -1010,12 +1048,12 @@ T_DECLARE_CASE(http_client_cancel_during_connect_cancels_dialer)
 
 	struct dialreq *req = calloc(1, sizeof(struct dialreq));
 	T_CHECK(req != NULL);
-	http_client_do(ctx, loop, req);
-	/* the dial is in-flight: the client is parked in CONNECT */
+	http_client_do(ctx, req);
+	/* The dial is in-flight: the client is parked in CONNECT */
 	T_EXPECT_EQ(ctx->state, STATE_CLIENT_CONNECT);
 	T_EXPECT(!result->called);
 
-	http_client_cancel(ctx, loop);
+	http_client_cancel(ctx);
 	T_EXPECT_EQ(S.dialer_cancel_calls, 1);
 	T_EXPECT(!result->called);
 	T_EXPECT_EQ(ctx->state, STATE_CLIENT_INIT);
@@ -1044,10 +1082,10 @@ T_DECLARE_CASE(http_client_timeout_during_connect_cancels_dialer)
 
 	struct dialreq *req = calloc(1, sizeof(struct dialreq));
 	T_CHECK(req != NULL);
-	http_client_do(ctx, loop, req);
+	http_client_do(ctx, req);
 	T_EXPECT_EQ(ctx->state, STATE_CLIENT_CONNECT);
 
-	/* fire the request timeout deterministically */
+	/* Fire the request timeout deterministically */
 	ev_feed_event(loop, &ctx->w_timeout, EV_TIMER);
 	ev_run(loop, EVRUN_NOWAIT);
 
@@ -1060,7 +1098,7 @@ T_DECLARE_CASE(http_client_timeout_during_connect_cancels_dialer)
 	fixture_finish(fixture);
 }
 
-/* Cancelling while the request write watcher is active (STATE_CLIENT_REQUEST)
+/* Canceling while the request write watcher is active (STATE_CLIENT_REQUEST)
  * must stop the io watcher, close the fd and fire no callback -- the
  * STATE_CLIENT_REQUEST/RESPONSE branch of http_client_stop. */
 T_DECLARE_CASE(http_client_cancel_during_request_stops_io)
@@ -1090,13 +1128,13 @@ T_DECLARE_CASE(http_client_cancel_during_request_stops_io)
 
 	struct dialreq *req = calloc(1, sizeof(struct dialreq));
 	T_CHECK(req != NULL);
-	/* synchronous dial: the client transitions to REQUEST with its write
+	/* Synchronous dial: the client transitions to REQUEST with its write
 	 * watcher active (the send happens on the next loop iteration) */
-	http_client_do(ctx, loop, req);
+	http_client_do(ctx, req);
 	T_EXPECT_EQ(ctx->state, STATE_CLIENT_REQUEST);
 	T_EXPECT(ev_is_active(&ctx->w_socket));
 
-	http_client_cancel(ctx, loop);
+	http_client_cancel(ctx);
 	T_EXPECT(!result->called);
 	T_EXPECT_EQ(ctx->state, STATE_CLIENT_INIT);
 	T_EXPECT(!ev_is_active(&ctx->w_socket));
@@ -1135,7 +1173,7 @@ T_DECLARE_CASE(http_client_fixture_intentional_failure)
 	T_CHECK(f->ctx.conn.cbuf != NULL);
 	struct dialreq *req = calloc(1, sizeof(*req));
 	T_CHECK(req != NULL);
-	http_client_do(&f->ctx, f->loop, req);
+	http_client_do(&f->ctx, req);
 	T_EXPECT(false);
 }
 
@@ -1174,6 +1212,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(http_client_cancel_during_connect_cancels_dialer),
 	T_CASE(http_client_timeout_during_connect_cancels_dialer),
 	T_CASE(http_client_cancel_during_request_stops_io),
+	T_CASE(http_client_preserves_dial_collaborators),
 	T_SUITE_END,
 };
 

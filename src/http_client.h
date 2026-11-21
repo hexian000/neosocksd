@@ -47,10 +47,10 @@ struct http_client_ctx {
 struct http_client_opts {
 	const struct config *conf;
 	struct resolver *resolver;
-	/* the HTTP conversation itself */
+	/* The HTTP conversation itself */
 	uint_least64_t *byt_recv;
 	uint_least64_t *byt_sent;
-	/* the upstream dial that carries it */
+	/* The upstream dial that carries it */
 	uint_least64_t *dialer_byt_recv;
 	uint_least64_t *dialer_byt_sent;
 };
@@ -61,18 +61,12 @@ void http_client_init(
 	const struct http_client_cb *restrict cb,
 	const struct http_client_opts *restrict opts);
 
-/* Takes ownership of req.
- *
- * A ctx is one-shot: it may not be reused to start a second request, and in
- * particular http_client_do() must NOT be called again from the completion
- * callback. The callback runs before the ctx is torn down, so it observes
- * STATE_CLIENT_INIT, but the pending cleanup would then cancel the fresh dial
- * and free the newly installed req (use-after-free). Start any follow-up
- * request from a separate ctx. */
-void http_client_do(
-	struct http_client_ctx *ctx, struct ev_loop *loop,
-	struct dialreq *restrict req);
+/* Takes ownership of req and starts it on the loop supplied at initialization.
+ * On success, the response remains valid until the completion callback returns.
+ * On error, request cleanup precedes the callback and conn is NULL.
+ * Each ctx is one-shot. Start any follow-up request with a separate ctx. */
+void http_client_do(struct http_client_ctx *ctx, struct dialreq *restrict req);
 
-void http_client_cancel(struct http_client_ctx *ctx, struct ev_loop *loop);
+void http_client_cancel(struct http_client_ctx *ctx);
 
 #endif /* HTTP_CLIENT_H */

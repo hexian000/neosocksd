@@ -333,21 +333,33 @@ if(WITH_RULESET)
              "${CMAKE_CURRENT_BINARY_DIR}/version.c"
         MOCK_SRCS api_server.c
         MOCK_DEFINITIONS content_writer=test_content_writer
-            malloc=test_context_malloc)
+            malloc=test_context_malloc
+            content_reader_vbuf=test_content_reader_vbuf)
+    # Reach the real vendored memory reader and codec constructor allocations.
+    target_link_options(api_server_test PRIVATE "-Wl,--wrap=malloc,--wrap=free")
     add_unit_test(api_client_test
-        SRCS api_client_test.c http_client.c proto/http.c proto/codec.c
+        SRCS api_client_test.c
         MOCK_SRCS api_client.c
-        MOCK_DEFINITIONS malloc=test_context_malloc)
-    # api_client_test's OOM case interposes realloc() to fail the error
-    # vbuffer's initial realloc(NULL, size). At -O2 the compiler folds that
-    # call to a malloc() builtin, bypassing the interposer and leaving the
-    # out-of-memory branch unverified. Keep it a real realloc() call, as in
-    # marshal_test.
+        MOCK_DEFINITIONS malloc=test_context_malloc
+            realloc=test_buffer_realloc
+            content_writer=test_request_content_writer)
+    # Redirect collaborator vbuffers without applying api_client's other mocks.
+    add_library(api_client_test_buffer_impl OBJECT
+        http_client.c proto/http.c proto/codec.c
+        "${PROJECT_SOURCE_DIR}/contrib/csnippets/utils/buffer.c")
+    target_include_directories(api_client_test_buffer_impl PRIVATE
+        $<TARGET_PROPERTY:api_client_test,INCLUDE_DIRECTORIES>)
+    target_compile_options(api_client_test_buffer_impl PRIVATE
+        $<TARGET_PROPERTY:api_client_test,COMPILE_OPTIONS>)
+    target_compile_definitions(api_client_test_buffer_impl PRIVATE
+        $<TARGET_PROPERTY:api_client_test,COMPILE_DEFINITIONS>
+        realloc=test_buffer_realloc)
+    target_link_libraries(api_client_test_buffer_impl PRIVATE csnippets miniz)
+    target_sources(api_client_test PRIVATE $<TARGET_OBJECTS:api_client_test_buffer_impl>)
+    # Keep native stream allocation injection separate from the vbuffer seam.
     target_link_options(api_client_test PRIVATE "-Wl,--wrap=malloc,--wrap=free")
-    target_compile_options(api_client_test PRIVATE
-        -fno-builtin-malloc -fno-builtin-realloc)
-    target_compile_options(api_client_test_mock_impl PRIVATE
-        -fno-builtin-malloc -fno-builtin-realloc)
+    target_compile_options(api_client_test PRIVATE -fno-builtin-malloc)
+    target_compile_options(api_client_test_mock_impl PRIVATE -fno-builtin-malloc)
 endif()
 
 add_unit_test(forward_test

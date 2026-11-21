@@ -232,11 +232,12 @@ static struct {
 	bool api_start_ok;
 	struct api_client_ctx *api_ctx;
 	struct api_client_cb api_cb;
+	struct api_client_opts api_opts;
 	struct dialreq *req;
 	char payload[256];
 	size_t payload_len;
-	bool api_cancelled;
-	bool resolve_cancelled;
+	bool api_canceled;
+	bool resolve_canceled;
 	/* await.forward dialer stub state */
 	struct dialer *dial_d;
 	const struct config *dial_conf;
@@ -249,7 +250,7 @@ static struct {
 	size_t dial_num_proxy;
 	struct proxyreq dial_proxy[2];
 	bool dial_pending;
-	bool dial_cancelled;
+	bool dial_canceled;
 } STUB = {
 	.loop = NULL,
 	.resolve_start_ok = true,
@@ -261,16 +262,16 @@ static struct {
 	.req = NULL,
 	.payload = { 0 },
 	.payload_len = 0,
-	.api_cancelled = false,
-	.resolve_cancelled = false,
+	.api_canceled = false,
+	.resolve_canceled = false,
 	.dial_d = NULL,
 	.dial_pending = false,
-	.dial_cancelled = false,
+	.dial_canceled = false,
 };
 
 static void reset_stub_state(void)
 {
-	/* clear a virtual clock a prior timeout case may have left enabled on a
+	/* Clear a virtual clock a prior timeout case may have left enabled on a
 	 * T_EXPECT failure path, and likewise a suppressed signal delivery */
 	vclock_stop();
 	kill_trace_reset();
@@ -294,10 +295,11 @@ static void reset_stub_state(void)
 	STUB.resolve_family = PF_UNSPEC;
 	STUB.api_start_ok = true;
 	STUB.api_cb = (struct api_client_cb){ 0 };
+	STUB.api_opts = (struct api_client_opts){ 0 };
 	STUB.payload[0] = '\0';
 	STUB.payload_len = 0;
-	STUB.api_cancelled = false;
-	STUB.resolve_cancelled = false;
+	STUB.api_canceled = false;
+	STUB.resolve_canceled = false;
 	STUB.dial_d = NULL;
 	STUB.dial_conf = NULL;
 	STUB.dial_resolver = NULL;
@@ -307,7 +309,7 @@ static void reset_stub_state(void)
 	STUB.dial_has_req = false;
 	STUB.dial_num_proxy = 0;
 	STUB.dial_pending = false;
-	STUB.dial_cancelled = false;
+	STUB.dial_canceled = false;
 }
 
 static void
@@ -448,13 +450,13 @@ const char *const proxy_protocol_str[PROTO_MAX] = {
 	[PROTO_SOCKS5] = "socks5",
 };
 
-/* issue #19 regression: count live dialreqs and inject a one-shot Lua
+/* Issue #19 regression: count live dialreqs and inject a one-shot Lua
  * allocation failure right after aux_todialreq builds one, to prove req is
  * never leaked when a fallible Lua op raises before ownership transfer. */
 static int g_dialreq_live = 0;
 static bool g_oom_arm_on_dialreq =
-	false; /* next dialreq_new arms the failure */
-static int g_oom_fail_count = 0; /* fail this many upcoming Lua allocations */
+	false; /* Next dialreq_new arms the failure */
+static int g_oom_fail_count = 0; /* Fail this many upcoming Lua allocations */
 
 struct dialreq *
 dialreq_new(const struct dialreq *restrict base, const size_t num_proxy)
@@ -573,7 +575,7 @@ void dialer_do(
 void dialer_cancel(struct dialer *restrict d, struct ev_loop *restrict loop)
 {
 	(void)loop;
-	STUB.dial_cancelled = true;
+	STUB.dial_canceled = true;
 	if (STUB.dial_d == d) {
 		STUB.dial_pending = false;
 		STUB.dial_d = NULL;
@@ -610,7 +612,7 @@ struct resolve_query *resolve_do(
 
 void resolve_cancel(struct resolve_query *q)
 {
-	STUB.resolve_cancelled = true;
+	STUB.resolve_canceled = true;
 	if (STUB.resolve_query == q) {
 		STUB.resolve_query = NULL;
 	}
@@ -625,8 +627,8 @@ bool api_client_rpcall(
 	const struct api_client_cb *restrict cb,
 	const struct api_client_opts *restrict opts)
 {
-	(void)opts;
-	/* mirror api_client_do: req ownership transfers here and it is freed
+	STUB.api_opts = *opts;
+	/* Mirror api_client_do: req ownership transfers here and it is freed
 	 * on every failure path */
 	if (!STUB.api_start_ok) {
 		dialreq_free(req);
@@ -648,11 +650,9 @@ bool api_client_rpcall(
 	return true;
 }
 
-void api_client_cancel(
-	struct ev_loop *restrict loop, struct api_client_ctx *restrict ctx)
+void api_client_cancel(struct api_client_ctx *restrict ctx)
 {
-	(void)loop;
-	STUB.api_cancelled = true;
+	STUB.api_canceled = true;
 	if (STUB.api_ctx == ctx) {
 		STUB.api_ctx = NULL;
 	}
@@ -825,7 +825,7 @@ struct execute_result {
 	bool ok;
 	int ok_type;
 	bool exited;
-	bool signalled;
+	bool signaled;
 	lua_Integer code;
 };
 
@@ -856,7 +856,7 @@ static struct execute_result execute_command(const char *command)
 	lua_getglobal(L, "exec_kind");
 	const char *const kind = lua_tostring(L, -1);
 	result.exited = kind != NULL && strcmp(kind, "exit") == 0;
-	result.signalled = kind != NULL && strcmp(kind, "signal") == 0;
+	result.signaled = kind != NULL && strcmp(kind, "signal") == 0;
 	lua_pop(L, 1);
 	lua_getglobal(L, "exec_code");
 	result.code = lua_tointeger(L, -1);
@@ -906,7 +906,7 @@ static void trigger_resolve_ipv4(const char *restrict ip)
 static void trigger_resolve_failure(void)
 {
 	T_CHECK(STUB.resolve_query != NULL);
-	/* the answer is empty when name resolution fails */
+	/* The answer is empty when name resolution fails */
 	STUB.resolve_cb.func(
 		STUB.resolve_query, STUB.loop, STUB.resolve_cb.data, NULL, 0);
 	free(STUB.resolve_query);
@@ -1116,8 +1116,8 @@ T_DECLARE_CASE(await_sleep_real_paths)
 		L,
 		"co = coroutine.create(function() await.sleep(0.001); _G.sleep_done = 'timer' end) "
 		"return coroutine.resume(co)"));
-	/* the coroutine armed a 1ms Lua-owned ev_timer; cross its deadline on the
-	 * virtual clock and expire it with one non-blocking round, then restore
+	/* The coroutine armed a 1ms Lua-owned ev_timer; cross its deadline on the
+	 * virtual clock and expire it with one nonblocking round, then restore
 	 * real time so wait_until drives the resume idle under a live watchdog --
 	 * no wall-clock sleep */
 	vclock_freeze_now();
@@ -1237,7 +1237,7 @@ T_DECLARE_CASE(await_resolve_failure_returns_nil)
 		   "local addr = await.resolve('bad.invalid') "
 		   "_G.resolve_done = (addr == nil) and 'nil' or addr end) "
 		   "return coroutine.resume(co)"));
-	/* resolution failure must not crash; await.resolve returns nil */
+	/* Resolution failure must not crash; await.resolve returns nil */
 	trigger_resolve_failure();
 	T_EXPECT(wait_until(loop, global_is_non_nil, &pred, TEST_WAIT_SEC));
 	lua_getglobal(L, "resolve_done");
@@ -1251,7 +1251,8 @@ T_DECLARE_CASE(await_invoke_real_path)
 {
 	static struct config conf;
 	conf = (struct config){
-		.resolve_pf = PF_UNSPEC,
+		.resolve_pf = PF_INET6,
+		.timeout = 2.0,
 	};
 	static struct ruleset r;
 	r = (struct ruleset){ 0 };
@@ -1270,6 +1271,10 @@ T_DECLARE_CASE(await_invoke_real_path)
 		   "  if ok then _G.invoke_value = fn() end "
 		   "end) "
 		   "return coroutine.resume(co)"));
+	T_EXPECT(STUB.loop == loop);
+	T_EXPECT(STUB.api_opts.conf == &conf);
+	T_EXPECT(STUB.api_opts.resolver == r.resolver);
+	T_EXPECT(STUB.api_opts.stats == NULL);
 	trigger_invoke_success("return 42");
 	T_EXPECT(wait_until(loop, global_is_non_nil, &pred, TEST_WAIT_SEC));
 	T_CHECK(STUB.req != NULL);
@@ -1327,7 +1332,7 @@ T_DECLARE_CASE(await_invoke_reports_async_error)
 	T_EXPECT(lua_isboolean(L, -1));
 	T_EXPECT(lua_toboolean(L, -1) == 0);
 	lua_pop(L, 1);
-	/* exactly the reported bytes, neither truncated nor over-read */
+	/* Exactly the reported bytes, neither truncated nor over-read */
 	lua_getglobal(L, "invoke_err");
 	T_EXPECT_STREQ(lua_tostring(L, -1), "connection refused");
 	lua_pop(L, 1);
@@ -1371,13 +1376,13 @@ T_DECLARE_CASE(await_invoke_reports_chunk_error)
 
 	lua_getglobal(L, "invoke_ok");
 	T_EXPECT(lua_isboolean(L, -1));
-	/* the pcall caught a raised error */
+	/* The pcall caught a raised error */
 	T_EXPECT(lua_toboolean(L, -1) == 0);
 	lua_pop(L, 1);
 	lua_getglobal(L, "invoke_err");
 	const char *const err = lua_tostring(L, -1);
 	T_CHECK(err != NULL);
-	/* the compiler's message, named after the rpc chunk */
+	/* The compiler's message, named after the rpc chunk */
 	T_EXPECT(strstr(err, "(rpc)") != NULL);
 	lua_pop(L, 1);
 
@@ -1421,11 +1426,11 @@ T_DECLARE_CASE(await_invoke_sandboxes_rpc_chunk)
 	lua_getglobal(L, "invoke_ok");
 	T_EXPECT(lua_toboolean(L, -1) != 0);
 	lua_pop(L, 1);
-	/* reads fall through the sandbox metatable to the real globals */
+	/* Reads fall through the sandbox metatable to the real globals */
 	lua_getglobal(L, "invoke_read");
 	T_EXPECT_STREQ(lua_tostring(L, -1), "table");
 	lua_pop(L, 1);
-	/* writes stay in the sandbox */
+	/* Writes stay in the sandbox */
 	lua_getglobal(L, "invoke_leaked");
 	T_EXPECT(lua_isboolean(L, -1));
 	T_EXPECT(lua_toboolean(L, -1) == 0);
@@ -1716,7 +1721,7 @@ T_DECLARE_CASE(await_forward_commits_on_success)
 	T_EXPECT(run_chunk(L, "return coroutine.resume(co)"));
 	T_CHECK(STUB.dial_pending);
 
-	/* complete the dial; the coroutine commits and finishes synchronously */
+	/* Complete the dial; the coroutine commits and finishes synchronously */
 	const int fd = socket(AF_INET, SOCK_STREAM, 0);
 	T_CHECK(fd >= 0);
 	trigger_dial_success(fd);
@@ -1762,8 +1767,8 @@ T_DECLARE_CASE(await_forward_reports_dial_failure)
 	T_CHECK(STUB.dial_pending);
 	trigger_dial_failure();
 
-	T_EXPECT_EQ(g_committed_fd, -1); /* never committed */
-	/* the session callback is left intact so the caller may retry */
+	T_EXPECT_EQ(g_committed_fd, -1); /* Never committed */
+	/* The session callback is left intact so the caller may retry */
 	T_EXPECT(mock_state.cb == &mock_cb);
 	lua_getglobal(L, "fwd_ok");
 	T_EXPECT(lua_toboolean(L, -1) == 0); /* false */
@@ -1776,11 +1781,10 @@ T_DECLARE_CASE(await_forward_reports_dial_failure)
 }
 
 /*
- * The client went away while the dial was still in flight, so ruleset_cancel()
- * cleared state->cb: the completed dial must be reported as a cancelled
- * request rather than committed to a torn-down session, and the descriptor it
- * connected must be dropped -- await_forward_close() is its only owner left,
- * because this arm deliberately does not reset ud->fd.
+ * The client disconnected during dialing, and ruleset_cancel() cleared
+ * state->cb. Report the completed dial as a canceled request without committing
+ * it to the closed session. Keep ud->fd set so await_forward_close(), its
+ * remaining owner, closes the connected descriptor.
  */
 T_DECLARE_CASE(await_forward_reports_cancelled_request)
 {
@@ -1813,13 +1817,13 @@ T_DECLARE_CASE(await_forward_reports_cancelled_request)
 	T_EXPECT(run_chunk(L, "return coroutine.resume(co)"));
 	T_CHECK(STUB.dial_pending);
 
-	/* the session is torn down while the dial is pending */
+	/* The session is torn down while the dial is pending */
 	mock_state.cb = NULL;
 	const int fd = socket(AF_INET, SOCK_STREAM, 0);
 	T_CHECK(fd >= 0);
 	trigger_dial_success(fd);
 
-	T_EXPECT_EQ(g_committed_fd, -1); /* never committed */
+	T_EXPECT_EQ(g_committed_fd, -1); /* Never committed */
 	lua_getglobal(L, "fwd_ok");
 	T_EXPECT(lua_isboolean(L, -1));
 	T_EXPECT(lua_toboolean(L, -1) == 0); /* false, not nil */
@@ -1827,7 +1831,7 @@ T_DECLARE_CASE(await_forward_reports_cancelled_request)
 	lua_getglobal(L, "fwd_err");
 	T_EXPECT_STREQ(lua_tostring(L, -1), "request cancelled");
 	lua_pop(L, 1);
-	/* the connected descriptor is closed, not leaked */
+	/* The connected descriptor is closed, not leaked */
 	const int fdflags = fcntl(fd, F_GETFD);
 	const int err = (fdflags == -1) ? errno : 0;
 	T_EXPECT(fdflags == -1);
@@ -1848,7 +1852,7 @@ T_DECLARE_CASE(await_forward_rejects_outside_request)
 	lua_State *restrict L = new_fixture_lua(_t_, &r, &conf, loop);
 
 	reset_stub_state();
-	/* no forward context registered: await.forward() must raise */
+	/* No forward context registered: await.forward() must raise */
 	T_EXPECT(run_chunk(
 		L, "co = coroutine.create(function() "
 		   "  return pcall(await.forward, '1.2.3.4:80') "
@@ -1863,7 +1867,7 @@ T_DECLARE_CASE(await_forward_rejects_outside_request)
 	T_CHECK(err != NULL);
 	T_EXPECT(strstr(err, "ruleset request") != NULL);
 	lua_pop(L, 1);
-	T_EXPECT(!STUB.dial_pending); /* never dialed */
+	T_EXPECT(!STUB.dial_pending); /* Never dialed */
 
 	close_fixture_lua(L);
 }
@@ -1926,7 +1930,7 @@ T_DECLARE_CASE(await_forward_rejects_after_commit)
 
 	T_EXPECT_EQ(g_committed_fd, fd);
 	T_EXPECT_EQ(mock_state.cb, NULL);
-	T_EXPECT(!STUB.dial_pending); /* the second call never dialed */
+	T_EXPECT(!STUB.dial_pending); /* The second call never dialed */
 	lua_getglobal(L, "fwd_ok");
 	T_EXPECT(lua_toboolean(L, -1) != 0);
 	lua_pop(L, 1);
@@ -2026,7 +2030,7 @@ T_DECLARE_CASE(await_forward_rejects_nil_address)
 
 	T_EXPECT(run_chunk(L, "return coroutine.resume(co)"));
 	lua_getglobal(L, "done");
-	T_EXPECT(lua_toboolean(L, -1) != 0); /* finished without yielding */
+	T_EXPECT(lua_toboolean(L, -1) != 0); /* Finished without yielding */
 	lua_pop(L, 1);
 	T_EXPECT(!STUB.dial_pending);
 	T_EXPECT_EQ(g_committed_fd, -1);
@@ -2127,7 +2131,7 @@ T_DECLARE_CASE(await_sleep_rejects_bad_argument)
 	lua_State *restrict L = new_fixture_lua(_t_, &r, &conf, loop);
 
 	reset_stub_state();
-	/* negative, non-finite and out-of-range durations fail luaL_argcheck
+	/* Negative, non-finite and out-of-range durations fail luaL_argcheck
 	 * synchronously, before any timer is started */
 	T_EXPECT(run_chunk(
 		L, "co = coroutine.create(function() "
@@ -2143,7 +2147,7 @@ T_DECLARE_CASE(await_sleep_rejects_bad_argument)
 	lua_getglobal(L, "s_err");
 	const char *const err = lua_tostring(L, -1);
 	T_CHECK(err != NULL);
-	/* the message states the actual constraint, not "(null)" */
+	/* The message states the actual constraint, not "(null)" */
 	T_EXPECT(strstr(err, "finite") != NULL);
 	lua_pop(L, 1);
 	const char *const names[] = { "s_inf", "s_nan", "s_big" };
@@ -2180,8 +2184,8 @@ T_DECLARE_CASE(await_resolve_reports_start_failure)
 	lua_getglobal(L, "r_err");
 	T_CHECK(lua_tostring(L, -1) != NULL);
 	lua_pop(L, 1);
-	/* nothing was started, so nothing is cancelled */
-	T_EXPECT(!STUB.resolve_cancelled);
+	/* Nothing was started, so nothing is canceled */
+	T_EXPECT(!STUB.resolve_canceled);
 
 	close_fixture_lua(L);
 }
@@ -2211,7 +2215,7 @@ T_DECLARE_CASE(await_invoke_reports_start_failure)
 	lua_getglobal(L, "i_err");
 	T_CHECK(lua_tostring(L, -1) != NULL);
 	lua_pop(L, 1);
-	T_EXPECT(!STUB.api_cancelled);
+	T_EXPECT(!STUB.api_canceled);
 
 	close_fixture_lua(L);
 }
@@ -2253,10 +2257,10 @@ T_DECLARE_CASE(await_forward_reports_timeout)
 
 	T_EXPECT(run_chunk(L, "return coroutine.resume(co)"));
 	T_CHECK(STUB.dial_pending);
-	/* no dial callback ever fires: the handshake timeout must resume the
+	/* No dial callback ever fires: the handshake timeout must resume the
 	 * routine with the distinct "timeout" error */
 	T_EXPECT(wait_until(loop, global_is_non_nil, &pred, TEST_WAIT_SEC));
-	T_EXPECT(STUB.dial_cancelled); /* the pending dial was cancelled */
+	T_EXPECT(STUB.dial_canceled); /* The pending dial was canceled */
 	T_EXPECT(!STUB.dial_pending);
 	T_EXPECT_EQ(g_committed_fd, -1);
 	lua_getglobal(L, "fwd_ok");
@@ -2275,7 +2279,7 @@ T_DECLARE_CASE(await_execute_reports_signal)
 	T_CALL_SUBCASE(expect_execute_cleanup, &result);
 	T_EXPECT_EQ(result.ok_type, LUA_TNIL);
 	T_EXPECT(!result.ok);
-	T_EXPECT(result.signalled);
+	T_EXPECT(result.signaled);
 	T_EXPECT_EQ(result.code, SIGKILL);
 }
 
@@ -2312,7 +2316,7 @@ T_DECLARE_CASE(await_execute_rejects_embedded_nul)
 }
 
 /* The daemon ignores SIGPIPE, and an ignored disposition survives execv(), so
- * the child must restore the default before exec: a command signalling itself
+ * the child must restore the default before exec: a command signaling itself
  * with SIGPIPE is then killed by it instead of exiting 0. */
 T_DECLARE_CASE(await_execute_restores_default_sigpipe)
 {
@@ -2324,14 +2328,14 @@ T_DECLARE_CASE(await_execute_restores_default_sigpipe)
 	T_CALL_SUBCASE(expect_execute_cleanup, &result);
 	T_EXPECT_EQ(result.ok_type, LUA_TNIL);
 	T_EXPECT(!result.ok);
-	T_EXPECT(result.signalled);
+	T_EXPECT(result.signaled);
 	T_EXPECT_EQ(result.code, SIGPIPE);
 }
 
 #if WITH_CLOSE_RANGE
 /* A descriptor the daemon holds without FD_CLOEXEC must not reach the child:
  * redirecting to it from the spawned shell fails, so the command exits
- * non-zero. */
+ * nonzero. */
 T_DECLARE_CASE(await_execute_closes_inherited_fds)
 {
 	struct config conf = {
@@ -2420,9 +2424,9 @@ T_DECLARE_CASE(await_invoke_oom_does_not_leak_dialreq)
 
 	reset_stub_state();
 	g_dialreq_live = 0;
-	/* keep aux_getruleset working: preserve the ruleset as the allocator ud */
+	/* Keep aux_getruleset working: preserve the ruleset as the allocator ud */
 	lua_setallocf(L, test_failing_alloc, &r);
-	/* stop the GC so the injected failure lands on the target allocation,
+	/* Stop the GC so the injected failure lands on the target allocation,
 	 * not on an incidental collection */
 	lua_gc(L, LUA_GCSTOP, 0);
 	g_oom_arm_on_dialreq = true;
@@ -2437,12 +2441,12 @@ T_DECLARE_CASE(await_invoke_oom_does_not_leak_dialreq)
 	g_oom_fail_count = 0;
 	lua_gc(L, LUA_GCRESTART, 0);
 
-	/* the injected OOM made await.invoke raise, so the resume reported false */
+	/* The injected OOM made await.invoke raise, so the resume reported false */
 	lua_getglobal(L, "resume_ok");
 	T_EXPECT(lua_toboolean(L, -1) == 0);
 	lua_pop(L, 1);
 
-	/* finalize the abandoned coroutine/userdata (the 5.3 __gc path), then
+	/* Finalize the abandoned coroutine/userdata (the 5.3 __gc path), then
 	 * free any dialreq legitimately owned by the started request */
 	lua_gc(L, LUA_GCCOLLECT, 0);
 	lua_gc(L, LUA_GCCOLLECT, 0);
@@ -2501,7 +2505,7 @@ T_DECLARE_CASE(await_forward_oom_does_not_leak_dialreq)
 	lua_gc(L, LUA_GCCOLLECT, 0);
 	reset_stub_state();
 	T_EXPECT_EQ(g_dialreq_live, 0);
-	T_EXPECT_EQ(g_committed_fd, -1); /* never committed */
+	T_EXPECT_EQ(g_committed_fd, -1); /* Never committed */
 
 	close_fixture_lua(L);
 	reset_stub_state();
@@ -2530,10 +2534,10 @@ T_DECLARE_CASE(await_resolve_abandoned_cancels_query)
 		   "  await.resolve('example.com') "
 		   "end) "
 		   "return coroutine.resume(co)"));
-	T_CHECK(STUB.resolve_query != NULL); /* yielded with a pending query */
+	T_CHECK(STUB.resolve_query != NULL); /* Yielded with a pending query */
 
 	T_EXPECT(run_chunk(L, "return coroutine.close(co)"));
-	T_EXPECT(STUB.resolve_cancelled);
+	T_EXPECT(STUB.resolve_canceled);
 	T_EXPECT(STUB.resolve_query == NULL);
 
 	close_fixture_lua(L);
@@ -2556,10 +2560,10 @@ T_DECLARE_CASE(await_invoke_abandoned_cancels_request)
 		   "  await.invoke('return 1', '127.0.0.1:80') "
 		   "end) "
 		   "return coroutine.resume(co)"));
-	T_CHECK(STUB.api_ctx != NULL); /* yielded with a pending request */
+	T_CHECK(STUB.api_ctx != NULL); /* Yielded with a pending request */
 
 	T_EXPECT(run_chunk(L, "return coroutine.close(co)"));
-	T_EXPECT(STUB.api_cancelled);
+	T_EXPECT(STUB.api_canceled);
 	T_EXPECT(STUB.api_ctx == NULL);
 
 	close_fixture_lua(L);
@@ -2593,12 +2597,12 @@ T_DECLARE_CASE(await_forward_abandoned_cancels_dial)
 	aux_setforward(L, co, &mock_state);
 
 	T_EXPECT(run_chunk(L, "return coroutine.resume(co)"));
-	T_CHECK(STUB.dial_pending); /* yielded with a pending dial */
+	T_CHECK(STUB.dial_pending); /* Yielded with a pending dial */
 
 	T_EXPECT(run_chunk(L, "return coroutine.close(co)"));
-	T_EXPECT(STUB.dial_cancelled);
+	T_EXPECT(STUB.dial_canceled);
 	T_EXPECT(!STUB.dial_pending);
-	T_EXPECT_EQ(g_committed_fd, -1); /* nothing committed */
+	T_EXPECT_EQ(g_committed_fd, -1); /* Nothing committed */
 
 	close_fixture_lua(L);
 }
@@ -2618,7 +2622,7 @@ T_DECLARE_CASE(await_sleep_abandoned_stops_timer)
 	lua_State *restrict L = new_fixture_lua(_t_, &r, &conf, loop);
 
 	reset_stub_state();
-	/* a long sleep, so the timer is still pending when the coroutine closes */
+	/* A long sleep, so the timer is still pending when the coroutine closes */
 	T_EXPECT(run_chunk(
 		L, "co = coroutine.create(function() "
 		   "  await.sleep(30) "
@@ -2663,6 +2667,8 @@ T_DECLARE_SUBCASE(expect_sigkill_pair, const pid_t child)
 	T_EXPECT_EQ(g_kill_calls[1].pid, child);
 }
 
+#endif /* HAVE_LUA_TOCLOSE */
+
 struct child_probe {
 	ev_child watcher;
 	bool exited;
@@ -2687,7 +2693,7 @@ static void start_child_probe(
 	ev_child_start(loop, &probe->watcher);
 }
 
-#if defined(__linux__)
+#if HAVE_LUA_TOCLOSE && defined(__linux__)
 struct child_pair {
 	struct child_probe shell;
 	struct child_probe descendant;
@@ -2742,7 +2748,7 @@ static pid_t read_child_pid(const int fd)
 	}
 	return 0;
 }
-#endif /* defined(__linux__) */
+#endif /* HAVE_LUA_TOCLOSE && defined(__linux__) */
 
 static bool child_probe_exited(void *data)
 {
@@ -2796,6 +2802,7 @@ T_DECLARE_CASE(await_execute_starts_in_loop_process)
 	T_EXPECT(idle);
 }
 
+#if HAVE_LUA_TOCLOSE
 /* Cancel a command just after its deferred fork starts. */
 T_DECLARE_CASE(await_execute_abandoned_stops_child)
 {
@@ -2905,7 +2912,7 @@ T_DECLARE_CASE(await_execute_abandoned_stops_descendants)
 		pipe_ready(output[0]) && read(output[0], &byte, 1) == 0;
 	const size_t kill_count = g_kill_count;
 	/* No event-loop reap has run yet, so these owned PIDs cannot have been
-	 * recycled. Remove survivors even when setsid or group signalling broke. */
+	 * recycled. Remove survivors even when setsid or group signaling broke. */
 	if (!eof) {
 		if (descendant > 0) {
 			(void)kill(descendant, SIGKILL);
@@ -2956,7 +2963,7 @@ T_DECLARE_CASE(await_execute_abandoned_stops_descendants)
  * be told from a calibration round without one, so the case cannot pass
  * vacuously if that invocation order ever changes. */
 struct reaped_probe {
-	/* the Lua state whose global `co` to close, or NULL to close nothing */
+	/* The Lua state whose global `co` to close, or NULL to close nothing */
 	lua_State *L;
 	pid_t rpid;
 	unsigned int pending;
@@ -3182,6 +3189,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(await_invoke_without_address_raises_error),
 	T_CASE(await_execute_cancelled_before_loop_does_not_fork),
 	T_CASE(await_execute_fork_failure_cleans_up),
+	T_CASE(await_execute_starts_in_loop_process),
 	T_CASE(await_execute_reports_success),
 	T_CASE(await_execute_reports_exit_status),
 	T_CASE(await_execute_reports_signal),
@@ -3212,7 +3220,6 @@ static const struct testing_suite suite[] = {
 	T_CASE(await_resolve_abandoned_cancels_query),
 	T_CASE(await_invoke_abandoned_cancels_request),
 	T_CASE(await_forward_abandoned_cancels_dial),
-	T_CASE(await_execute_starts_in_loop_process),
 	T_CASE(await_execute_abandoned_stops_child),
 	T_CASE(await_execute_abandoned_stops_descendants),
 	T_CASE(await_execute_close_is_idempotent),

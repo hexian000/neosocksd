@@ -47,17 +47,17 @@ Version: dev
 
 1. The RESTful API uses `HTTP/1.1`.
 2. The maximum request body size is 4 MiB; a larger `Content-Length` is answered with HTTP 413.
-3. A request body may be compressed with `Content-Encoding: deflate` or `Content-Encoding: gzip`; any other coding, or more than one, is rejected with HTTP 415 while the header is being parsed, whatever the endpoint. Only the endpoints that read a body decode it.
-4. Response compression is a property of the endpoint, not a general negotiation: [/stats](#stats) and [/metrics](#metrics) `deflate` their body whenever `Accept-Encoding` accepts it, [/ruleset/rpcall](#rulesetrpcall) does so only once the body reaches 256 bytes, and every other endpoint answers uncompressed whatever `Accept-Encoding` says.
-5. A boolean query parameter needs an explicit value: `1`, `y`, `yes`, `on`, `t` or `true` enable it, and anything else — including the bare key, as in `?nobanner` — leaves it disabled.
-6. Besides the statuses listed for each endpoint, the shared request checks answer:
-   - HTTP 404 for a path segment past the endpoint;
+3. Request bodies support `Content-Encoding: deflate` or `Content-Encoding: gzip`. Every endpoint rejects unsupported or multiple codings with HTTP 415 during header parsing. Only endpoints that read a body decode it.
+4. Response compression depends on the endpoint. When `Accept-Encoding` permits `deflate`, [/stats](#stats) and [/metrics](#metrics) compress their bodies, and [/ruleset/rpcall](#rulesetrpcall) compresses bodies of at least 256 bytes. Other endpoints always return uncompressed bodies.
+5. Boolean query parameters require an explicit value. The values `1`, `y`, `yes`, `on`, `t`, and `true` enable a parameter. All other values, including a bare key such as `?nobanner`, leave it disabled.
+6. In addition to each endpoint's listed statuses, shared request validation returns:
+   - HTTP 404 for an extra path segment after the endpoint;
    - HTTP 405, carrying an `Allow` header, for a method the endpoint does not implement;
    - HTTP 501 for a chunked request body;
-   - HTTP 411 when an endpoint that reads a body is given no `Content-Length`;
-   - HTTP 400 for a malformed query string, at the two endpoints that take query parameters ([/stats](#stats) and [/ruleset/update](#rulesetupdate)).
+   - HTTP 411 when an endpoint that reads a body receives no `Content-Length`;
+   - HTTP 400 for malformed query strings at the two endpoints that accept query parameters ([/stats](#stats) and [/ruleset/update](#rulesetupdate)).
 
-   On a server started without a ruleset, every `/ruleset/*` endpoint answers HTTP 500 with `ruleset is not enabled on the server`.
+   On a server started without a ruleset, every `/ruleset/*` endpoint returns HTTP 500 with `ruleset is not enabled on the server`.
 
 > **Security:** This API has no built-in authentication. [/ruleset/invoke](#rulesetinvoke)
 > and [/ruleset/update](#rulesetupdate) execute or replace arbitrary Lua code,
@@ -81,14 +81,14 @@ it responds with HTTP 200 and an empty body.
 - **Query**:
   - `nobanner`: omit the banner. Default: 0.
   - `server`: include server statistics. Default: 1.
-  - `runtime`: append the ruleset VM report — allocation, thread counts and event-latency percentiles, the same `Ruleset ...` lines [/ruleset/gc](#rulesetgc) prints. Default: 0. It is written as part of the server statistics, so it also needs `server`: `?runtime=1&server=0` prints nothing.
+  - `runtime`: append the ruleset VM report: allocation and thread counts, and event-latency percentiles. These are the same `Ruleset ...` lines returned by [/ruleset/gc](#rulesetgc). Default: 0. This report is part of the server statistics and requires `server`; `?runtime=1&server=0` produces no statistics.
   - `q` (POST only): passed to [ruleset.stats](#rulesetstats) as the second argument. Default: nil.
 - **Status**: HTTP 200, HTTP 400 (malformed query)
 - **Response**: Server statistics (`text/plain`), `deflate`-compressed when the request accepts it.
 
 GET: Returns stateless server statistics.
 
-POST: Returns server statistics accumulated since the previous POST request, and invokes [ruleset.stats](#rulesetstats) if a ruleset is active. The accumulation window is a single process-wide value that every client and connection shares and each POST consumes; see the `dt` parameter of [ruleset.stats](#rulesetstats).
+POST: Returns server statistics accumulated since the previous POST request and invokes [ruleset.stats](#rulesetstats) if a ruleset is active. All clients and connections share one process-wide accumulation window. Each POST consumes and restarts it; see the `dt` parameter of [ruleset.stats](#rulesetstats).
 
 ### /ruleset/invoke
 
@@ -99,11 +99,11 @@ POST: Returns server statistics accumulated since the previous POST request, and
 
 Executes the provided script.
 
-The script runs with a sandboxed `_ENV`: a fresh empty table whose `__index` is
-the ruleset's real global table. Reads therefore reach every global the ruleset
-defines, but a bare global assignment (`counter = 1`) lands in that throw-away
-table and is lost when the script returns — assign through `_G`
-(`_G.counter = 1`) to keep a value. [/ruleset/rpcall](#rulesetrpcall),
+The script runs with a sandboxed `_ENV`: a new empty table whose `__index`
+references the ruleset's real global table. Reads can access all ruleset globals.
+A bare global assignment (`counter = 1`) modifies only the temporary table and
+is discarded when the script returns. Assign through `_G` (`_G.counter = 1`)
+to retain a value. [/ruleset/rpcall](#rulesetrpcall),
 [neosocksd.invoke](#neosocksdinvoke) and [await.invoke](#awaitinvoke) load code
 the same way. A ruleset or module script does not:
 [/ruleset/update](#rulesetupdate), `-r` and `-c` run with the real globals.
@@ -130,7 +130,7 @@ Reserved for internal use by [await.invoke](#awaitinvoke). The posted chunk runs
 
 Loads the posted script and applies it as follows:
 
-1. If `module` is not specified, or is exactly `ruleset`, replace the active ruleset: the script is called with the argument `"ruleset"` and must return a table, just as a `-r` file is (see [Ruleset Callbacks](#ruleset-callbacks)). So `module=ruleset` names the active ruleset, not a module called `ruleset`, and leaves `package.loaded` untouched.
+1. If `module` is omitted or equals `ruleset`, replace the active ruleset. The script receives the argument `"ruleset"` and must return a table, as with `-r` (see [Ruleset Callbacks](#ruleset-callbacks)). The value `module=ruleset` selects the active ruleset rather than a named module and leaves `package.loaded` unchanged.
 2. For any other `module`, replace the named Lua module: the script is called with the module name, following the usual Lua module protocol.
 3. Replacing a module always refreshes `package.loaded[modname]` (set to the module's return value, or `true` if it returns nothing). The global `_G[modname]` is updated to the new module only if it currently aliases the previously loaded module; otherwise it is left unchanged.
 
@@ -155,9 +155,9 @@ Exposes built-in server metrics in [Prometheus text exposition format](https://p
 
 ## Ruleset Callbacks
 
-A ruleset is a table a Lua script returns; the server looks the callbacks below
-up on the global `ruleset`. The script is called with one argument, a string
-naming what is being loaded, and returning a table is mandatory in both modes:
+A ruleset is a table returned by a Lua script. The server looks up the following
+callbacks on the global `ruleset`. The script receives one argument identifying
+the load mode and must return a table in both modes:
 
 - `-r <file>` and [/ruleset/update](#rulesetupdate) pass `"ruleset"`, and the
   returned table becomes the global `ruleset`.
@@ -183,28 +183,27 @@ return ruleset
 ```
 
 Every callback is optional; one the table does not define is simply not called.
-The synopses below write `function ruleset.<name>(...)` for brevity: `ruleset`
-there is the table the script returns, not a global the script may assume
+The synopses use `function ruleset.<name>(...)` for brevity. Here, `ruleset`
+refers to the table returned by the script; scripts must not assume the global
 already exists.
 
 > **Security:** `libruleset.lua` returns a table that already defines
 > `resolve`, `route`, `route6`, `tick` and `stats`. Its `resolve`, `route` and
-> `route6` are the wrappers that check the proxy credentials — against
-> `_G.secrets`, or a `ruleset.authenticate(addr, username, password)` hook when
-> the ruleset defines one — and that maintain `_G.num_requests` and
-> `_G.num_authorized`. Defining one of those three yourself takes the wrapper
-> out of the path, whether you assign to libruleset's table or shadow it on a
-> table of your own: under `--auth-required` (or `auth_required` in a `-c`
-> configuration) the server still demands credentials from every client, but
-> nothing verifies them any more, so every username and password is accepted
-> and the request counters stop advancing.
+> `route6` wrappers check proxy credentials against `_G.secrets`, or against
+> `ruleset.authenticate(addr, username, password)` if that hook is defined. They
+> also maintain `_G.num_requests` and `_G.num_authorized`. Defining any of these
+> three callbacks yourself bypasses its wrapper, whether you modify libruleset's
+> table or override it in your own table. With `--auth-required` (or
+> `auth_required` in a `-c` configuration), the server still demands credentials,
+> but no longer verifies them: every username and password is accepted, and
+> the request counters stop advancing.
 >
-> Steer the decision through libruleset's rule tables (`_G.redirect_name`,
-> `_G.route`, `_G.route6`, `_G.route_default`, ...), or supply
-> `ruleset.authenticate` to plug in your own check. If the callback itself must
-> be yours, give it the full `(addr, username, password)` signature and check
-> the credentials in it — as a standalone ruleset, one that does not load
-> libruleset, must do in any case.
+> Customize routing through libruleset's rule tables (`_G.redirect_name`,
+> `_G.route`, `_G.route6`, `_G.route_default`, ...), or define
+> `ruleset.authenticate` for custom authentication. If you need your own routing
+> callback, use the full `(addr, username, password)` signature and verify the
+> credentials there. Standalone rulesets that do not load libruleset must also
+> perform their own credential checks.
 
 ### ruleset.resolve
 
@@ -218,7 +217,7 @@ end
 
 **Description**
 
-Handles a request whose destination the protocol did not type. Specifically:
+Handles requests whose destination has no explicit protocol address type:
 
 - Any HTTP `CONNECT` proxy request, whether its target names a host or an IP
   literal
@@ -226,9 +225,9 @@ Handles a request whose destination the protocol did not type. Specifically:
 - Any SOCKS4A request
 - Port forwarding (`-f`) when the forwarding target is a name
 
-*This callback is called from an asynchronous routine.*
+*This callback runs in an asynchronous routine.*
 
-**Params**
+**Parameters**
 
 - `addr`: the requested host and port (e.g., `"www.example.org:80"`). The host is
   the one the client named, so it is **not** necessarily a domain name: an HTTP
@@ -312,7 +311,7 @@ end
 
 **Description**
 
-Handles a request the protocol typed as an IPv4 address. Specifically:
+Handles requests whose destination is explicitly an IPv4 address in the protocol:
 
 - SOCKS5 with an IPv4 address
 - Any SOCKS4 request (a SOCKS4A request names a host, and goes to
@@ -320,9 +319,9 @@ Handles a request the protocol typed as an IPv4 address. Specifically:
 - Port forwarding (`-f`) and transparent proxying (`--tproxy`) when the
   destination is an IPv4 address
 
-*This callback is called from an asynchronous routine.*
+*This callback runs in an asynchronous routine.*
 
-**Params**
+**Parameters**
 
 - `addr`: address and port (e.g., `"203.0.113.1:80"`). Always an address
   literal, rendered by the server from the parsed address rather than echoed
@@ -348,15 +347,15 @@ end
 
 **Description**
 
-Handles a request the protocol typed as an IPv6 address. Specifically:
+Handles requests whose destination is explicitly an IPv6 address in the protocol:
 
 - SOCKS5 with an IPv6 address
 - Port forwarding (`-f`) and transparent proxying (`--tproxy`) when the
   destination is an IPv6 address
 
-*This callback is called from an asynchronous routine.*
+*This callback runs in an asynchronous routine.*
 
-**Params**
+**Parameters**
 
 - `addr`: address and port, the address always bracketed (e.g.,
   `"[2001:db8::1]:80"`). Always an address literal, rendered by the server from
@@ -385,7 +384,7 @@ end
 
 Periodic timer callback. See [neosocksd.setinterval](#neosocksdsetinterval).
 
-*This callback is NOT called from an asynchronous routine.*
+*This callback runs synchronously.*
 
 **Returns**
 
@@ -408,9 +407,9 @@ end
 
 Generates custom information for the `/stats` API. See also [stats](#stats).
 
-*This callback is NOT called from an asynchronous routine.*
+*This callback runs synchronously.*
 
-**Params**
+**Parameters**
 
 - `dt`: seconds elapsed since the previous POST `/stats` request. The window is
   a single process-wide value: the first POST after startup reports the server
@@ -459,7 +458,7 @@ Appends custom text to the `/metrics` API response. This callback is optional; i
 
 The returned string is appended verbatim after all built-in Prometheus metrics, so it must conform to the [Prometheus text exposition format](https://prometheus.io/docs/instrumenting/exposition_formats/).
 
-*This callback is NOT called from an asynchronous routine.*
+*This callback runs synchronously.*
 
 **Returns**
 
@@ -487,7 +486,7 @@ Reports service health for the [/healthy](#healthy) API. This callback is option
 
 Return a non-empty string to mark the service unhealthy; the string becomes the `/healthy` error message (HTTP 503 response body). Return `nil` or an empty string to indicate health (HTTP 200). If the callback itself raises an error, the service is considered unhealthy and the error message is reported.
 
-*This callback is NOT called from an asynchronous routine.*
+*This callback runs synchronously.*
 
 **Returns**
 
@@ -517,8 +516,8 @@ end
 **Description**
 
 With no arguments, returns a table reflecting the effective server configuration.
-Fields mirror the corresponding command-line options. Each no-argument call
-builds a new snapshot, which never reflects a later change.
+Fields match the corresponding command-line options. Each no-argument call
+returns a new snapshot; later configuration changes do not update that table.
 
 With a string key, returns that field's current value without building a table.
 Unknown keys, strings containing a NUL byte, and non-string arguments return
@@ -538,7 +537,7 @@ Unknown keys, strings containing a NUL byte, and non-string arguments return
   authentication with no ruleset installed, or changes a field the server
   applies only at startup: `listen`, `http_listen`, `restapi`, `transparent`,
   `reuseport`, `tcp_fastopen`, `workers`, and whether `forward` is set (its
-  destination may change). Changing one of those takes a restart.
+  destination may change). Changing any of these settings requires a restart.
 - `libruleset.lua` publishes `_G.config`, a read-only view over this function:
   every field read calls it, and `pairs` iterates a fresh snapshot. A ruleset
   that loads `libruleset` can read `config.<field>` at the point of use rather
@@ -702,7 +701,7 @@ neosocksd.invoke([[log("test rpc")]], "api.neosocksd.internal:80", "socks4a://12
 
 **Description**
 
-Runs Lua code on another neosocksd. Returns immediately, and drops the invocation on failure.
+Runs Lua code on another neosocksd instance. Returns immediately and discards the invocation on failure.
 
 The code is posted to the remote server's [/ruleset/invoke](#rulesetinvoke) and
 runs in the sandboxed environment described there: a bare global assignment in
@@ -728,7 +727,27 @@ Returns a table of raw statistics. During the initial loading phase, unavailable
 General:
 
 - `uptime`: nanoseconds elapsed since the server started. This field is a float; every other number in the table is a Lua integer.
-- `lasterror`: the error the ruleset last recorded, or `nil` if none has been. Recorded are the errors raised synchronously — while loading a ruleset, module or configuration, by a [/ruleset/invoke](#rulesetinvoke) script, by the [ruleset.tick](#rulesettick), [ruleset.stats](#rulesetstats), [ruleset.metrics](#rulesetmetrics) and [ruleset.healthy](#rulesethealthy) callbacks, or while starting an asynchronous routine — and an error raised by the `finish` function of [neosocksd.async](#neosocksdasync). An error raised inside an asynchronous routine is passed to its `finish` instead: one raised by a request handler ([ruleset.resolve](#rulesetresolve), [ruleset.route](#rulesetroute), [ruleset.route6](#rulesetroute6)) or a [/ruleset/rpcall](#rulesetrpcall) chunk is written to the error log and never recorded here. The value is usually a string even when a table was raised: the first time neosocksd reports a recorded error that is not a string — in a log line (when that log level is enabled), the [ruleset.stats](#rulesetstats) fallback, the [/healthy](#healthy) reason, or a `/ruleset/*` error response — it replaces the object here with its rendering, described under [ruleset.stats](#rulesetstats). So after `error({ code = 42 })` in `ruleset.tick` this field normally holds the string `table: 0x...`; only an error nothing has rendered yet is still the raised object. Under `--traceback` the stored value is the traceback string the error handler built.
+- `lasterror`: the last error recorded by the ruleset, or `nil` if none has been
+  recorded. This includes synchronous errors while loading a ruleset, module,
+  or configuration; running a [/ruleset/invoke](#rulesetinvoke) script; calling
+  [ruleset.tick](#rulesettick), [ruleset.stats](#rulesetstats),
+  [ruleset.metrics](#rulesetmetrics), or [ruleset.healthy](#rulesethealthy); or
+  starting an asynchronous routine. Errors raised by the `finish` function of
+  [neosocksd.async](#neosocksdasync) are also recorded.
+
+  Errors raised inside an asynchronous routine are passed to its `finish`
+  function instead. Errors from request handlers ([ruleset.resolve](#rulesetresolve),
+  [ruleset.route](#rulesetroute), and [ruleset.route6](#rulesetroute6)) and
+  [/ruleset/rpcall](#rulesetrpcall) chunks are logged without being recorded here.
+
+  A non-string error object is replaced with its string representation the first
+  time neosocksd reports it: in an enabled log line, the
+  [ruleset.stats](#rulesetstats) fallback, the [/healthy](#healthy) reason, or a
+  `/ruleset/*` error response. See [ruleset.stats](#rulesetstats) for the rendering
+  rules. After `error({ code = 42 })` in `ruleset.tick`, this field normally holds
+  `table: 0x...`; it contains the original object only until that object has been
+  rendered. With `--traceback`, it stores the traceback string built by the error
+  handler.
 
 Proxy sessions:
 
@@ -767,7 +786,7 @@ Name resolution:
 Ruleset VM:
 
 - `bytes_allocated`: bytes currently allocated by the ruleset Lua VM.
-- `num_object`: live Lua objects.
+- `num_object`: outstanding Lua allocator blocks.
 - `num_thread_active`: asynchronous routines currently in flight.
 - `num_thread_peak`: peak concurrent asynchronous routines.
 
@@ -801,7 +820,7 @@ local ok, result = xpcall(f, neosocksd.traceback, ...)
 
 **Description**
 
-In supported builds, logs both Lua and C tracebacks.
+Logs both Lua and C tracebacks in supported builds.
 
 
 ### regex.compile
@@ -832,7 +851,7 @@ Lua interface for [POSIX Regular Expressions](https://pubs.opengroup.org/onlinep
 
 **Flags**
 
-Compilation flags, combined with bitwise or:
+Compilation flags, combined with bitwise OR:
 
 - `regex.EXTENDED`: use Extended Regular Expression syntax.
 - `regex.ICASE`: case-insensitive matching.
@@ -947,7 +966,7 @@ Starts an asynchronous routine and runs it until the first await or completion. 
 
 This function is implemented in `libruleset.lua`.
 
-*Notice: The await.\* functions should only be called in asynchronous routines.*
+*Call `await.*` functions only from asynchronous routines.*
 
 
 ### await.execute
@@ -1065,7 +1084,7 @@ end, "127.0.1.1:9080")
 
 **Description**
 
-Low-level API for running Lua code on another neosocksd and returning the result. On the remote neosocksd, the code runs in an asynchronous routine, so you can call `await.*` functions in the remote code. `await.invoke` is typically less efficient than `neosocksd.invoke`.
+Low-level API for running Lua code on another neosocksd instance and returning the result. The remote code runs in an asynchronous routine and can call `await.*` functions. This function is typically less efficient than `neosocksd.invoke`.
 
 The code is posted to the remote server's [/ruleset/rpcall](#rulesetrpcall) and
 runs in the sandboxed environment described under
@@ -1093,8 +1112,8 @@ end)
 Resolves a hostname asynchronously using the server's configured name resolver.
 
 IPv4/IPv6 preference depends on the `-4`/`-6` command-line flag. A name
-resolving to several addresses yields the first of them: the rest are dialed as
-fallbacks by the proxy itself and are not surfaced here.
+resolving to several addresses returns only the first. The proxy uses the
+remaining addresses for dialing fallback; this function does not expose them.
 
 Tip: To reduce delays caused by name resolution, set up a local DNS cache (e.g., systemd-resolved or dnsmasq).
 

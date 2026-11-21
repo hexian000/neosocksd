@@ -133,7 +133,7 @@ static void send_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 		 * a write error is no idle connection gone stale: report it
 		 * rather than redial and resend. */
 		const char *const strerr = strerror(err);
-		/* copy into a fixed buffer with truncation rather than a VLA
+		/* Copy into a fixed buffer with truncation rather than a VLA
 		 * sized by locale-dependent strerror() output */
 		char errmsg[256];
 		size_t errlen = strlen(strerr);
@@ -239,19 +239,16 @@ void http_client_init(
 		opts->byt_sent);
 }
 
-void http_client_do(
-	struct http_client_ctx *ctx, struct ev_loop *loop,
-	struct dialreq *restrict req)
+void http_client_do(struct http_client_ctx *ctx, struct dialreq *restrict req)
 {
 	ASSERT(ctx->state == STATE_CLIENT_INIT);
 	ctx->dialreq = req;
 	ctx->state = STATE_CLIENT_CONNECT;
-	ev_timer_start(loop, &ctx->w_timeout);
-	dialer_do(&ctx->dialer, loop, req, ctx->conf, ctx->resolver, NULL);
+	ev_timer_start(ctx->loop, &ctx->w_timeout);
+	dialer_do(&ctx->dialer, ctx->loop, req, ctx->conf, ctx->resolver, NULL);
 }
 
-void http_client_cancel(struct http_client_ctx *ctx, struct ev_loop *loop)
+void http_client_cancel(struct http_client_ctx *ctx)
 {
-	(void)loop;
 	http_client_cleanup(ctx);
 }

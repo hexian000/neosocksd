@@ -131,7 +131,7 @@ await_sleep_k(lua_State *restrict L, const int status, const lua_KContext ctx)
 	ASSERT(status == LUA_YIELD);
 	(void)status;
 	(void)ctx;
-	/* lua stack: ud */
+	/* Lua stack: ud */
 	ASSERT(lua_gettop(L) == 1);
 	aux_close(L, 1);
 	return 0;
@@ -164,7 +164,7 @@ static int await_sleep(lua_State *restrict L)
 	}
 
 	pin_context(L, ud);
-	/* lua stack: ud */
+	/* Lua stack: ud */
 	ASSERT(lua_gettop(L) == 1);
 	AWAIT_YIELD(L, await_sleep_k);
 }
@@ -224,7 +224,7 @@ await_resolve_k(lua_State *restrict L, const int status, const lua_KContext ctx)
 	ASSERT(status == LUA_YIELD);
 	(void)status;
 	(void)ctx;
-	/* lua stack: hostname ud sa */
+	/* Lua stack: hostname ud sa */
 	ASSERT(lua_gettop(L) == 3);
 	aux_close(L, 2);
 	return aux_format_addr(L);
@@ -262,7 +262,7 @@ static int await_resolve(lua_State *restrict L)
 	}
 
 	pin_context(L, ud);
-	/* lua stack: hostname ud */
+	/* Lua stack: hostname ud */
 	ASSERT(lua_gettop(L) == 2);
 	AWAIT_YIELD(L, await_resolve_k);
 }
@@ -277,7 +277,7 @@ static int await_invoke_close(lua_State *restrict L)
 {
 	struct await_invoke_userdata *restrict ud = lua_touserdata(L, 1);
 	if (ud->ctx != NULL) {
-		api_client_cancel(ud->ruleset->loop, ud->ctx);
+		api_client_cancel(ud->ctx);
 		ud->ctx = NULL;
 	}
 	unpin_context(L, ud);
@@ -293,7 +293,7 @@ static void invoke_cb(
 	ASSERT(ud->ctx == ctx);
 	(void)ctx;
 	ud->ctx = NULL;
-	/* store errlen in the userdata: passing &errlen (this frame's stack)
+	/* Store errlen in the userdata: passing &errlen (this frame's stack)
 	 * through ruleset_resume would dangle if resume were ever async */
 	ud->errlen = errlen;
 	ruleset_resume(ud->ruleset, ud, 2, (void *)err, (void *)stream);
@@ -305,7 +305,7 @@ await_invoke_k(lua_State *restrict L, const int status, const lua_KContext ctx)
 	ASSERT(status == LUA_YIELD);
 	(void)status;
 	(void)ctx;
-	/* lua stack: code ud *err *stream */
+	/* Lua stack: code ud *err *stream */
 	ASSERT(lua_gettop(L) == 4);
 	const struct await_invoke_userdata *restrict ud = lua_touserdata(L, 2);
 	const size_t errlen = ud->errlen;
@@ -338,7 +338,7 @@ static int await_invoke(lua_State *restrict L)
 		lua_pushliteral(L, ERR_INVALID_ADDR);
 		return lua_error(L);
 	}
-	/* lua stack: code addr proxyN ... proxy1 */
+	/* Lua stack: code addr proxyN ... proxy1 */
 
 	/* Create the finalizable userdata before aux_todialreq builds req, so
 	 * req is never an unowned C local across a fallible Lua op: slide the ud
@@ -354,7 +354,7 @@ static int await_invoke(lua_State *restrict L)
 	};
 	lua_insert(L, -(n + 1));
 	aux_toclose(L, -(n + 1), MT_AWAIT_INVOKE, await_invoke_close);
-	/* lua stack: code ud addr proxyN ... proxy1 */
+	/* Lua stack: code ud addr proxyN ... proxy1 */
 
 	if (!aux_todialreq(L, n)) {
 		lua_pushliteral(L, ERR_INVALID_ADDR);
@@ -366,7 +366,7 @@ static int await_invoke(lua_State *restrict L)
 		return lua_error(L);
 	}
 	lua_pop(L, 1);
-	/* lua stack: code ud */
+	/* Lua stack: code ud */
 
 	const struct api_client_cb cb = {
 		.func = invoke_cb,
@@ -385,7 +385,7 @@ static int await_invoke(lua_State *restrict L)
 	}
 
 	pin_context(L, ud);
-	/* lua stack: code ud */
+	/* Lua stack: code ud */
 	ASSERT(lua_gettop(L) == 2);
 	AWAIT_YIELD(L, await_invoke_k);
 }
@@ -454,7 +454,7 @@ await_forward_k(lua_State *restrict L, const int status, const lua_KContext ctx)
 	ASSERT(status == LUA_YIELD);
 	(void)status;
 	(void)ctx;
-	/* lua stack: ud */
+	/* Lua stack: ud */
 	ASSERT(lua_gettop(L) == 1);
 	struct await_forward_userdata *restrict ud = lua_touserdata(L, 1);
 	struct ruleset_state *restrict state = ud->state;
@@ -463,21 +463,21 @@ await_forward_k(lua_State *restrict L, const int status, const lua_KContext ctx)
 	bool ok = false;
 	const char *err = NULL;
 	if (ud->fd < 0) {
-		/* dial failed (or timed out): report the error to the routine */
+		/* Dial failed (or timed out): report the error to the routine */
 		if (ud->timed_out) {
 			err = "timeout";
 		} else {
 			err = dialer_strerror(ud->dialer.err);
 		}
 	} else if (cb != NULL) {
-		/* forward() may free cb; don't touch it afterwards */
+		/* forward() may free cb; don't touch it afterward */
 		const int fd = ud->fd;
 		ud->fd = -1;
 		cb->forward(ud->ruleset->loop, cb, fd);
 		state->cb = NULL;
 		ok = true;
 	} else {
-		/* session cancelled */
+		/* Session canceled */
 		err = "request cancelled";
 	}
 
@@ -511,7 +511,7 @@ static int await_forward(lua_State *restrict L)
 
 	const int n = lua_gettop(L);
 	if (n < 1) {
-		/* reject: nothing to forward */
+		/* Reject: nothing to forward */
 		lua_pushnil(L);
 		return 1;
 	}
@@ -537,7 +537,7 @@ static int await_forward(lua_State *restrict L)
 	ud->w_timeout.data = ud;
 	lua_insert(L, -(n + 1));
 	aux_toclose(L, -(n + 1), MT_AWAIT_FORWARD, await_forward_close);
-	/* lua stack: ud addr proxyN ... proxy1 */
+	/* Lua stack: ud addr proxyN ... proxy1 */
 
 	if (!aux_todialreq(L, n)) {
 		lua_pushliteral(L, ERR_INVALID_ADDR);
@@ -545,14 +545,14 @@ static int await_forward(lua_State *restrict L)
 	}
 	struct dialreq *restrict const req = lua_touserdata(L, -1);
 	if (req == NULL) {
-		/* reject: nil address */
+		/* Reject: nil address */
 		lua_settop(L, 0);
 		lua_pushnil(L);
 		return 1;
 	}
 	ud->req = req;
 	lua_settop(L, 1);
-	/* lua stack: ud */
+	/* Lua stack: ud */
 
 	struct server *restrict server = r->server;
 	const struct dialer_cb dcb = {
@@ -568,7 +568,7 @@ static int await_forward(lua_State *restrict L)
 	ev_timer_start(r->loop, &ud->w_timeout);
 
 	pin_context(L, ud);
-	/* lua stack: ud */
+	/* Lua stack: ud */
 	ASSERT(lua_gettop(L) == 1);
 	AWAIT_YIELD(L, await_forward_k);
 }
@@ -606,7 +606,7 @@ static int await_execute_close(lua_State *restrict L)
 	const bool reaped = ev_is_pending(&ud->w_child);
 	ev_child_stop(loop, &ud->w_child);
 	ev_idle_stop(loop, &ud->w_idle);
-	/* drop the pid unconditionally: this handler is installed as both
+	/* Drop the pid unconditionally: this handler is installed as both
 	 * __close and __gc, so a later pass must find nothing left to signal */
 	ud->w_child.pid = 0;
 	if (pid > 0 && !reaped) {
@@ -641,7 +641,7 @@ await_execute_k(lua_State *restrict L, const int status, const lua_KContext ctx)
 	ASSERT(status == LUA_YIELD);
 	(void)status;
 	(void)ctx;
-	/* lua stack: command ud */
+	/* Lua stack: command ud */
 	ASSERT(lua_gettop(L) == 2);
 	const struct await_execute_userdata *restrict ud = lua_touserdata(L, 2);
 	const int err = ud->error;
@@ -726,7 +726,7 @@ execute_start_cb(struct ev_loop *loop, ev_idle *watcher, const int revents)
 				LOG_LEVEL_WARNING, __FILE__, __LINE__,
 				"setsid: errno=%d", err);
 		}
-		/* restore the default SIGPIPE disposition: util.c ignores it
+		/* Restore the default SIGPIPE disposition: util.c ignores it
 		 * process-wide and an ignored disposition survives execv(),
 		 * unlike a normal shell, breaking pipelines that rely on
 		 * SIGPIPE to stop a writer (e.g. `yes | head`) */
@@ -774,7 +774,7 @@ static int await_execute(lua_State *restrict L)
 	ev_idle_start(r->loop, &ud->w_idle);
 
 	pin_context(L, ud);
-	/* lua stack: command ud */
+	/* Lua stack: command ud */
 	ASSERT(lua_gettop(L) == 2);
 	AWAIT_YIELD(L, await_execute_k);
 }

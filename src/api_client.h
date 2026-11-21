@@ -48,7 +48,6 @@ bool api_client_rpcall(
 	const struct api_client_cb *restrict cb,
 	const struct api_client_opts *restrict opts);
 
-void api_client_cancel(
-	struct ev_loop *restrict loop, struct api_client_ctx *restrict ctx);
+void api_client_cancel(struct api_client_ctx *restrict ctx);
 
 #endif /* API_CLIENT_H */

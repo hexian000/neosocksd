@@ -40,6 +40,76 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Only the request-reader construction window is faulted; stream allocation,
+ * body and context frees remain observable through response teardown. */
+static struct reader_fault_state {
+	bool active;
+	bool constructing;
+	size_t fail_at;
+	size_t calls;
+	size_t allocated;
+	size_t freed;
+	void *streams[2];
+	const void *body;
+	void *context;
+	size_t body_freed;
+	size_t context_freed;
+} reader_fault;
+
+void *__real_malloc(size_t size);
+void __real_free(void *ptr);
+
+void *__wrap_malloc(const size_t size)
+{
+	if (reader_fault.constructing &&
+	    ++reader_fault.calls == reader_fault.fail_at) {
+		return NULL;
+	}
+	void *ptr = __real_malloc(size);
+	if (reader_fault.constructing && ptr != NULL) {
+		T_CHECK(reader_fault.allocated <
+			ARRAY_SIZE(reader_fault.streams));
+		reader_fault.streams[reader_fault.allocated++] = ptr;
+	}
+	return ptr;
+}
+
+void __wrap_free(void *ptr)
+{
+	if (reader_fault.active && ptr != NULL) {
+		for (size_t i = 0; i < ARRAY_SIZE(reader_fault.streams); i++) {
+			if (reader_fault.streams[i] == ptr) {
+				reader_fault.streams[i] = NULL;
+				reader_fault.freed++;
+			}
+		}
+		if (reader_fault.body == ptr) {
+			reader_fault.body = NULL;
+			reader_fault.body_freed++;
+		}
+		if (reader_fault.context == ptr) {
+			reader_fault.context = NULL;
+			reader_fault.context_freed++;
+		}
+	}
+	__real_free(ptr);
+}
+
+struct io_stream *test_content_reader_vbuf(
+	const struct vbuffer *restrict cbuf,
+	const enum content_encodings encoding)
+{
+	if (!reader_fault.active) {
+		return content_reader_vbuf(cbuf, encoding);
+	}
+	T_CHECK(cbuf != NULL);
+	reader_fault.body = cbuf;
+	reader_fault.constructing = true;
+	struct io_stream *reader = content_reader_vbuf(cbuf, encoding);
+	reader_fault.constructing = false;
+	return reader;
+}
+
 static bool context_alloc_fail;
 
 void *test_context_malloc(const size_t size)
@@ -48,19 +118,22 @@ void *test_context_malloc(const size_t size)
 		context_alloc_fail = false;
 		return NULL;
 	}
-	return malloc(size);
+	void *ptr = malloc(size);
+	if (reader_fault.active) {
+		T_CHECK(reader_fault.context == NULL);
+		reader_fault.context = ptr;
+	}
+	return ptr;
 }
 
 /* -------------------------------------------------------------------------
- * virtual clock - fire the request timeout (an ev_timer inside a production ctx
- * the test cannot reach) deterministically, with no wall-clock wait. The
- * strong-symbol interposers return a test-advanced virtual time while enabled
- * and pass through to the real clock otherwise, so non-timeout cases are
- * unaffected.
+ * Virtual clocks drive request timeouts and sample CPU load without waiting.
+ * The process CPU clock advances independently of elapsed time.
  * ---------------------------------------------------------------------- */
 
 static bool g_vclock_on = false;
 static double g_vclock_sec = 0.0;
+static time_t g_vcpu_sec;
 
 enum { TEST_MAX_STEPS = 1024 };
 
@@ -82,6 +155,12 @@ static int real_clock(struct timespec *restrict ts)
 int clock_gettime(clockid_t clk, struct timespec *ts)
 {
 	if (g_vclock_on) {
+#ifdef CLOCK_PROCESS_CPUTIME_ID
+		if (clk == CLOCK_PROCESS_CPUTIME_ID) {
+			*ts = (struct timespec){ .tv_sec = g_vcpu_sec };
+			return 0;
+		}
+#endif
 		ts->tv_sec = (time_t)g_vclock_sec;
 		ts->tv_nsec = (long)((g_vclock_sec - (double)ts->tv_sec) * 1e9);
 		return 0;
@@ -127,25 +206,16 @@ static void vclock_advance(const double sec)
 static void vclock_stop(void)
 {
 	g_vclock_on = false;
+	g_vcpu_sec = 0;
 }
 
 /* -------------------------------------------------------------------------
  * mock - collaborator stubs (server, ruleset, resolver) and shared fixtures.
  * ---------------------------------------------------------------------- */
 
-static struct config test_conf = {
-	.timeout = 1.0,
-};
-
-/* Upper bounds on a wait; reaching one is a failure. Both stay below
- * test_conf.timeout so a satisfied wait means the response path acted, not that
- * the request timeout expired. */
-static const ev_tstamp TEST_WAIT_CLOSE_SEC = 0.128;
-static const ev_tstamp TEST_WAIT_RECV_SEC = 0.128;
-
-/* Bounds an ev_run(EVRUN_ONCE) sleep so a predicate over an fd the loop does
- * not watch is re-checked promptly. */
-static const ev_tstamp TEST_TICK_SEC = 0.002;
+/* Timeout cases arm the request timer explicitly. Ordinary socketpair
+ * exchanges are bounded by event-loop turns. */
+static struct config test_conf;
 
 static struct resolver_stats resolver_stub_stats = {
 	.num_query = 7,
@@ -215,7 +285,7 @@ static struct {
 	struct ruleset_vmstats vmstats_after;
 
 	struct ruleset_state *rpcstate;
-	/* the out-pointer ruleset_rpcall wrote *state through (== &ctx->rpcstate);
+	/* The out-pointer ruleset_rpcall wrote *state through (== &ctx->rpcstate);
 	 * production state_complete nulls it when the call completes, so the stub
 	 * retains it to do the same and stay faithful to the teardown paths */
 	struct ruleset_state **rpcstate_out;
@@ -362,7 +432,7 @@ static int ruleset_state_tag = 0;
 
 static void reset_ruleset_stub(void)
 {
-	/* clear a virtual clock a prior timeout case may have left enabled on a
+	/* Clear a virtual clock a prior timeout case may have left enabled on a
 	 * T_EXPECT failure path */
 	vclock_stop();
 	RS.invoke_ok = true;
@@ -439,7 +509,7 @@ static void finish_rpcall(struct ev_loop *loop)
 		return;
 	}
 	set_rpcall_result(RS.pending_rpcall);
-	/* production state_complete() nulls *selfptr (== ctx->rpcstate) when the
+	/* Production state_complete() nulls *selfptr (== ctx->rpcstate) when the
 	 * call completes, before rpcall_cb is dispatched; mirror it so teardown
 	 * in the completed-but-undispatched window sees rpcstate == NULL */
 	if (RS.rpcstate_out != NULL) {
@@ -542,14 +612,14 @@ bool ruleset_rpcall(
 	*state = RS.rpcstate;
 	RS.rpcstate_out = state;
 	if (RS.rpcall_auto_finish && RS.loop != NULL) {
-		/* completes immediately: set the result and null *state before
+		/* Completes immediately: set the result and null *state before
 		 * firing w_finish, as rpcall_finish()/state_complete() would */
 		set_rpcall_result(callback);
 		*RS.rpcstate_out = NULL;
 		ev_feed_event(RS.loop, &callback->w_finish, EV_CUSTOM);
 		return true;
 	}
-	/* pending: leave callback->rpcall.result untouched until finish_rpcall */
+	/* Pending: leave callback->rpcall.result untouched until finish_rpcall */
 	RS.pending_rpcall = callback;
 	return true;
 }
@@ -582,7 +652,7 @@ const char *ruleset_stats(
 	RS.stats_dt = dt;
 	stub_arg_record(&RS.stats_query, query);
 	if (!RS.stats_ok) {
-		/* like the real one, a failure leaves *len unset: the error text
+		/* Like the real one, a failure leaves *len unset: the error text
 		 * and its length come from ruleset_geterror() */
 		return NULL;
 	}
@@ -618,19 +688,6 @@ const char *ruleset_healthy(struct ruleset *restrict r, size_t *len)
 	return RS.healthy_str;
 }
 #endif /* WITH_RULESET */
-
-struct test_watchdog {
-	bool fired;
-};
-
-static void
-test_watchdog_cb(struct ev_loop *loop, struct ev_timer *w, const int revents)
-{
-	struct test_watchdog *const watchdog = w->data;
-	(void)revents;
-	watchdog->fired = true;
-	ev_break(loop, EVBREAK_ONE);
-}
 
 static bool parse_content_length(
 	const unsigned char *restrict rsp, const size_t n,
@@ -676,15 +733,15 @@ static bool find_body_offset(
 
 /* Require exact HTTP framing and a clean decoder EOF, including the trailer. */
 static size_t decode_response_body(
-	const unsigned char *rsp, const size_t len, unsigned char *body,
+	const unsigned char *rsp, const size_t len,
+	const enum content_encodings encoding, unsigned char *body,
 	const size_t cap)
 {
 	size_t offset = 0, clen = 0;
 	T_CHECK(find_body_offset(rsp, len, &offset));
 	T_CHECK(parse_content_length(rsp, offset, &clen));
 	T_CHECK(clen == len - offset);
-	struct io_stream *reader =
-		content_reader(rsp + offset, clen, CENCODING_DEFLATE);
+	struct io_stream *reader = content_reader(rsp + offset, clen, encoding);
 	T_CHECK(reader != NULL);
 	size_t n = cap;
 	const int err = io_stream_read(reader, body, &n);
@@ -699,148 +756,93 @@ static size_t decode_response_body(
 	return n;
 }
 
-/* Receive a complete HTTP response: the header block plus its declared
- * Content-Length body (api_server always frames responses with Content-Length).
- * Real-time waits block on events and the watchdog. Under a frozen clock,
- * nonblocking rounds have an independent progress bound; completion still
- * follows the message framing rather than a quiet interval. */
-static ssize_t recv_all_with_timeout(
+/* The peer and its handler run in this thread. Drive ready watchers until
+ * the Content-Length body arrives or the peer ends a close-delimited reply.
+ * A missing response returns zero. An incomplete response returns -1. */
+static ssize_t recv_response(
 	struct ev_loop *loop, const int fd, unsigned char *restrict buf,
-	const size_t cap, const ev_tstamp timeout_sec)
+	const size_t cap)
 {
-	struct test_watchdog watchdog = { 0 };
-	struct ev_timer w_timeout;
 	size_t off = 0;
-	size_t need = 0; /* total bytes for a complete message, once known */
-	bool need_known = false;
-	unsigned int steps = 0;
-
-	ev_timer_init(&w_timeout, test_watchdog_cb, timeout_sec, 0.0);
-	w_timeout.data = &watchdog;
-	ev_timer_start(loop, &w_timeout);
-	while (!watchdog.fired && off < cap &&
-	       (!g_vclock_on || steps++ < TEST_MAX_STEPS)) {
-		const ssize_t n = recv(fd, buf + off, cap - off, MSG_DONTWAIT);
+	size_t body_off = 0, clen = 0;
+	bool have_length = false;
+	for (unsigned int steps = 0; steps < TEST_MAX_STEPS; steps++) {
+		/* A close-delimited reply can exactly fill the buffer. Peek for
+		 * EOF without consuming the first byte that would overflow it. */
+		unsigned char extra;
+		const ssize_t n =
+			off == cap ?
+				recv(fd, &extra, 1, MSG_PEEK | MSG_DONTWAIT) :
+				recv(fd, buf + off, cap - off, MSG_DONTWAIT);
 		if (n < 0) {
 			if (errno == EINTR) {
 				continue;
 			}
 			if (errno == EAGAIN || errno == EWOULDBLOCK) {
-				ev_run(loop,
-				       g_vclock_on ? EVRUN_NOWAIT : EVRUN_ONCE);
+				ev_run(loop, EVRUN_NOWAIT);
 				continue;
 			}
-			ev_timer_stop(loop, &w_timeout);
 			return -1;
 		}
 		if (n == 0) {
-			break; /* EOF */
+			if (off == 0 || (body_off != 0 && !have_length)) {
+				return (ssize_t)off;
+			}
+			return -1;
+		}
+		if (off == cap) {
+			return -1;
 		}
 		off += (size_t)n;
-		if (!need_known) {
-			size_t body_off, clen;
-			if (find_body_offset(buf, off, &body_off) &&
-			    parse_content_length(buf, body_off, &clen)) {
-				need = body_off + clen;
-				need_known = true;
-			}
+		if (body_off == 0 && find_body_offset(buf, off, &body_off)) {
+			have_length =
+				parse_content_length(buf, body_off, &clen);
 		}
-		if (need_known && off >= need) {
-			break;
+		if (have_length && off - body_off >= clen) {
+			return (ssize_t)off;
 		}
 	}
-	ev_timer_stop(loop, &w_timeout);
-	return (ssize_t)off;
+	return off == 0 ? 0 : -1;
 }
 
-static void
-test_tick_cb(struct ev_loop *loop, struct ev_timer *w, const int revents)
+static bool
+test_wait_until(struct ev_loop *loop, bool (*predicate)(void *), void *data)
 {
-	/* No-op: this timer exists only to bound ev_run(EVRUN_ONCE) sleeps. */
-	(void)loop;
-	(void)w;
-	(void)revents;
-}
-
-/* A polling wakeup must not suppress default-priority idle completion. */
-static void test_tick_start(struct ev_loop *loop, ev_timer *w)
-{
-	ev_timer_init(w, test_tick_cb, TEST_TICK_SEC, TEST_TICK_SEC);
-	ev_set_priority(w, EV_MINPRI);
-	ev_timer_start(loop, w);
-}
-
-static bool test_wait_until(
-	struct ev_loop *loop, bool (*predicate)(void *), void *data,
-	const ev_tstamp timeout_sec)
-{
-	struct test_watchdog watchdog = { 0 };
-	struct ev_timer w_timeout, w_tick;
-	unsigned int steps = 0;
-
-	ev_timer_init(&w_timeout, test_watchdog_cb, timeout_sec, 0.0);
-	w_timeout.data = &watchdog;
-	ev_timer_start(loop, &w_timeout);
-	test_tick_start(loop, &w_tick);
-	while (!watchdog.fired && !predicate(data) &&
-	       (!g_vclock_on || steps++ < TEST_MAX_STEPS)) {
-		ev_run(loop, g_vclock_on ? EVRUN_NOWAIT : EVRUN_ONCE);
+	for (unsigned int steps = 0; steps < TEST_MAX_STEPS; steps++) {
+		if (predicate(data)) {
+			return true;
+		}
+		ev_run(loop, EVRUN_NOWAIT);
 	}
-	ev_timer_stop(loop, &w_tick);
-	ev_timer_stop(loop, &w_timeout);
 	return predicate(data);
-}
-
-struct idle_progress {
-	ev_timer tick;
-	bool called;
-};
-
-static void
-idle_progress_prepare(struct ev_loop *loop, ev_prepare *w, const int revents)
-{
-	(void)revents;
-	struct idle_progress *const progress = w->data;
-	/* Keep the polling tick overdue on every iteration, without waiting. */
-	ev_timer_stop(loop, &progress->tick);
-	ev_timer_set(&progress->tick, -1.0, TEST_TICK_SEC);
-	ev_timer_start(loop, &progress->tick);
 }
 
 static void
 idle_progress_cb(struct ev_loop *loop, ev_idle *w, const int revents)
 {
 	(void)revents;
-	struct idle_progress *const progress = w->data;
-	progress->called = true;
+	bool *called = w->data;
+	*called = true;
 	ev_idle_stop(loop, w);
 }
 
 static bool idle_progress_done(void *data)
 {
-	const struct idle_progress *const progress = data;
-	return progress->called;
+	return *(const bool *)data;
 }
 
-T_DECLARE_CASE(wait_tick_allows_idle_progress)
+T_DECLARE_CASE(wait_allows_idle_progress)
 {
 	struct ev_loop *loop = ev_loop_new(0);
-	struct idle_progress progress = { 0 };
-	ev_prepare prepare;
+	bool called = false;
 	ev_idle idle;
 	T_CHECK(loop != NULL);
-	ev_prepare_init(&prepare, idle_progress_prepare);
-	prepare.data = &progress;
 	ev_idle_init(&idle, idle_progress_cb);
-	idle.data = &progress;
-	test_tick_start(loop, &progress.tick);
-	ev_prepare_start(loop, &prepare);
+	idle.data = &called;
 	ev_idle_start(loop, &idle);
 	const bool observed =
-		test_wait_until(loop, idle_progress_done, &progress, 1.0);
+		test_wait_until(loop, idle_progress_done, &called);
 	ev_idle_stop(loop, &idle);
-	ev_prepare_stop(loop, &prepare);
-	ev_timer_stop(loop, &progress.tick);
 	ev_loop_destroy(loop);
 	T_EXPECT(observed);
 }
@@ -893,6 +895,7 @@ static void fixture_finish(struct api_fixture *fixture)
 static void fixture_cleanup(void *data)
 {
 	context_alloc_fail = false;
+	reader_fault = (struct reader_fault_state){ 0 };
 	struct api_fixture *fixture = data;
 	fixture_close_peer(fixture);
 	if (fixture->loop != NULL) {
@@ -1094,7 +1097,9 @@ static bool parse_metric_value(
 static bool assert_status(
 	const unsigned char *restrict rsp, const size_t n, const char *code)
 {
-	return find_bytes(rsp, n, code);
+	return n >= 13 && strlen(code) == 5 && memcmp(rsp, "HTTP/1.", 7) == 0 &&
+	       (rsp[7] == '0' || rsp[7] == '1') &&
+	       memcmp(rsp + 8, code, 5) == 0;
 }
 
 /* -------------------------------------------------------------------------
@@ -1104,6 +1109,32 @@ static bool assert_status(
 /* -------------------------------------------------------------------------
  * regression - REST/RPC endpoints, keepalive and error responses.
  * ---------------------------------------------------------------------- */
+
+T_DECLARE_CASE(status_assertion_uses_leading_status_field)
+{
+	static const struct {
+		const char *response;
+		bool matches;
+	} cases[] = {
+		{ "HTTP/1.1 500 Error\r\n\r\n", true },
+		{ "HTTP/1.0 500 Error\r\n\r\n", true },
+		{ "HTTP/1.1 200 OK\r\nX-Status: 500 \r\n\r\n", false },
+		{ "HTTP/1.1 200 OK\r\n\r\n 500 ", false },
+		{ "HTTP/1.1 200 OK 500 \r\n\r\n", false },
+		{ "junk HTTP/1.1 500 Error\r\n\r\n", false },
+		{ "HTTP/1.1 5000 Error\r\n\r\n", false },
+		{ "HTTP/1.1 500Error\r\n\r\n", false },
+		{ "HTTP/1.x 500 Error\r\n\r\n", false },
+		{ "HTTP/1.1 500", false },
+	};
+	for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+		T_EXPECT_EQ(
+			assert_status(
+				(const unsigned char *)cases[i].response,
+				strlen(cases[i].response), " 500 "),
+			cases[i].matches);
+	}
+}
 
 /* Host validation must finish before endpoint dispatch or body handling. */
 T_DECLARE_CASE(host_validation_before_api_dispatch)
@@ -1141,8 +1172,8 @@ T_DECLARE_CASE(host_validation_before_api_dispatch)
 			cases[i].version, cases[i].headers);
 		T_CHECK(n > 0 && (size_t)n < sizeof(req));
 		T_CHECK(send_request(peer_fd, req));
-		const ssize_t received = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t received =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		const bool ok =
 			received > 0 &&
 			assert_status(rsp, (size_t)received, cases[i].status);
@@ -1158,6 +1189,7 @@ T_DECLARE_CASE(host_validation_before_api_dispatch)
 T_DECLARE_CASE(healthy_keepalive_reuse_connection)
 {
 	struct api_fixture *fixture = fixture_new(_t_);
+	vclock_freeze_now();
 	struct ev_loop *loop = fixture_start(fixture);
 	struct server *api = &fixture->server;
 	int peer_fd = -1;
@@ -1170,19 +1202,21 @@ T_DECLARE_CASE(healthy_keepalive_reuse_connection)
 	T_CHECK(send_request(
 		peer_fd, "GET /healthy HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT(find_bytes(
 			rsp, (size_t)n, "Connection: keep-alive\r\n"));
 	}
 
+	/* Simulate a descheduled peer between keep-alive requests. */
+	vclock_advance(2.0);
 	T_CHECK(send_request(
 		peer_fd, "GET /healthy HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 	}
@@ -1191,17 +1225,15 @@ T_DECLARE_CASE(healthy_keepalive_reuse_connection)
 }
 
 /* Collect responses until `want` status lines have arrived or the reads stop
- * producing; returns how many were seen. Bounded by `want` reads, each with its
- * own timeout, so a missing response fails the assertion instead of hanging. */
+ * producing. Each read drives at most TEST_MAX_STEPS loop turns. */
 static size_t recv_responses(
 	struct ev_loop *loop, const int peer_fd, unsigned char *restrict buf,
 	const size_t cap, const size_t want)
 {
 	size_t total = 0;
 	for (size_t i = 0; i < want; i++) {
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, buf + total, cap - total,
-			TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, buf + total, cap - total);
 		if (n <= 0) {
 			break;
 		}
@@ -1267,8 +1299,8 @@ T_DECLARE_CASE(api_fixture_intentional_failure)
 		T_CHECK(send_request(
 			peer_fd,
 			"GET /healthy HTTP/1.1\r\nHost: test\r\n\r\n"));
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 	}
@@ -1279,9 +1311,7 @@ T_DECLARE_CASE(api_fixture_intentional_failure)
 			"POST /ruleset/rpcall HTTP/1.1\r\nHost: test\r\n"
 			"Content-Length: 1\r\nContent-Type: " MIME_RPCALL
 			"\r\n\r\nx"));
-		T_CHECK(test_wait_until(
-			loop, ruleset_rpcall_pending, NULL,
-			TEST_WAIT_RECV_SEC));
+		T_CHECK(test_wait_until(loop, ruleset_rpcall_pending, NULL));
 		if (failure_probe.stage == 3) {
 			finish_rpcall(loop);
 		}
@@ -1372,8 +1402,8 @@ T_DECLARE_CASE(healthy_request_body_is_not_echoed)
 			 "Content-Length: 19\r\n\r\n"
 			 "HTTP/1.1 500 PWNED\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		size_t body_off = 0;
@@ -1382,12 +1412,12 @@ T_DECLARE_CASE(healthy_request_body_is_not_echoed)
 		T_EXPECT_EQ((size_t)n, body_off);
 	}
 
-	/* the stream is still in sync: the next read starts at a status line */
+	/* The stream is still in sync: the next read starts at a status line */
 	T_CHECK(send_request(
 		peer_fd, "GET /healthy HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT_EQ(
 			find_bytes_offset(rsp, (size_t)n, "HTTP/1.1 200"),
@@ -1440,8 +1470,8 @@ T_DECLARE_CASE(healthy_connection_close_header)
 		peer_fd, "GET /healthy HTTP/1.1\r\nHost: test\r\n"
 			 "Connection: close\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT(find_bytes(rsp, (size_t)n, "Connection: close\r\n"));
@@ -1449,9 +1479,7 @@ T_DECLARE_CASE(healthy_connection_close_header)
 
 	{
 		struct fd_closed_ctx closed = { .fd = peer_fd };
-		T_EXPECT(test_wait_until(
-			loop, fd_closed_predicate, &closed,
-			TEST_WAIT_CLOSE_SEC));
+		T_EXPECT(test_wait_until(loop, fd_closed_predicate, &closed));
 	}
 
 	fixture_finish(fixture);
@@ -1472,8 +1500,8 @@ T_DECLARE_CASE(api_stats_do_not_pollute_proxy_stats_in_unified_server)
 	T_CHECK(send_request(
 		peer_fd, "GET /healthy HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 	}
@@ -1486,31 +1514,47 @@ T_DECLARE_CASE(api_stats_do_not_pollute_proxy_stats_in_unified_server)
 	fixture_finish(fixture);
 }
 
-T_DECLARE_CASE(metrics_unsupported_accept_encoding_and_te_returns_200)
+T_DECLARE_CASE(metrics_negotiates_response_encoding)
 {
 	struct api_fixture *fixture = fixture_new(_t_);
+	vclock_freeze_now();
 	struct ev_loop *loop = fixture_start(fixture);
 	struct server *s = &fixture->server;
 	int peer_fd = -1;
 	unsigned char rsp[8192];
+	static const struct {
+		const char *request;
+		enum content_encodings encoding;
+	} cases[] = {
+		{ "GET /metrics HTTP/1.1\r\nHost: test\r\n"
+		  "Accept-Encoding: gzip\r\nTE: trailers\r\n\r\n",
+		  CENCODING_NONE },
+		{ "GET /metrics HTTP/1.1\r\nHost: test\r\n"
+		  "Accept-Encoding: deflate\r\n\r\n",
+		  CENCODING_DEFLATE },
+	};
 
-	T_CHECK(loop != NULL);
 	init_server(s, loop);
 	start_api(fixture, &peer_fd);
-
-	/* Prometheus sends Accept-Encoding: gzip and TE: trailers — both
-	 * are valid headers whose values the server simply does not support.
-	 * The API endpoint must respond 200, not 400. */
-	T_CHECK(send_request(
-		peer_fd, "GET /metrics HTTP/1.1\r\nHost: test\r\n"
-			 "Accept-Encoding: gzip\r\n"
-			 "TE: trailers\r\n"
-			 "\r\n"));
-	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+	for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+		T_CHECK(send_request(peer_fd, cases[i].request));
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
+		size_t off = 0;
+		T_EXPECT(find_body_offset(rsp, (size_t)n, &off));
+		if (cases[i].encoding == CENCODING_NONE) {
+			T_EXPECT(!find_bytes(rsp, off, "Content-Encoding:"));
+		} else {
+			T_EXPECT(find_bytes(
+				rsp, off, "Content-Encoding: deflate\r\n"));
+		}
+		unsigned char body[8192];
+		const size_t len = decode_response_body(
+			rsp, (size_t)n, cases[i].encoding, body, sizeof(body));
+		T_EXPECT(find_bytes(
+			body, len, "\nneosocksd_requests_total 13\n"));
 	}
 
 	fixture_finish(fixture);
@@ -1531,8 +1575,8 @@ T_DECLARE_CASE(metrics_keep_proxy_and_api_request_totals_separate)
 	T_CHECK(send_request(
 		peer_fd, "GET /healthy HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 	}
@@ -1540,8 +1584,8 @@ T_DECLARE_CASE(metrics_keep_proxy_and_api_request_totals_separate)
 	T_CHECK(send_request(
 		peer_fd, "GET /metrics HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT(find_bytes(
@@ -1558,7 +1602,7 @@ T_DECLARE_CASE(metrics_keep_proxy_and_api_request_totals_separate)
 			rsp, (size_t)n,
 			"# HELP neosocksd_protocol_bytes_total Bytes exchanged during proxy setup and API HTTP messages, by direction and module; may include relayed payload.\n"));
 #if WITH_RULESET
-		/* every protocol_bytes_total sample stays in one contiguous
+		/* Every protocol_bytes_total sample stays in one contiguous
 		 * group: the api_client rows must precede the following
 		 * api_client_requests_total family (Prometheus text-format rule) */
 		const size_t off_api_client_bytes = find_bytes_offset(
@@ -1596,8 +1640,8 @@ T_DECLARE_CASE(metrics_appends_ruleset_metrics_when_defined)
 	T_CHECK(send_request(
 		peer_fd, "GET /metrics HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 #if WITH_RULESET
@@ -1621,31 +1665,39 @@ T_DECLARE_CASE(metrics_float_sample_keeps_full_precision)
 	struct server *s = &fixture->server;
 	int peer_fd = -1;
 	unsigned char rsp[8192];
-	/* about 39 years, far enough out that 6 significant digits quantize it
-	 * to a multiple of 10 ks */
-	static const int_least64_t uptime_ns = 1234567890123456789;
+	/* Exercise zero, exponent notation, fractional seconds requiring all
+	 * round-trip digits, and a large uptime with fractional seconds. */
+	static const int_least64_t uptimes_ns[] = {
+		0,
+		1,
+		123456789,
+		1000000001,
+		123456789012345678,
+		1234567890123456789,
+	};
 
 	T_CHECK(loop != NULL);
 	init_server(s, loop);
-	s->stats.started = (int_least64_t)clock_monotonic_ns() - uptime_ns;
+	vclock_freeze_now();
 	start_api(fixture, &peer_fd);
 
-	T_CHECK(send_request(
-		peer_fd, "GET /metrics HTTP/1.1\r\nHost: test\r\n\r\n"));
-	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+	for (size_t i = 0; i < ARRAY_SIZE(uptimes_ns); i++) {
+		s->stats.started =
+			(int_least64_t)clock_monotonic_ns() - uptimes_ns[i];
+		const double expect = (double)uptimes_ns[i] * 1e-9;
+		T_CHECK(send_request(
+			peer_fd,
+			"GET /metrics HTTP/1.1\r\nHost: test\r\n\r\n"));
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
-		const double expect =
-			(double)((int_least64_t)clock_monotonic_ns() -
-				 s->stats.started) *
-			1e-9;
 		double uptime = 0.0;
 		T_CHECK(parse_metric_value(
 			rsp, (size_t)n, "\nneosocksd_uptime_seconds ",
 			&uptime));
-		T_EXPECT(fabs(uptime - expect) < 1.0);
+		T_LOGF("uptime: %.17g, expected: %.17g", uptime, expect);
+		T_EXPECT(uptime == expect);
 	}
 
 	fixture_finish(fixture);
@@ -1686,7 +1738,7 @@ T_DECLARE_CASE(metrics_float_sample_ignores_lc_numeric)
 	int peer_fd = -1;
 	unsigned char rsp[8192];
 	char value[64];
-	/* far enough out that the shortest round-trip form carries fractional
+	/* Far enough out that the shortest round-trip form carries fractional
 	 * digits, so the sample really contains a decimal separator */
 	static const int_least64_t uptime_ns = 1234567890123456789;
 
@@ -1706,13 +1758,12 @@ T_DECLARE_CASE(metrics_float_sample_ignores_lc_numeric)
 
 	T_CHECK(send_request(
 		peer_fd, "GET /metrics HTTP/1.1\r\nHost: test\r\n\r\n"));
-	const ssize_t n = recv_all_with_timeout(
-		loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+	const ssize_t n = recv_response(loop, peer_fd, rsp, sizeof(rsp));
 	const bool ok =
 		n > 0 && read_metric_text(
 				 rsp, (size_t)n, "\nneosocksd_uptime_seconds ",
 				 value, sizeof(value));
-	/* restore before the first assertion: a failing one aborts the case */
+	/* Restore before the first assertion: a failing one aborts the case */
 	(void)setlocale(LC_NUMERIC, "C");
 
 	T_EXPECT(ok);
@@ -1740,8 +1791,8 @@ T_DECLARE_CASE(stats_get_ok_with_nocache)
 	T_CHECK(send_request(
 		peer_fd, "GET /stats HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT(find_bytes(
@@ -1770,8 +1821,8 @@ T_DECLARE_CASE(stats_output_format_has_no_raw_specifiers)
 	T_CHECK(send_request(
 		peer_fd, "GET /stats HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT(find_bytes(rsp, (size_t)n, "Server Time         : "));
@@ -1794,6 +1845,51 @@ T_DECLARE_CASE(stats_output_format_has_no_raw_specifiers)
 	fixture_finish(fixture);
 }
 
+T_DECLARE_CASE(stats_cpu_load_samples)
+{
+	struct api_fixture *fixture = fixture_new(_t_);
+	vclock_freeze_now();
+	/* Keep this case's final rate window behind subsequent real time. */
+	vclock_advance(-8);
+	struct ev_loop *loop = fixture_start(fixture);
+	init_server(&fixture->server, loop);
+	int peer_fd = -1;
+	start_api(fixture, &peer_fd);
+
+	struct timespec ts;
+	const bool have_cpu = clock_process(&ts);
+	static const struct {
+		time_t cpu;
+		const char *load;
+	} samples[] = {
+		{ 1, NULL }, /* Establish the stateful request timestamp. */
+		{ 1, NULL }, /* Establish both clock baselines. */
+		{ 1, "0.000%" }, { 2, "50.000%" }, { 1, "(unknown)" },
+	};
+	for (size_t i = 0; i < ARRAY_SIZE(samples); i++) {
+		g_vcpu_sec = samples[i].cpu;
+		T_CHECK(send_request(
+			peer_fd, "POST /stats HTTP/1.1\r\nHost: test\r\n"
+				 "Content-Length: 0\r\n\r\n"));
+		unsigned char rsp[8192];
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
+		T_EXPECT(n > 0);
+		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
+		if (samples[i].load != NULL) {
+			char expected[64];
+			(void)snprintf(
+				expected, sizeof(expected),
+				"Server Load         : %s (last ",
+				have_cpu ? samples[i].load : "(unknown)");
+			T_EXPECT(find_bytes(rsp, (size_t)n, expected));
+		}
+		vclock_advance(2);
+		ev_now_update(loop);
+	}
+	fixture_finish(fixture);
+}
+
 T_DECLARE_CASE(stats_post_ok_without_nocache)
 {
 	struct api_fixture *fixture = fixture_new(_t_);
@@ -1810,8 +1906,8 @@ T_DECLARE_CASE(stats_post_ok_without_nocache)
 		peer_fd,
 		"POST /stats HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT(!find_bytes(
@@ -1839,19 +1935,19 @@ T_DECLARE_CASE(stats_post_without_server_advances_rate_baselines)
 	init_server(api, loop);
 	start_api(fixture, &peer_fd);
 
-	/* the window statics outlive each case, so this request only takes this
+	/* The window statics outlive each case, so this request only takes this
 	 * case's own baselines */
 	T_CHECK(send_request(
 		peer_fd, "POST /stats?nobanner=1 HTTP/1.1\r\nHost: test\r\n"
 			 "Content-Length: 0\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 	}
 
-	/* traffic that belongs to the window the next request closes */
+	/* Traffic that belongs to the window the next request closes */
 	api->listeners[0].stats.num_accept += 100;
 	api->listeners[0].stats.num_serve += 100;
 	T_CHECK(send_request(
@@ -1859,20 +1955,20 @@ T_DECLARE_CASE(stats_post_without_server_advances_rate_baselines)
 		"POST /stats?nobanner=1&server=0 HTTP/1.1\r\nHost: test\r\n"
 		"Content-Length: 0\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT(!find_bytes(rsp, (size_t)n, "Accept Rate"));
 	}
 
-	/* no counter moved since, so every rate over this window is zero */
+	/* No counter moved since, so every rate over this window is zero */
 	T_CHECK(send_request(
 		peer_fd, "POST /stats?nobanner=1 HTTP/1.1\r\nHost: test\r\n"
 			 "Content-Length: 0\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT(find_bytes(
@@ -1901,8 +1997,8 @@ T_DECLARE_CASE(stats_bad_method_405)
 	T_CHECK(send_request(
 		peer_fd, "PUT /stats HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 405 "));
 		/* RFC 9110 §10.2.1: a 405 must carry Allow */
@@ -1928,8 +2024,8 @@ T_DECLARE_CASE(metrics_bad_method_405)
 	T_CHECK(send_request(
 		peer_fd, "PUT /metrics HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 405 "));
 		T_EXPECT(find_bytes(rsp, (size_t)n, "Allow: GET\r\n"));
@@ -1955,8 +2051,8 @@ T_DECLARE_CASE(healthy_bad_method_405)
 		peer_fd,
 		"POST /healthy HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 405 "));
 		T_EXPECT(find_bytes(rsp, (size_t)n, "Allow: GET\r\n"));
@@ -1981,8 +2077,8 @@ T_DECLARE_CASE(stats_trailing_path_404)
 	T_CHECK(send_request(
 		peer_fd, "GET /stats/extra HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 404 "));
 	}
@@ -2011,8 +2107,8 @@ T_DECLARE_CASE(chunked_request_rejected_501)
 		peer_fd, "GET /stats HTTP/1.1\r\nHost: test\r\n"
 			 "Transfer-Encoding: chunked\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 501 "));
 		T_EXPECT(find_bytes(rsp, (size_t)n, "Connection: close\r\n"));
@@ -2036,8 +2132,8 @@ T_DECLARE_CASE(stats_bad_query_400)
 	T_CHECK(send_request(
 		peer_fd, "GET /stats?% HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 400 "));
 	}
@@ -2068,9 +2164,8 @@ T_DECLARE_CASE(stats_key_only_query_options)
 		 * treated as false rather than dereferenced. */
 		T_CHECK(send_request(peer_fd, requests[i]));
 		{
-			const ssize_t n = recv_all_with_timeout(
-				loop, peer_fd, rsp, sizeof(rsp),
-				TEST_WAIT_RECV_SEC);
+			const ssize_t n =
+				recv_response(loop, peer_fd, rsp, sizeof(rsp));
 			T_EXPECT(n > 0);
 			T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 			/* nobanner stayed false, so the banner is still there */
@@ -2097,15 +2192,15 @@ T_DECLARE_CASE(stats_deflate_response_header)
 		peer_fd, "GET /stats HTTP/1.1\r\nHost: test\r\n"
 			 "Accept-Encoding: deflate\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_CHECK(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT(find_bytes(
 			rsp, (size_t)n, "Content-Encoding: deflate\r\n"));
 		unsigned char body[8192];
 		const size_t len = decode_response_body(
-			rsp, (size_t)n, body, sizeof(body));
+			rsp, (size_t)n, CENCODING_DEFLATE, body, sizeof(body));
 		T_EXPECT(find_bytes(body, len, "neosocksd "));
 		T_EXPECT(find_bytes(body, len, "Uptime              : "));
 		T_EXPECT(find_bytes(body, len, "Accept"));
@@ -2129,8 +2224,8 @@ T_DECLARE_CASE(not_found_404)
 	T_CHECK(send_request(
 		peer_fd, "GET /notfound HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 404 "));
 	}
@@ -2155,8 +2250,8 @@ T_DECLARE_CASE(malformed_url_400)
 	T_CHECK(send_request(
 		peer_fd, "GET http://%zz/ HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 400 "));
 	}
@@ -2205,8 +2300,8 @@ T_DECLARE_CASE(stats_connect_latency_shows_percentiles)
 		start_api(fixture, &peer_fd);
 		T_CHECK(send_request(
 			peer_fd, "GET /stats HTTP/1.1\r\nHost: test\r\n\r\n"));
-		ssize_t received = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		ssize_t received =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_CHECK(received > 0);
 		T_EXPECT(assert_status(rsp, (size_t)received, " 200 "));
 		const bool stats_match =
@@ -2214,8 +2309,7 @@ T_DECLARE_CASE(stats_connect_latency_shows_percentiles)
 		T_CHECK(send_request(
 			peer_fd,
 			"GET /metrics HTTP/1.1\r\nHost: test\r\n\r\n"));
-		received = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		received = recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_CHECK(received > 0);
 		T_EXPECT(assert_status(rsp, (size_t)received, " 200 "));
 		static const char *const names[] = {
@@ -2271,8 +2365,8 @@ T_DECLARE_CASE(head_errors_have_no_wire_payload)
 		init_server(api, loop);
 		start_api(fixture, &peer_fd);
 		T_CHECK(send_request(peer_fd, cases[i].request));
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_CHECK(n > 0);
 		size_t body_offset = 0, content_length = 0;
 		T_EXPECT(assert_status(rsp, (size_t)n, cases[i].status));
@@ -2308,8 +2402,8 @@ T_DECLARE_CASE(stats_nobanner_option_suppresses_banner)
 		peer_fd,
 		"GET /stats?nobanner=1 HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT(find_bytes(rsp, (size_t)n, "Server Time"));
@@ -2344,8 +2438,7 @@ T_DECLARE_CASE(stats_ruleset_event_percentile_values)
 	T_CHECK(send_request(
 		peer_fd,
 		"GET /stats?runtime=1 HTTP/1.1\r\nHost: test\r\n\r\n"));
-	const ssize_t n = recv_all_with_timeout(
-		loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+	const ssize_t n = recv_response(loop, peer_fd, rsp, sizeof(rsp));
 	T_CHECK(n > 0);
 	T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 	fixture_finish(fixture);
@@ -2376,16 +2469,16 @@ T_DECLARE_CASE(stats_post_with_ruleset_q)
 		peer_fd,
 		"POST /stats?q=a%20b HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT_EQ(RS.stats_call_count, (size_t)1);
-		/* the ruleset stats output must actually reach the body, not just
+		/* The ruleset stats output must actually reach the body, not just
 		 * be requested */
 		T_EXPECT(find_bytes(rsp, (size_t)n, "q stats"));
 	}
-	/* the filter reaches ruleset.stats percent-decoded */
+	/* The filter reaches ruleset.stats percent-decoded */
 	T_EXPECT(RS.stats_query.present);
 	T_EXPECT_STREQ(RS.stats_query.str, "a b");
 
@@ -2409,32 +2502,27 @@ T_DECLARE_CASE(stats_post_ruleset_dt_is_rate_window)
 	api->ruleset = (struct ruleset *)&ruleset_tag;
 	start_api(fixture, &peer_fd);
 
-	/* the window is measured on the virtual clock from here on; the advance
-	 * below stays short of test_conf.timeout, armed on real time before the
-	 * freeze, so the connection outlives it. The window statics outlive each
-	 * case, so the first request only opens this case's window. */
+	/* Measure the window on the virtual clock. The window statics outlive
+	 * each case, so the first request opens this case's window. */
 	vclock_freeze_now();
 	T_CHECK(send_request(
 		peer_fd,
 		"POST /stats HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT_EQ(RS.stats_call_count, (size_t)1);
 	}
 
 	vclock_advance(0.5);
-	/* re-read the clock, or the next wait's watchdog is armed against the
-	 * loop's cached pre-advance time and expires on its first run */
-	ev_now_update(loop);
 	T_CHECK(send_request(
 		peer_fd,
 		"POST /stats HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT_EQ(RS.stats_call_count, (size_t)2);
@@ -2471,8 +2559,8 @@ T_DECLARE_CASE(stats_post_ruleset_error_in_body)
 		"POST /stats?nobanner=1&server=0 HTTP/1.1\r\nHost: test\r\n"
 		"Content-Length: 0\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT_EQ(RS.stats_call_count, (size_t)1);
@@ -2506,8 +2594,8 @@ T_DECLARE_CASE(healthy_unhealthy_returns_503)
 	T_CHECK(send_request(
 		peer_fd, "GET /healthy HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 503 "));
 		T_EXPECT(find_bytes(rsp, (size_t)n, "db down"));
@@ -2536,8 +2624,8 @@ T_DECLARE_CASE(ruleset_disabled_returns_500)
 			 "Content-Length: 1\r\n\r\n"
 			 "x"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 500 "));
 		T_EXPECT(find_bytes(
@@ -2567,13 +2655,119 @@ T_DECLARE_CASE(ruleset_unknown_action_404)
 	T_CHECK(send_request(
 		peer_fd, "POST /ruleset/bogus HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 404 "));
 	}
 
 	fixture_finish(fixture);
+}
+
+struct reader_encoding {
+	const char *name;
+	enum content_encodings value;
+	size_t allocations;
+};
+
+T_DECLARE_SUBCASE(
+	check_request_reader_construction, struct api_fixture *fixture,
+	const char *action, const struct reader_encoding *encoding,
+	const size_t fail)
+{
+	struct ev_loop *loop = fixture_start(fixture);
+	struct server *api = &fixture->server;
+	int ruleset_tag = 0, peer_fd = -1;
+	reset_ruleset_stub();
+	RS.loop = loop;
+	RS.rpcall_auto_finish = true;
+	init_server(api, loop);
+	api->ruleset = (struct ruleset *)&ruleset_tag;
+	reader_fault.active = true;
+	reader_fault.fail_at = fail;
+	start_api(fixture, &peer_fd);
+
+	/* Build valid wire content before arming the constructor
+	 * window, so recovery also proves decoding still works. */
+	struct vbuffer *body = NULL;
+	struct io_stream *writer = content_writer(&body, 64, encoding->value);
+	T_CHECK(writer != NULL);
+	static const char code[] = "return 1";
+	size_t len = sizeof(code) - 1;
+	T_CHECK(io_stream_write(writer, code, &len) == 0);
+	T_CHECK(len == sizeof(code) - 1);
+	T_CHECK(io_stream_close(writer) == 0);
+	char header[512];
+	const int hn = snprintf(
+		header, sizeof(header),
+		"POST /ruleset/%s HTTP/1.1\r\nHost: test\r\n"
+		"Content-Type: " MIME_RPCALL "\r\n"
+		"%s%s%sContent-Length: %zu\r\n\r\n",
+		action, encoding->name[0] != '\0' ? "Content-Encoding: " : "",
+		encoding->name, encoding->name[0] != '\0' ? "\r\n" : "",
+		VBUF_LEN(body));
+	T_CHECK(hn > 0 && (size_t)hn < sizeof(header));
+	const int header_err = write_all(peer_fd, header, (size_t)hn);
+	const int body_err =
+		write_all(peer_fd, VBUF_DATA(body), VBUF_LEN(body));
+	VBUF_FREE(body);
+	T_CHECK(header_err == 0 && body_err == 0);
+	unsigned char rsp[4096];
+	const ssize_t n = recv_response(loop, peer_fd, rsp, sizeof(rsp));
+	T_CHECK(n > 0);
+	const char *status = fail == 0 ? "HTTP/1.1 200 " : "HTTP/1.1 500 ";
+	T_EXPECT(
+		(size_t)n >= strlen(status) &&
+		memcmp(rsp, status, strlen(status)) == 0);
+	T_EXPECT_EQ(
+		reader_fault.calls, fail != 0 ? fail : encoding->allocations);
+	T_EXPECT_EQ(
+		reader_fault.allocated,
+		fail != 0 ? fail - 1 : encoding->allocations);
+	T_EXPECT_EQ(reader_fault.freed, reader_fault.allocated);
+	T_EXPECT_EQ(reader_fault.body_freed, (size_t)1);
+	T_EXPECT_EQ(RS.body_call_count, fail == 0 ? (size_t)1 : (size_t)0);
+	T_EXPECT_EQ(RS.cancel_count, (size_t)0);
+	if (fail == 0) {
+		T_EXPECT_EQ(RS.body_error, 0);
+		T_EXPECT_EQ(RS.body_len, sizeof(code) - 1);
+		T_EXPECT(memcmp(RS.body, code, sizeof(code) - 1) == 0);
+	} else {
+		T_EXPECT(find_bytes(rsp, (size_t)n, "Connection: close\r\n"));
+		struct fd_closed_ctx closed = { .fd = peer_fd };
+		T_EXPECT(test_wait_until(loop, fd_closed_predicate, &closed));
+	}
+	fixture_finish(fixture);
+	T_EXPECT_EQ(reader_fault.context_freed, (size_t)1);
+	reader_fault = (struct reader_fault_state){ 0 };
+}
+
+T_DECLARE_CASE(ruleset_request_reader_construction_failures)
+{
+	struct api_fixture *fixture = fixture_new(_t_);
+	static const char *const actions[] = { "invoke", "update", "rpcall" };
+	static const struct reader_encoding encodings[] = {
+		{ "", CENCODING_NONE, 1 },
+		{ "deflate", CENCODING_DEFLATE, 2 },
+		{ "gzip", CENCODING_GZIP, 2 },
+	};
+	for (size_t a = 0; a < ARRAY_SIZE(actions); a++) {
+		for (size_t e = 0; e < ARRAY_SIZE(encodings); e++) {
+			for (size_t fail = 1; fail <= encodings[e].allocations;
+			     fail++) {
+				T_CALL_SUBCASE(
+					check_request_reader_construction,
+					fixture, actions[a], &encodings[e],
+					fail);
+				/* Every failed connection is followed by a fresh successful
+				 * request through the same handler and decoder. */
+				T_CALL_SUBCASE(
+					check_request_reader_construction,
+					fixture, actions[a], &encodings[e],
+					(size_t)0);
+			}
+		}
+	}
 }
 
 /* Each endpoint receives the decoded bytes before the API closes its reader. */
@@ -2644,9 +2838,8 @@ T_DECLARE_CASE(ruleset_request_body_integrity)
 			T_CHECK(write_all(
 					peer_fd, cases[i].wire,
 					cases[i].wire_len) == 0);
-			const ssize_t n = recv_all_with_timeout(
-				loop, peer_fd, rsp, sizeof(rsp),
-				TEST_WAIT_RECV_SEC);
+			const ssize_t n =
+				recv_response(loop, peer_fd, rsp, sizeof(rsp));
 			T_CHECK(n > 0);
 			T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 			T_EXPECT_EQ(RS.body_call_count, (size_t)1);
@@ -2681,8 +2874,8 @@ T_DECLARE_CASE(ruleset_invoke_ok_200)
 			 "Content-Length: 1\r\n\r\n"
 			 "x"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 	}
@@ -2712,8 +2905,8 @@ T_DECLARE_CASE(ruleset_invoke_empty_body_ok_200)
 		peer_fd, "POST /ruleset/invoke HTTP/1.1\r\nHost: test\r\n"
 			 "Content-Length: 0\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 	}
@@ -2775,8 +2968,8 @@ T_DECLARE_CASE(errmsg_content_length_matches_truncated_body)
 			 "Content-Length: 1\r\n\r\n"
 			 "x"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 500 "));
 
@@ -2786,7 +2979,7 @@ T_DECLARE_CASE(errmsg_content_length_matches_truncated_body)
 		T_CHECK(find_body_offset(rsp, (size_t)n, &body_off));
 		const size_t actual_body_len = (size_t)n - body_off;
 
-		/* confirm the message was actually too large to fit whole,
+		/* Confirm the message was actually too large to fit whole,
 		 * and that Content-Length always matches what was sent */
 		T_EXPECT(declared_len < sizeof(big_err) - 1);
 		T_EXPECT_EQ(actual_body_len, declared_len);
@@ -2816,8 +3009,8 @@ T_DECLARE_CASE(ruleset_invoke_length_required_411)
 		peer_fd,
 		"POST /ruleset/invoke HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 411 "));
 	}
@@ -2847,13 +3040,13 @@ T_DECLARE_CASE(ruleset_update_ok_contains_time_cost)
 		"Content-Length: 1\r\n\r\n"
 		"x"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT(find_bytes(rsp, (size_t)n, "Time Cost"));
 	}
-	/* each query value reaches its own parameter, percent-decoded */
+	/* Each query value reaches its own parameter, percent-decoded */
 	T_EXPECT_EQ(RS.update_call_count, (size_t)1);
 	T_EXPECT(RS.update_modname.present);
 	T_EXPECT_STREQ(RS.update_modname.str, "libruleset");
@@ -2888,8 +3081,8 @@ T_DECLARE_CASE(ruleset_update_fail_500)
 			 "Content-Length: 1\r\n\r\n"
 			 "x"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 500 "));
 		T_EXPECT(find_bytes(rsp, (size_t)n, "update failed"));
@@ -2924,8 +3117,8 @@ T_DECLARE_CASE(ruleset_update_bad_query_400)
 		"Content-Length: 1\r\n\r\n"
 		"x"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 400 "));
 	}
@@ -2957,8 +3150,8 @@ T_DECLARE_CASE(ruleset_update_empty_body_ok_200)
 		"POST /ruleset/update?module=libruleset&chunkname=%40x.lua HTTP/1.1\r\nHost: test\r\n"
 		"Content-Length: 0\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 	}
@@ -2984,8 +3177,7 @@ T_DECLARE_CASE(ruleset_removed_before_processing)
 	ev_run(loop, EVRUN_NOWAIT);
 	T_CHECK(api->stats.num_api_request == 1);
 	api->ruleset = NULL;
-	const ssize_t n = recv_all_with_timeout(
-		loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+	const ssize_t n = recv_response(loop, peer_fd, rsp, sizeof(rsp));
 	T_EXPECT(n > 0);
 	T_EXPECT(assert_status(rsp, (size_t)n, " 500 "));
 	T_EXPECT(find_bytes(
@@ -3026,8 +3218,8 @@ T_DECLARE_SUBCASE(check_gc_report, const bool extreme)
 	T_CHECK(send_request(
 		peer_fd, "POST /ruleset/gc HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT(find_bytes(rsp, (size_t)n, "Difference"));
@@ -3073,8 +3265,8 @@ T_DECLARE_CASE(ruleset_gc_fail_500)
 	T_CHECK(send_request(
 		peer_fd, "POST /ruleset/gc HTTP/1.1\r\nHost: test\r\n\r\n"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 500 "));
 		T_EXPECT(find_bytes(rsp, (size_t)n, "gc failed"));
@@ -3105,8 +3297,8 @@ T_DECLARE_CASE(ruleset_rpcall_bad_mime_400)
 			 "Content-Type: text/plain\r\n\r\n"
 			 "x"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 400 "));
 	}
@@ -3120,7 +3312,7 @@ T_DECLARE_CASE(ruleset_rpcall_bad_mime_400)
  * api_ctx_stop() must clear ctx->rpcreturn.rpcall.result itself, since
  * rpcall_cb() will now never run to free it.
  */
-static bool ruleset_cancelled_once(void *data)
+static bool ruleset_canceled_once(void *data)
 {
 	(void)data;
 	return RS.cancel_count >= 1;
@@ -3139,7 +3331,7 @@ T_DECLARE_CASE(ruleset_rpcall_pending_torn_down_by_timeout)
 	RS.loop = loop;
 	RS.rpcall_ok = true;
 	RS.rpcall_auto_finish = false;
-	/* the rpcall must reach the pending state on real time first, so the
+	/* The rpcall must reach the pending state on real time first, so the
 	 * request deadline is armed before the freeze below: keep it far out of
 	 * real elapsed reach, or slow setup fires the timer on its own and the
 	 * cancel this case asserts is no longer the one the advance caused */
@@ -3153,21 +3345,18 @@ T_DECLARE_CASE(ruleset_rpcall_pending_torn_down_by_timeout)
 			 "Content-Length: 1\r\n"
 			 "Content-Type: " MIME_RPCALL "\r\n\r\n"
 			 "x"));
-	T_CHECK(test_wait_until(
-		loop, ruleset_rpcall_pending, NULL, TEST_WAIT_RECV_SEC));
+	T_CHECK(test_wait_until(loop, ruleset_rpcall_pending, NULL));
 
 	/* Cross the request-timeout deadline on the virtual clock while the rpcall
 	 * is still pending; the next ev_run fires the timer and cancels it -- no
 	 * wall-clock wait. */
 	vclock_freeze_now();
 	vclock_advance(test_conf.timeout + 1.0);
-	T_EXPECT(test_wait_until(
-		loop, ruleset_cancelled_once, NULL, TEST_WAIT_RECV_SEC));
+	T_EXPECT(test_wait_until(loop, ruleset_canceled_once, NULL));
 	T_EXPECT_EQ(RS.cancel_count, (size_t)1);
 
 	fixture_finish(fixture);
 	vclock_stop();
-	test_conf.timeout = 1.0;
 }
 
 /*
@@ -3199,14 +3388,14 @@ T_DECLARE_CASE(ruleset_rpcall_sync_finish_ok_200)
 			 "Content-Type: " MIME_RPCALL "\r\n\r\n"
 			 "x"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT(find_bytes(
 			rsp, (size_t)n, "Content-Type: " MIME_RPCALL "\r\n"));
 	}
-	/* it finished inside the call: nothing was left pending or cancelled */
+	/* It finished inside the call: nothing was left pending or canceled */
 	T_EXPECT(RS.pending_rpcall == NULL);
 	T_EXPECT_EQ(RS.cancel_count, (size_t)0);
 
@@ -3245,7 +3434,7 @@ T_DECLARE_CASE(ruleset_rpcall_finished_torn_down_before_dispatch)
 	RS.loop = loop;
 	RS.rpcall_ok = true;
 	RS.rpcall_auto_finish = false;
-	/* both deadlines below must stay out of real elapsed reach until the
+	/* Both deadlines below must stay out of real elapsed reach until the
 	 * advance crosses them, or slow setup fires one on its own */
 	test_conf.timeout = 10.0;
 	init_server(api, loop);
@@ -3257,8 +3446,7 @@ T_DECLARE_CASE(ruleset_rpcall_finished_torn_down_before_dispatch)
 			 "Content-Length: 1\r\n"
 			 "Content-Type: " MIME_RPCALL "\r\n\r\n"
 			 "x"));
-	T_CHECK(test_wait_until(
-		loop, ruleset_rpcall_pending, NULL, TEST_WAIT_RECV_SEC));
+	T_CHECK(test_wait_until(loop, ruleset_rpcall_pending, NULL));
 
 	/* Open the window inside one dispatch batch: the earlier deadline runs
 	 * first, so the call completes before the request timeout tears the ctx
@@ -3273,7 +3461,7 @@ T_DECLARE_CASE(ruleset_rpcall_finished_torn_down_before_dispatch)
 	ev_run(loop, g_vclock_on ? EVRUN_NOWAIT : EVRUN_ONCE);
 	ev_timer_stop(loop, &w_finish_race);
 
-	/* the teardown saw a completed call: no cancel, and no response -- the
+	/* The teardown saw a completed call: no cancel, and no response -- the
 	 * ctx was destroyed before rpcall_cb could run */
 	T_EXPECT(RS.pending_rpcall == NULL);
 	T_EXPECT_EQ(RS.cancel_count, (size_t)0);
@@ -3282,7 +3470,6 @@ T_DECLARE_CASE(ruleset_rpcall_finished_torn_down_before_dispatch)
 
 	fixture_finish(fixture);
 	vclock_stop();
-	test_conf.timeout = 1.0;
 }
 
 T_DECLARE_CASE(ruleset_rpcall_ok_deflate_response)
@@ -3313,12 +3500,11 @@ T_DECLARE_CASE(ruleset_rpcall_ok_deflate_response)
 			 "Content-Length: 1\r\n"
 			 "Content-Type: " MIME_RPCALL "\r\n\r\n"
 			 "x"));
-	T_CHECK(test_wait_until(
-		loop, ruleset_rpcall_pending, NULL, TEST_WAIT_RECV_SEC));
+	T_CHECK(test_wait_until(loop, ruleset_rpcall_pending, NULL));
 	finish_rpcall(loop);
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_CHECK(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT(find_bytes(
@@ -3327,7 +3513,7 @@ T_DECLARE_CASE(ruleset_rpcall_ok_deflate_response)
 			rsp, (size_t)n, "Content-Encoding: deflate\r\n"));
 		unsigned char body[sizeof(large_result) + 1];
 		const size_t len = decode_response_body(
-			rsp, (size_t)n, body, sizeof(body));
+			rsp, (size_t)n, CENCODING_DEFLATE, body, sizeof(body));
 		T_EXPECT_EQ(len, sizeof(large_result));
 		T_EXPECT(memcmp(body, large_result, sizeof(large_result)) == 0);
 	}
@@ -3367,12 +3553,11 @@ T_DECLARE_SUBCASE(check_plain_rpcall_body, const size_t resultlen)
 		peer_fd, "POST /ruleset/rpcall HTTP/1.1\r\nHost: test\r\n"
 			 "Content-Length: 0\r\n"
 			 "Content-Type: " MIME_RPCALL "\r\n\r\n"));
-	T_CHECK(test_wait_until(
-		loop, ruleset_rpcall_pending, NULL, TEST_WAIT_RECV_SEC));
+	T_CHECK(test_wait_until(loop, ruleset_rpcall_pending, NULL));
 	finish_rpcall(loop);
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		size_t offset, clen;
@@ -3425,8 +3610,8 @@ T_DECLARE_CASE(ruleset_rpcall_sync_fail_500)
 			 "Content-Type: " MIME_RPCALL "\r\n\r\n"
 			 "x"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 500 "));
 		T_EXPECT(find_bytes(rsp, (size_t)n, "rpcall failed"));
@@ -3467,9 +3652,7 @@ T_DECLARE_SUBCASE(check_rpcall_writer_failure, const enum writer_failure failure
 			accept[i]);
 		T_CHECK(requestlen > 0 && (size_t)requestlen < sizeof(request));
 		T_CHECK(send_request(peer_fd, request));
-		T_CHECK(test_wait_until(
-			loop, ruleset_rpcall_pending, NULL,
-			TEST_WAIT_RECV_SEC));
+		T_CHECK(test_wait_until(loop, ruleset_rpcall_pending, NULL));
 		struct ruleset_callback *const callback = RS.pending_rpcall;
 		finish_rpcall(loop);
 		T_CHECK(callback->rpcall.result != NULL);
@@ -3479,12 +3662,11 @@ T_DECLARE_SUBCASE(check_rpcall_writer_failure, const enum writer_failure failure
 			.failure = failure,
 			.callback = callback,
 		};
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		struct fd_closed_ctx closed = { .fd = peer_fd };
-		const bool eof = test_wait_until(
-			loop, fd_closed_predicate, &closed,
-			TEST_WAIT_CLOSE_SEC);
+		const bool eof =
+			test_wait_until(loop, fd_closed_predicate, &closed);
 		reset_writer_stub(NULL);
 		fixture_finish(fixture);
 
@@ -3565,12 +3747,11 @@ T_DECLARE_CASE(ruleset_rpcall_null_result_500)
 			 "Content-Length: 1\r\n"
 			 "Content-Type: " MIME_RPCALL "\r\n\r\n"
 			 "x"));
-	T_CHECK(test_wait_until(
-		loop, ruleset_rpcall_pending, NULL, TEST_WAIT_RECV_SEC));
+	T_CHECK(test_wait_until(loop, ruleset_rpcall_pending, NULL));
 	finish_rpcall(loop);
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 500 "));
 		T_EXPECT(find_bytes(rsp, (size_t)n, "rpcall did not return"));
@@ -3609,12 +3790,12 @@ T_DECLARE_CASE(ruleset_rpcall_orphaned_state_cancelled)
 			 "Content-Type: " MIME_RPCALL "\r\n\r\n"
 			 "x"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 500 "));
 	}
-	/* the orphaned state was cancelled exactly once */
+	/* The orphaned state was canceled exactly once */
 	T_EXPECT_EQ(RS.cancel_count, (size_t)1);
 
 	fixture_finish(fixture);
@@ -3657,16 +3838,16 @@ T_DECLARE_CASE(ruleset_rpcall_completed_then_failed_drops_finish)
 			 "Content-Type: " MIME_RPCALL "\r\n\r\n"
 			 "x"));
 	{
-		const ssize_t n = recv_all_with_timeout(
-			loop, peer_fd, rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 500 "));
 		T_EXPECT(find_bytes(rsp, (size_t)n, "rpcall failed"));
-		/* the client is answered once, with the failure */
+		/* The client is answered once, with the failure */
 		T_EXPECT(!find_bytes(rsp, (size_t)n, RS.rpcall_result));
 		T_EXPECT(!find_bytes(rsp, (size_t)n, "rpcall did not return"));
 	}
-	/* the completed call detached its own state; nothing was left to cancel */
+	/* The completed call detached its own state; nothing was left to cancel */
 	T_EXPECT_EQ(RS.cancel_count, (size_t)0);
 	T_EXPECT_EQ(api->stats.num_api_success, (uint_least64_t)0);
 
@@ -3685,16 +3866,27 @@ T_DECLARE_CASE(frozen_clock_waits_are_bounded)
 	T_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
 	struct fd_closed_ctx closed = { .fd = sv[0] };
 	vclock_freeze_now();
-	const ssize_t n = recv_all_with_timeout(
-		loop, sv[0], rsp, sizeof(rsp), TEST_WAIT_RECV_SEC);
-	const bool ready = test_wait_until(
-		loop, fd_closed_predicate, &closed, TEST_WAIT_CLOSE_SEC);
+	const ssize_t n = recv_response(loop, sv[0], rsp, sizeof(rsp));
+	static const char incomplete[] =
+		"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx";
+	T_CHECK(send_request(sv[1], incomplete));
+	const ssize_t partial = recv_response(loop, sv[0], rsp, sizeof(rsp));
+	const bool ready = test_wait_until(loop, fd_closed_predicate, &closed);
+	static const char complete[] =
+		"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok";
+	T_CHECK(send_request(sv[1], complete));
+	T_CHECK(shutdown(sv[1], SHUT_WR) == 0);
+	const ssize_t full =
+		recv_response(loop, sv[0], rsp, sizeof(complete) - 1);
 	vclock_stop();
 	T_CHECK(close(sv[0]) == 0);
 	T_CHECK(close(sv[1]) == 0);
 	ev_loop_destroy(loop);
 	T_EXPECT_EQ(n, (ssize_t)0);
+	T_EXPECT_EQ(partial, (ssize_t)-1);
 	T_EXPECT(!ready);
+	T_EXPECT_EQ(full, (ssize_t)(sizeof(complete) - 1));
+	T_EXPECT(memcmp(rsp, complete, sizeof(complete) - 1) == 0);
 }
 
 T_DECLARE_CASE(context_allocation_failure)
@@ -3735,8 +3927,9 @@ T_DECLARE_CASE(context_allocation_failure_recovers)
  * ---------------------------------------------------------------------- */
 
 static const struct testing_suite suite[] = {
+	T_CASE(status_assertion_uses_leading_status_field),
 	T_CASE(context_allocation_failure_recovers),
-	T_CASE(wait_tick_allows_idle_progress),
+	T_CASE(wait_allows_idle_progress),
 	T_CASE(frozen_clock_waits_are_bounded),
 	T_CASE(host_validation_before_api_dispatch),
 	T_CASE(healthy_keepalive_reuse_connection),
@@ -3747,13 +3940,14 @@ static const struct testing_suite suite[] = {
 	T_CASE(healthy_connection_close_header),
 	T_CASE(api_stats_do_not_pollute_proxy_stats_in_unified_server),
 	T_CASE(metrics_keep_proxy_and_api_request_totals_separate),
-	T_CASE(metrics_unsupported_accept_encoding_and_te_returns_200),
+	T_CASE(metrics_negotiates_response_encoding),
 	T_CASE(metrics_appends_ruleset_metrics_when_defined),
 	T_CASE(metrics_float_sample_keeps_full_precision),
 	T_CASE(metrics_float_sample_ignores_lc_numeric),
 	T_CASE(stats_get_ok_with_nocache),
 	T_CASE(stats_output_format_has_no_raw_specifiers),
 	T_CASE(stats_post_ok_without_nocache),
+	T_CASE(stats_cpu_load_samples),
 	T_CASE(stats_post_without_server_advances_rate_baselines),
 	T_CASE(stats_bad_method_405),
 	T_CASE(metrics_bad_method_405),
@@ -3777,6 +3971,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(ruleset_disabled_returns_500),
 	T_CASE(ruleset_unknown_action_404),
 	T_CASE(ruleset_request_body_integrity),
+	T_CASE(ruleset_request_reader_construction_failures),
 	T_CASE(ruleset_invoke_ok_200),
 	T_CASE(ruleset_invoke_empty_body_ok_200),
 	T_CASE(errmsg_content_length_matches_truncated_body),

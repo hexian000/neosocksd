@@ -57,7 +57,7 @@ static bool parse_header(void *ctx, const char *key, char *value)
 	ASSERT(c->hctx.state != STATE_CLIENT_INIT);
 	struct http_conn *restrict p = &c->hctx.conn;
 
-	/* message-framing / representation headers, shared with api_server */
+	/* Message-framing / representation headers, shared with api_server */
 	switch (parsehdr_representation(p, key, value)) {
 	case PARSEHDR_OK:
 		return true;
@@ -75,7 +75,7 @@ static void
 api_client_stop(struct ev_loop *loop, struct api_client_ctx *restrict ctx)
 {
 	if (ctx->hctx.state != STATE_CLIENT_INIT) {
-		http_client_cancel(&ctx->hctx, loop);
+		http_client_cancel(&ctx->hctx);
 	}
 	ev_idle_stop(loop, &ctx->w_process);
 }
@@ -121,10 +121,9 @@ static void api_client_finish_errmsg(
 		ctx->hctx.conn.wbuf.len, NULL);
 }
 
-/* Materialize a Content-Encoding'd body into a freshly allocated buffer of
- * decoded bytes, so a structured error can be handed to the caller as plain
- * text (the caller receives errors as raw bytes, not a lazy stream). Borrows
- * `content` (does not free it); returns NULL on OOM or a decode error. */
+/* Decode a Content-Encoding body into a newly allocated buffer. Structured
+ * errors are delivered as plain-text bytes rather than a lazy stream. Borrows
+ * `content` without freeing it; returns NULL on OOM or a decode error. */
 static struct vbuffer *content_decode_vbuf(
 	const struct vbuffer *restrict content,
 	const enum content_encodings encoding)
@@ -154,8 +153,8 @@ static struct vbuffer *content_decode_vbuf(
 	return decoded;
 }
 
-/* Why a 2xx rpcall response cannot be delivered as the call's result, or NULL
- * when it can. */
+/* Return the reason a 2xx rpcall response cannot be delivered, or NULL if it
+ * can be used as the call's result. */
 static const char *rpcall_response_error(
 	const struct http_conn *restrict conn, const uint_fast16_t code)
 {
@@ -311,7 +310,7 @@ static bool make_request(
 			return false;
 		}
 		if (err1 != 0 || err2 != 0 || n != len) {
-			/* a codec error, not necessarily an allocation failure */
+			/* A codec error, not necessarily an allocation failure */
 			LOGE_F("api request: cannot build content, "
 			       "write error %d, close error %d, %zu of %zu bytes",
 			       err1, err2, n, len);
@@ -441,7 +440,7 @@ static bool api_client_do(
 		free(ctx);
 		return false;
 	}
-	/* count only requests that are actually issued (make_request can fail
+	/* Count only requests that are actually issued (make_request can fail
 	 * building/compressing the body before anything is sent) */
 	if (stats != NULL) {
 		stats->num_api_client_request++;
@@ -453,7 +452,7 @@ static bool api_client_do(
 	if (pctx != NULL) {
 		*pctx = ctx;
 	}
-	http_client_do(&ctx->hctx, loop, req);
+	http_client_do(&ctx->hctx, req);
 	return true;
 }
 
@@ -482,10 +481,8 @@ bool api_client_rpcall(
 		loop, pctx, req, "/ruleset/rpcall", payload, len, cb, opts);
 }
 
-void api_client_cancel(
-	struct ev_loop *restrict loop, struct api_client_ctx *restrict ctx)
+void api_client_cancel(struct api_client_ctx *restrict ctx)
 {
-	(void)loop;
 	gc_unref(&ctx->gcbase);
 }
 

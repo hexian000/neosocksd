@@ -160,7 +160,7 @@ static double process_load(void)
 		const int_fast64_t total =
 			TIMESPEC_DIFF(monotime, last.monotime);
 		const int_fast64_t busy = TIMESPEC_DIFF(cputime, last.cputime);
-		if (busy > 0 && total > 0) {
+		if (busy >= 0 && total > 0) {
 			load = (double)busy / (double)total;
 		}
 	}
@@ -170,8 +170,8 @@ static double process_load(void)
 	return load;
 }
 
-/* Report the rates over the window that just ended, then re-sample it. A NULL w
- * re-samples without reporting: every stateful request consumes the window, so
+/* Report the rates over the window that just ended, then resample it. A NULL w
+ * resamples without reporting: every stateful request consumes the window, so
  * one that skips the report must still advance the baselines with it. */
 static void server_stats_stateful(
 	struct io_stream *restrict w, const struct server *restrict s,
@@ -256,18 +256,18 @@ static void append_vmstats(
 	const struct config *restrict conf)
 {
 	FORMAT_BYTES(allocated, (double)vm->byt_allocated);
-	FORMAT_SI(objects, (double)vm->num_object);
+	FORMAT_SI(blocks, (double)vm->num_object);
 
 	const int memlimit_mb = conf->memlimit;
 	if (memlimit_mb > 0) {
 		FORMAT_BYTES(memlimit, ((double)memlimit_mb) * 0x1p20);
 		(void)BUF_APPENDF(
-			*w, "%-20s: %s < %s (%s objects)\n",
-			"Ruleset Allocated", allocated, memlimit, objects);
+			*w, "%-20s: %s < %s (%s blocks)\n", "Ruleset Allocated",
+			allocated, memlimit, blocks);
 	} else {
 		(void)BUF_APPENDF(
-			*w, "%-20s: %s (%s objects)\n", "Ruleset Allocated",
-			allocated, objects);
+			*w, "%-20s: %s (%s blocks)\n", "Ruleset Allocated",
+			allocated, blocks);
 	}
 	(void)BUF_APPENDF(
 		*w, "%-20s: %zu (peak %zu)\n", "Ruleset Threads",
@@ -310,7 +310,7 @@ static void append_server_stats(
 	FORMAT_DURATION(str_uptime, make_duration_nanos(uptime));
 	FORMAT_BYTES(xfer_up, (double)agg.byt_up);
 	FORMAT_BYTES(xfer_down, (double)agg.byt_down);
-	/* the setup counters are split by socket, not by phase: the "hs_"
+	/* The setup counters are split by socket, not by phase: the "hs_"
 	 * (handshake) naming they used to carry no longer describes them */
 	FORMAT_BYTES(client_rx, (double)agg.byt_client_recv);
 	FORMAT_BYTES(client_tx, (double)agg.byt_client_send);
@@ -561,8 +561,8 @@ http_handle_stats(struct ev_loop *loop, struct api_ctx *restrict ctx)
 	if (opt.server) {
 		append_server_stats(w, ctx->s, uptime, opt.runtime);
 	}
-	/* the window is shared with ruleset.stats' dt below and every stateful
-	 * request consumes it, so re-sample the baselines even for a request
+	/* The window is shared with ruleset.stats' dt below and every stateful
+	 * request consumes it, so resample the baselines even for a request
 	 * that reports no rates */
 	if (dt > 0) {
 		server_stats_stateful(opt.server ? w : NULL, ctx->s, dt);
@@ -651,7 +651,7 @@ static bool restapi_check(
  * body length is decided below. */
 #define ERRMSG_TAIL_RESERVE                                                    \
 	(CONSTSTRLEN("Content-Length: ") +                                     \
-	 CONSTSTRLEN("18446744073709551615") /* max size_t decimal digits */ + \
+	 CONSTSTRLEN("18446744073709551615") /* Max size_t decimal digits */ + \
 	 CONSTSTRLEN("\r\n") + CONSTSTRLEN("\r\n"))
 
 static void send_errmsg(
@@ -665,7 +665,7 @@ static void send_errmsg(
 	RESPHDR_BEGIN(ctx->conn.wbuf, code);
 	resphdr_conn(ctx);
 	RESPHDR_CPLAINTEXT(ctx->conn.wbuf);
-	/* clamp the body so the declared Content-Length always matches what
+	/* Clamp the body so the declared Content-Length always matches what
 	 * actually fits in wbuf; msg (e.g. a Lua traceback) can exceed the
 	 * remaining space even though the buffer itself never overflows */
 	const size_t room = ctx->conn.wbuf.cap - ctx->conn.wbuf.len;
@@ -701,10 +701,10 @@ static struct io_stream *ctx_content_reader(struct api_ctx *restrict ctx)
 		ctx->conn.cbuf, ctx->conn.hdr.content.encoding);
 }
 
-/* Release the ruleset work the context still owes. A start that failed may have
- * published its state anyway, and a call that completed in this same loop sweep
- * leaves w_finish pending with a delivered result; neither is tied to a context
- * state, so every path that stops expecting the callback releases both. */
+/* Release outstanding ruleset work. A failed start may still have published
+ * its state, and a call completed during this loop iteration may have left
+ * w_finish pending with a result. Neither depends on the context state, so
+ * release both whenever the context stops expecting the callback. */
 static void cancel_ruleset(struct ev_loop *loop, struct api_ctx *restrict ctx)
 {
 	if (ctx->rpcstate != NULL) {
@@ -739,12 +739,12 @@ static void handle_ruleset_rpcall(
 	const bool ok = ruleset_rpcall(
 		ruleset, &ctx->rpcstate, reader, &ctx->rpcreturn);
 	close_stream(reader);
-	/* the body chunk is loaded synchronously; only execution is async, so
+	/* The body chunk is loaded synchronously; only execution is async, so
 	 * release the request buffer now instead of holding it (up to 4 MiB) for
 	 * the whole async call, as invoke/update already do */
 	VBUF_FREE(ctx->conn.cbuf);
 	if (!ok) {
-		/* the context stays alive to flush the error message, but leaves
+		/* The context stays alive to flush the error message, but leaves
 		 * STATE_PROCESS and no longer expects the callback */
 		cancel_ruleset(loop, ctx);
 		size_t len;
@@ -852,12 +852,12 @@ static void handle_ruleset_gc(
 			(double)((int_fast64_t)vmstats.byt_allocated -
 				 (int_fast64_t)before.byt_allocated));
 		FORMAT_SI(
-			freed_objects,
+			freed_blocks,
 			(double)((int_fast64_t)vmstats.num_object -
 				 (int_fast64_t)before.num_object));
 		(void)BUF_APPENDF(
-			body, "%-20s: %s (%s objects)\n", "Difference",
-			freed_bytes, freed_objects);
+			body, "%-20s: %s (%s blocks)\n", "Difference",
+			freed_bytes, freed_blocks);
 	}
 	struct vmstats_buffer text;
 	BUF_INIT(text, 0);
@@ -953,9 +953,9 @@ http_handle_ruleset(struct ev_loop *loop, struct api_ctx *restrict ctx)
 }
 #endif /* WITH_RULESET */
 
-/* Rewrite the separator printf just wrote to '.', the only one the exposition
- * format accepts. LC_NUMERIC is process-global and a ruleset moves it through
- * os.setlocale; "%g" applies no grouping, so this is its only variant byte. */
+/* Replace printf's decimal separator with '.', as the exposition format
+ * requires. A ruleset can change the process-wide LC_NUMERIC through
+ * os.setlocale. Since "%g" uses no grouping, only this byte needs adjustment. */
 static char *normalize_decimal_point(char *restrict buf)
 {
 	const char *restrict point = localeconv()->decimal_point;
@@ -974,8 +974,8 @@ static char *normalize_decimal_point(char *restrict buf)
 
 /* Render a sample value for the Prometheus text exposition format, which spells
  * the non-finite values NaN/+Inf/-Inf and parses the rest as Go ParseFloat.
- * Emits the shortest form that reads back as the same double, so a counter is
- * never quantized the way the 6 significant digits of "%g" quantize it. */
+ * For finite values, start at DBL_DIG significant digits and increase the
+ * precision as needed to round-trip the double. */
 static const char *
 format_sample(char *restrict buf, const size_t bufsize, const double value)
 {
@@ -1045,7 +1045,7 @@ http_handle_metrics(struct ev_loop *loop, struct api_ctx *restrict ctx)
 	(void)io_bufprintf(                                                    \
 		w, "neosocksd_%s{" labels "} " fmt "\n", name, __VA_ARGS__)
 
-	/* rendering buffer for the floating-point samples below */
+	/* Rendering buffer for the floating-point samples below */
 	char sample[32];
 
 	/* Gauges */
@@ -1164,7 +1164,7 @@ http_handle_metrics(struct ev_loop *loop, struct api_ctx *restrict ctx)
 		"protocol_bytes_total", "direction=\"%s\",module=\"%s\"",
 		"%" PRIuLEAST64, "tx", "proxy_client", agg.byt_dial_send);
 #if WITH_RULESET
-	/* keep every protocol_bytes_total sample in one contiguous group (the
+	/* Keep every protocol_bytes_total sample in one contiguous group (the
 	 * Prometheus text format requires it) before starting another family */
 	APPEND_METRIC_L(
 		"protocol_bytes_total", "direction=\"%s\",module=\"%s\"",
@@ -1220,7 +1220,8 @@ http_handle_metrics(struct ev_loop *loop, struct api_ctx *restrict ctx)
 			"Bytes allocated by the Lua VM.");
 		APPEND_METRIC("lua_memory_bytes", "%zu", vmstats.byt_allocated);
 		APPEND_METRIC_HDR(
-			"lua_objects", "gauge", "Number of live Lua objects.");
+			"lua_objects", "gauge",
+			"Number of outstanding Lua allocator blocks.");
 		APPEND_METRIC("lua_objects", "%zu", vmstats.num_object);
 		APPEND_METRIC_HDR(
 			"lua_threads_active", "gauge",
@@ -1299,7 +1300,7 @@ static void api_handle(struct ev_loop *loop, struct api_ctx *restrict ctx)
 		return;
 	}
 	if (strcmp(segment, "healthy") == 0) {
-		/* a health check is read-only: restrict to GET */
+		/* A health check is read-only: restrict to GET */
 		if (!restapi_check(loop, ctx, "GET", false)) {
 			return;
 		}
@@ -1398,7 +1399,7 @@ static bool parse_header(void *ctx, const char *key, char *value)
 {
 	struct http_conn *restrict p = &((struct api_ctx *)ctx)->conn;
 
-	/* hop-by-hop headers */
+	/* Hop-by-hop headers */
 	if (http_token_equal(key, "Connection")) {
 		/* RFC 9110 §5.3: combine repeated Connection lines into one
 		 * ordered token list so an earlier `close` is not lost */
@@ -1411,7 +1412,7 @@ static bool parse_header(void *ctx, const char *key, char *value)
 		return true;
 	}
 
-	/* message-framing / representation headers, shared with api_client */
+	/* Message-framing / representation headers, shared with api_client */
 	switch (parsehdr_representation(p, key, value)) {
 	case PARSEHDR_OK:
 		return true;
@@ -1421,7 +1422,7 @@ static bool parse_header(void *ctx, const char *key, char *value)
 		break;
 	}
 
-	/* request headers */
+	/* Request headers */
 	if (http_token_equal(key, "Accept-Encoding")) {
 		return parsehdr_accept_encoding(p, value);
 	}
@@ -1515,7 +1516,7 @@ static void api_ctx_reset(struct ev_loop *loop, struct api_ctx *restrict ctx)
 	if (rest == 0) {
 		return;
 	}
-	/* the carried bytes are already here; parse them without waiting for a
+	/* The carried bytes are already here; parse them without waiting for a
 	 * readable event that will never come */
 	const int want = http_conn_parse(p);
 	if (want < 0) {
@@ -1675,7 +1676,7 @@ static struct api_ctx *api_ctx_new(struct server *restrict s, const int fd)
 	ev_init(&ctx->rpcreturn.w_finish, rpcall_cb);
 	ctx->rpcreturn.w_finish.data = ctx;
 	ctx->rpcreturn.forward = NULL;
-	/* a pending rpcall leaves the result unset until it completes; init it
+	/* A pending rpcall leaves the result unset until it completes; init it
 	 * so a teardown before completion frees NULL, not an indeterminate ptr */
 	ctx->rpcreturn.rpcall.result = NULL;
 	ctx->rpcreturn.rpcall.resultlen = 0;

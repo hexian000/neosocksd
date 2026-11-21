@@ -18,7 +18,6 @@
 #include "utils/testing.h"
 
 #include <ev.h>
-#include <malloc.h>
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -58,7 +57,7 @@ static struct config test_conf = {
 	.timeout = 1.0,
 };
 
-/* the collaborators most cases run against: no resolver, no stats */
+/* The collaborators most cases run against: no resolver, no stats */
 static const struct api_client_opts test_opts = {
 	.conf = &test_conf,
 };
@@ -71,7 +70,7 @@ static const ev_tstamp TEST_WAIT_LONG_SEC = 2.0;
 static const ev_tstamp TEST_TICK_SEC = 0.002;
 
 struct cb_result {
-	bool called;
+	bool called, ctx_matches, loop_matches;
 	char errmsg[256];
 	size_t errlen, errsum;
 	bool has_stream;
@@ -84,12 +83,17 @@ struct stub_state {
 	int dialer_result_fd;
 	enum dialer_error dialer_err;
 	int dialer_syserr;
+	const struct dialreq *dial_req;
+	const struct config *dial_conf;
+	struct resolver *dial_resolver;
+	struct server *dial_server;
+	struct ev_loop *dial_loop;
 	int_least32_t dialer_do_calls;
 	int_least32_t dialer_cancel_calls;
 	int_least32_t dialreq_free_calls;
 	struct ev_loop *pending_loop;
 	struct dialer *pending_dialer;
-	/* the counters dialer_init was handed, so a test can pin which
+	/* The counters dialer_init was handed, so a test can pin which
 	 * server_stats field each one is */
 	uint_least64_t *dialer_byt_sent;
 	uint_least64_t *dialer_byt_recv;
@@ -115,6 +119,11 @@ static void reset_stub_state(void)
 	S.dialer_result_fd = -1;
 	S.dialer_err = DIALER_ERR_CONNECT;
 	S.dialer_syserr = ECONNREFUSED;
+	S.dial_req = NULL;
+	S.dial_conf = NULL;
+	S.dial_resolver = NULL;
+	S.dial_server = NULL;
+	S.dial_loop = NULL;
 	S.dialer_do_calls = 0;
 	S.dialer_cancel_calls = 0;
 	S.dialreq_free_calls = 0;
@@ -180,41 +189,6 @@ read_stream_content(struct io_stream *stream, unsigned char *buf, size_t *len)
 		total += n;
 	}
 	*len = total;
-}
-
-static void capture_cb(
-	struct api_client_ctx *ctx, struct ev_loop *loop, void *data,
-	const char *errmsg, size_t errlen, struct io_stream *stream)
-{
-	struct cb_result *const out = data;
-	(void)ctx;
-	(void)loop;
-	out->called = true;
-	out->errlen = errlen;
-	out->errsum = 0;
-	if (errmsg != NULL) {
-		for (size_t i = 0; i < errlen; i++) {
-			out->errsum += (unsigned char)errmsg[i];
-		}
-	}
-	if (errmsg != NULL) {
-		const size_t copy_len = errlen < sizeof(out->errmsg) - 1 ?
-						errlen :
-						sizeof(out->errmsg) - 1;
-		(void)memcpy(out->errmsg, errmsg, copy_len);
-		out->errmsg[copy_len] = '\0';
-	} else {
-		out->errmsg[0] = '\0';
-	}
-	if (stream != NULL) {
-		size_t n = sizeof(out->stream_buf);
-		read_stream_content(stream, out->stream_buf, &n);
-		out->has_stream = true;
-		out->stream_len = n;
-	} else {
-		out->has_stream = false;
-		out->stream_len = 0;
-	}
 }
 
 struct test_watchdog {
@@ -386,7 +360,7 @@ static bool read_request_headers_with_size(
 			ev_run(loop, EVRUN_ONCE);
 			continue;
 		}
-		break; /* hard error */
+		break; /* Hard error */
 	}
 	ev_timer_stop(loop, &w_tick);
 	ev_timer_stop(loop, &w_timeout);
@@ -547,10 +521,11 @@ void dialer_do(
 	const struct config *conf, struct resolver *resolver,
 	struct server *server)
 {
-	(void)req;
-	(void)conf;
-	(void)resolver;
-	(void)server;
+	S.dial_req = req;
+	S.dial_conf = conf;
+	S.dial_resolver = resolver;
+	S.dial_server = server;
+	S.dial_loop = loop;
 	S.dialer_do_calls++;
 	d->err = S.dialer_err;
 	d->syserr = S.dialer_syserr;
@@ -613,9 +588,59 @@ static void logcap_stop(void)
 	slog_setoutput(SLOG_OUTPUT_DISCARD);
 }
 
-/* Fail the native allocations in response reader constructors after the
- * content buffer has been received. libev and the vbuffer interposer bypass
- * this hook so only the stream chain is counted. */
+/* Preserve the real compressed stream chain, injecting errors only at its
+ * outer write/close boundary. The buffer identity proves make_request frees
+ * the body even when construction fails after reservation. */
+static enum request_writer_failure {
+	REQUEST_WRITER_OK,
+	REQUEST_WRITER_WRITE_ERROR,
+	REQUEST_WRITER_SHORT_WRITE,
+	REQUEST_WRITER_CLOSE_ERROR,
+} request_writer_failure;
+static struct io_stream request_writer;
+static void *request_body;
+static size_t request_body_frees, request_writer_closes;
+
+static int request_write(void *stream, const void *buf, size_t *len)
+{
+	const struct io_stream *const s = stream;
+	if (request_writer_failure == REQUEST_WRITER_WRITE_ERROR ||
+	    request_writer_failure == REQUEST_WRITER_SHORT_WRITE) {
+		*len /= 2;
+	}
+	const int err = io_stream_write(s->data, buf, len);
+	return request_writer_failure == REQUEST_WRITER_WRITE_ERROR ? EIO : err;
+}
+
+static int request_close(void *stream)
+{
+	const struct io_stream *const s = stream;
+	request_writer_closes++;
+	const int err = io_stream_close(s->data);
+	return request_writer_failure == REQUEST_WRITER_CLOSE_ERROR ? EIO : err;
+}
+
+struct io_stream *test_request_content_writer(
+	struct vbuffer **restrict pvbuf, const size_t bufsize,
+	const enum content_encodings encoding)
+{
+	struct io_stream *const base = content_writer(pvbuf, bufsize, encoding);
+	request_body = *pvbuf;
+	if (base == NULL || request_writer_failure == REQUEST_WRITER_OK) {
+		return base;
+	}
+	static const struct io_stream_vftable vftable = {
+		.write = request_write,
+		.close = request_close,
+	};
+	request_writer =
+		(struct io_stream){ .vftable = &vftable, .data = base };
+	return &request_writer;
+}
+
+/* Fail and count native stream/context allocations within an armed phase.
+ * libev and vbuffers bypass this hook; reader tests arm it only after their
+ * backing response has arrived, and request tests arm it before construction. */
 void *__real_malloc(size_t size);
 void __real_free(void *ptr);
 
@@ -643,6 +668,10 @@ void *__wrap_malloc(size_t size)
 void __wrap_free(void *ptr)
 {
 	if (ptr != NULL) {
+		if (ptr == request_body) {
+			request_body_frees++;
+			request_body = NULL;
+		}
 		for (size_t i = 0; i < ARRAY_SIZE(native_allocations); i++) {
 			if (native_allocations[i] == ptr) {
 				native_allocations[i] = NULL;
@@ -654,60 +683,68 @@ void __wrap_free(void *ptr)
 	__real_free(ptr);
 }
 
-/* ---- realloc fault injection ----
- * api_client's error paths build their message through vbuffer, which calls
- * libc realloc() directly, so interposing realloc() here drives their
- * out-of-memory branches. Arming is deliberately coarse ("fail everything from
- * now on"): the branch under test is whichever vbuffer allocation comes first,
- * and the asserted invariant holds for all of them -- the callback must report
- * an error rather than deliver (NULL errmsg, NULL stream), which
- * api_client_finish() also asserts. libev is taken out of the blast radius by
- * ev_isolated_alloc below, since it aborts the process on a failed allocation.
- * The passthrough is reimplemented over malloc()/free() so it needs no
- * libc-internal symbol. */
+/* The test build redirects api_client's vbuffer allocations here, including
+ * growth in buffer.c. libev and other collaborators keep their allocators. */
 static bool g_realloc_fail;
 static size_t g_realloc_allocations, g_realloc_fail_at;
 
-/* realloc() semantics over malloc()/free(), with an optional armed failure. */
-static void *realloc_impl(void *ptr, const size_t size, const bool may_fail)
+void *test_buffer_realloc(void *ptr, size_t size)
 {
-	/* realloc(ptr, 0) must free ptr even while a failure is armed, so the
-	 * free path precedes the fault-injection check */
 	if (size == 0) {
 		free(ptr);
 		return NULL;
 	}
-	if (may_fail && (g_realloc_fail ||
-			 g_realloc_allocations + 1 == g_realloc_fail_at)) {
+	if (g_realloc_fail || g_realloc_allocations + 1 == g_realloc_fail_at) {
 		return NULL;
 	}
-	void *const np = __real_malloc(size);
-	if (np == NULL) {
-		return NULL;
-	}
-	if (may_fail) {
+	void *const np = realloc(ptr, size);
+	if (np != NULL) {
 		g_realloc_allocations++;
-	}
-	if (ptr != NULL) {
-		const size_t oldsize = malloc_usable_size(ptr);
-		memcpy(np, ptr, oldsize < size ? oldsize : size);
-		free(ptr);
 	}
 	return np;
 }
 
-void *realloc(void *ptr, size_t size)
+static void *allocator_probe;
+
+static void cleanup_allocator_probe(void *data)
 {
-	return realloc_impl(ptr, size, true);
+	(void)data;
+	free(allocator_probe);
+	allocator_probe = NULL;
+	g_realloc_fail = false;
 }
 
-/* libev's allocator, which bypasses the injection: libev aborts the whole
- * process on an allocation failure, so an armed realloc() would kill the test
- * run rather than exercise api_client. Interchangeable with the interposer
- * above, as both are malloc()/free() underneath. */
-static void *ev_isolated_alloc(void *ptr, long size)
+T_DECLARE_CASE(buffer_allocator_preserves_contents_and_failure_ownership)
 {
-	return realloc_impl(ptr, (size_t)size, false);
+	T_CLEANUP(cleanup_allocator_probe, NULL);
+	static const char sample[] = "allocation contents survive growth";
+	allocator_probe = test_buffer_realloc(NULL, sizeof(sample));
+	T_CHECK(allocator_probe != NULL);
+	memcpy(allocator_probe, sample, sizeof(sample));
+
+	void *next = test_buffer_realloc(allocator_probe, 1024);
+	T_CHECK(next != NULL);
+	allocator_probe = next;
+	T_EXPECT_MEMEQ(allocator_probe, sample, sizeof(sample));
+
+	g_realloc_fail = true;
+	T_EXPECT(test_buffer_realloc(allocator_probe, 2048) == NULL);
+	T_EXPECT_MEMEQ(allocator_probe, sample, sizeof(sample));
+	/* The seam must leave ordinary library allocations unaffected. */
+	next = realloc(allocator_probe, 2048);
+	T_CHECK(next != NULL);
+	allocator_probe = next;
+	T_EXPECT_MEMEQ(allocator_probe, sample, sizeof(sample));
+	g_realloc_fail = false;
+
+	next = test_buffer_realloc(allocator_probe, 8);
+	T_CHECK(next != NULL);
+	allocator_probe = next;
+	T_EXPECT_MEMEQ(allocator_probe, sample, 8);
+	g_realloc_fail = true;
+	next = test_buffer_realloc(allocator_probe, 0);
+	allocator_probe = NULL;
+	T_EXPECT(next == NULL);
 }
 
 struct response_phase {
@@ -766,11 +803,12 @@ static int fixture_close_stream(struct client_fixture *f)
 static void fixture_finish(struct client_fixture *f)
 {
 	context_alloc_fail = false;
+	request_writer_failure = REQUEST_WRITER_OK;
 	native_fail_at = 0;
 	g_realloc_fail_at = 0;
 	g_realloc_fail = false;
 	if (f->ctx != NULL) {
-		api_client_cancel(f->loop, f->ctx);
+		api_client_cancel(f->ctx);
 		f->ctx = NULL;
 	}
 	/* Invokes expose no cancellation handle. This binary owns only its
@@ -816,8 +854,36 @@ static void fixture_capture_cb(
 	const char *errmsg, size_t errlen, struct io_stream *stream)
 {
 	struct client_fixture *f = data;
+	struct cb_result *const out = &f->out;
+	out->ctx_matches = ctx != NULL && ctx == f->ctx;
+	out->loop_matches = loop == f->loop;
 	f->ctx = NULL;
-	capture_cb(ctx, loop, &f->out, errmsg, errlen, stream);
+	out->called = true;
+	out->errlen = errlen;
+	out->errsum = 0;
+	if (errmsg != NULL) {
+		for (size_t i = 0; i < errlen; i++) {
+			out->errsum += (unsigned char)errmsg[i];
+		}
+	}
+	if (errmsg != NULL) {
+		const size_t copy_len = errlen < sizeof(out->errmsg) - 1 ?
+						errlen :
+						sizeof(out->errmsg) - 1;
+		(void)memcpy(out->errmsg, errmsg, copy_len);
+		out->errmsg[copy_len] = '\0';
+	} else {
+		out->errmsg[0] = '\0';
+	}
+	if (stream != NULL) {
+		size_t n = sizeof(out->stream_buf);
+		read_stream_content(stream, out->stream_buf, &n);
+		out->has_stream = true;
+		out->stream_len = n;
+	} else {
+		out->has_stream = false;
+		out->stream_len = 0;
+	}
 }
 
 T_DECLARE_CASE(rpcall_success_returns_stream)
@@ -857,12 +923,14 @@ T_DECLARE_CASE(rpcall_success_returns_stream)
 		loop, cb_called_predicate, &f->out, TEST_WAIT_RESPONSE_SEC));
 
 	T_EXPECT(f->out.called);
+	T_EXPECT(f->out.ctx_matches);
+	T_EXPECT(f->out.loop_matches);
 	T_EXPECT_EQ(f->out.errlen, 0);
 	T_EXPECT(f->out.errmsg[0] == '\0');
 	T_EXPECT(f->out.has_stream);
 	T_EXPECT_EQ(f->out.stream_len, sizeof(rsp_body) - 1);
 	T_EXPECT_MEMEQ(f->out.stream_buf, rsp_body, sizeof(rsp_body) - 1);
-	/* no stats means no counters at all */
+	/* No stats means no counters at all */
 	T_EXPECT(S.dialer_byt_sent == NULL);
 	T_EXPECT(S.dialer_byt_recv == NULL);
 
@@ -887,8 +955,10 @@ T_DECLARE_CASE(rpcall_threads_stats_counters)
 		.func = fixture_capture_cb,
 		.data = f,
 	};
+	const struct config conf = { .timeout = 2.0 };
 	const struct api_client_opts opts = {
-		.conf = &test_conf,
+		.conf = &conf,
+		.resolver = (struct resolver *)0x5678,
 		.stats = &f->stats,
 	};
 
@@ -905,6 +975,11 @@ T_DECLARE_CASE(rpcall_threads_stats_counters)
 	T_CHECK(api_client_rpcall(
 		loop, &f->ctx, req, payload, sizeof(payload) - 1, &cb, &opts));
 	T_CHECK(f->ctx != NULL);
+	T_EXPECT(S.dial_req == req);
+	T_EXPECT(S.dial_conf == &conf);
+	T_EXPECT(S.dial_resolver == opts.resolver);
+	T_EXPECT(S.dial_loop == loop);
+	T_EXPECT(S.dial_server == NULL);
 	T_EXPECT(S.dialer_byt_sent == &f->stats.byt_dial_send);
 	T_EXPECT(S.dialer_byt_recv == &f->stats.byt_dial_recv);
 	T_CHECK(read_request_headers(
@@ -969,7 +1044,7 @@ T_DECLARE_CASE(rpcall_chunked_response_reports_error)
 		loop, cb_called_predicate, &f->out, TEST_WAIT_RESPONSE_SEC));
 
 	T_EXPECT(f->out.called);
-	/* an error, not a silent empty-body success */
+	/* An error, not a silent empty-body success */
 	T_EXPECT(f->out.errlen > 0);
 	T_EXPECT(!f->out.has_stream);
 	T_EXPECT(strstr(f->out.errmsg, "chunked") != NULL);
@@ -1287,7 +1362,7 @@ T_DECLARE_CASE(rpcall_request_build_failure_issues_nothing)
 	req = new_test_dialreq();
 	T_CHECK(req != NULL);
 
-	/* fail every allocation, so content_writer() cannot reserve the request
+	/* Fail every allocation, so content_writer() cannot reserve the request
 	 * body buffer and make_request() gives up before anything is sent */
 	g_realloc_fail = true;
 	const bool ok = api_client_rpcall(
@@ -1302,6 +1377,83 @@ T_DECLARE_CASE(rpcall_request_build_failure_issues_nothing)
 	T_EXPECT(!f->out.called);
 
 	fixture_finish(f);
+}
+
+T_DECLARE_SUBCASE(
+	check_request_writer_failure, const size_t fail_at,
+	const enum request_writer_failure failure)
+{
+	struct client_fixture *f = fixture_new(_t_);
+	reset_stub_state();
+	f->stats.num_api_client_request = 7;
+	const struct api_client_opts opts = { .conf = &test_conf,
+					      .stats = &f->stats };
+	const struct api_client_cb cb = { .func = fixture_capture_cb,
+					  .data = f };
+	static const char payload[RPCALL_COMPRESS_THRESHOLD + 1] = { 0 };
+	struct dialreq *req = new_test_dialreq();
+	T_CHECK(req != NULL);
+	request_body = NULL;
+	request_body_frees = request_writer_closes = 0;
+	native_calls = native_live = 0;
+	request_writer_failure = failure;
+	native_fail_at = fail_at;
+	/* A failed build must preserve an existing output value. Never expose
+	 * this sentinel to fixture cleanup, which owns only real contexts. */
+	struct api_client_ctx *out = (struct api_client_ctx *)f;
+	const bool ok = api_client_rpcall(
+		f->loop, &out, req, payload, sizeof(payload), &cb, &opts);
+	native_fail_at = 0;
+	request_writer_failure = REQUEST_WRITER_OK;
+	if (ok) {
+		f->ctx = out;
+	}
+	T_EXPECT(!ok);
+	T_EXPECT(out == (struct api_client_ctx *)f);
+	T_EXPECT_EQ(S.dialreq_free_calls, 1);
+	T_EXPECT_EQ(S.dialer_do_calls, 0);
+	T_EXPECT_EQ(f->stats.num_api_client_request, 7);
+	T_EXPECT_EQ(ev_run(f->loop, EVRUN_NOWAIT), 0);
+	T_EXPECT(!f->out.called);
+	T_EXPECT(request_body == NULL);
+	T_EXPECT_EQ(request_body_frees, 1);
+	T_EXPECT_EQ(native_live, 0);
+	if (fail_at != SIZE_MAX) {
+		T_EXPECT_EQ(native_calls, fail_at);
+	} else {
+		T_EXPECT_EQ(request_writer_closes, 1);
+	}
+
+	/* With the fault disarmed the same request path must issue normally. */
+	S.dialer_defer = true;
+	req = new_test_dialreq();
+	T_CHECK(req != NULL);
+	T_CHECK(api_client_rpcall(
+		f->loop, &f->ctx, req, payload, sizeof(payload), &cb, &opts));
+	T_EXPECT_EQ(S.dialer_do_calls, 1);
+	T_EXPECT_EQ(f->stats.num_api_client_request, 8);
+	fixture_finish(f);
+	T_EXPECT(request_body == NULL);
+	T_EXPECT_EQ(request_body_frees, 2);
+	T_EXPECT_EQ(S.dialreq_free_calls, 2);
+	T_EXPECT_EQ(S.dialer_cancel_calls, 1);
+}
+
+T_DECLARE_CASE(rpcall_request_stream_failures_release_everything)
+{
+	/* The context is allocation one; heapwriter and codec follow after
+	 * the vbuffer reservation (which uses the separate realloc seam). */
+	T_CALL_SUBCASE(check_request_writer_failure, 2, REQUEST_WRITER_OK);
+	T_CALL_SUBCASE(check_request_writer_failure, 3, REQUEST_WRITER_OK);
+	T_CALL_SUBCASE(
+		check_request_writer_failure, SIZE_MAX,
+		REQUEST_WRITER_WRITE_ERROR);
+	T_CALL_SUBCASE(
+		check_request_writer_failure, SIZE_MAX,
+		REQUEST_WRITER_SHORT_WRITE);
+	T_CALL_SUBCASE(
+		check_request_writer_failure, SIZE_MAX,
+		REQUEST_WRITER_CLOSE_ERROR);
 }
 
 T_DECLARE_CASE(rpcall_unsupported_content_type)
@@ -1376,6 +1528,8 @@ T_DECLARE_CASE(rpcall_dialer_failure)
 	g_realloc_fail = false;
 	T_EXPECT_EQ(g_realloc_allocations, allocations);
 	T_EXPECT(f->out.called);
+	T_EXPECT(f->out.ctx_matches);
+	T_EXPECT(f->out.loop_matches);
 	T_EXPECT_STREQ(f->out.errmsg, "connection failed");
 	T_EXPECT_EQ(S.dialer_do_calls, 1);
 
@@ -1488,7 +1642,7 @@ T_DECLARE_CASE(rpcall_status_diagnostic_needs_no_body_allocation)
 
 	T_CHECK(waited);
 	T_EXPECT(f->out.called);
-	/* the error must be reported, never delivered as a NULL/NULL success */
+	/* The error must be reported, never delivered as a NULL/NULL success */
 	T_EXPECT(f->out.errlen > 0);
 	T_EXPECT(!f->out.has_stream);
 	T_EXPECT_STREQ(f->out.errmsg, "HTTP/1.1 404 Not Found");
@@ -1553,7 +1707,7 @@ T_DECLARE_CASE(rpcall_structured_error_body_deflate_is_decoded)
 	T_CHECK(loop != NULL);
 	reset_stub_state();
 
-	/* deflate-compress the known error text to use as the response body */
+	/* Deflate-compress the known error text to use as the response body */
 	struct io_stream *w =
 		content_writer(&f->cbuf, sizeof(plain) - 1, CENCODING_DEFLATE);
 	T_CHECK(w != NULL);
@@ -1581,7 +1735,7 @@ T_DECLARE_CASE(rpcall_structured_error_body_deflate_is_decoded)
 		loop, cb_called_predicate, &f->out, TEST_WAIT_RESPONSE_SEC));
 
 	T_EXPECT(f->out.called);
-	/* the decoded plain text, not the raw deflate bytes */
+	/* The decoded plain text, not the raw deflate bytes */
 	T_EXPECT_EQ(f->out.errlen, sizeof(plain) - 1);
 	T_EXPECT_STREQ(f->out.errmsg, plain);
 	T_EXPECT(!f->out.has_stream);
@@ -1839,7 +1993,7 @@ T_DECLARE_CASE(cancel_during_connect_calls_dialer_cancel)
 		loop, &f->ctx, req, payload, sizeof(payload) - 1, &cb,
 		&test_opts));
 	T_CHECK(f->ctx != NULL);
-	api_client_cancel(loop, f->ctx);
+	api_client_cancel(f->ctx);
 	f->ctx = NULL;
 	T_EXPECT_EQ(S.dialer_cancel_calls, 1);
 	T_EXPECT(!f->out.called);
@@ -1882,7 +2036,7 @@ T_DECLARE_SUBCASE(cancel_after_response, const char *restrict resp)
 		loop, f->sv[1], reqbuf, sizeof(reqbuf),
 		TEST_WAIT_RESPONSE_SEC));
 	T_CHECK(write_all(f->sv[1], resp, strlen(resp)));
-	/* the client closes its socket in the same callback that records the
+	/* The client closes its socket in the same callback that records the
 	 * result and defers the user callback, which the loop dispatches no
 	 * earlier than its next iteration */
 	closed_ctx.fd = f->sv[1];
@@ -1891,7 +2045,7 @@ T_DECLARE_SUBCASE(cancel_after_response, const char *restrict resp)
 		TEST_WAIT_RESPONSE_SEC));
 	T_CHECK(!f->out.called);
 
-	api_client_cancel(loop, f->ctx);
+	api_client_cancel(f->ctx);
 	f->ctx = NULL;
 	T_EXPECT(!test_wait_until(
 		loop, cb_called_predicate, &f->out, TEST_WAIT_SHORT_SEC));
@@ -2000,7 +2154,7 @@ T_DECLARE_CASE(request_advertises_connection_close)
 	T_EXPECT(strstr(reqbuf, "Connection: close") != NULL);
 	T_EXPECT(strstr(reqbuf, "keep-alive") == NULL);
 
-	/* peer offers keep-alive; the client must still finish normally */
+	/* Peer offers keep-alive; the client must still finish normally */
 	T_CHECK(send_response(
 		f->sv[1], "200 OK", MIME_RPCALL, "keep-alive", rsp_body,
 		sizeof(rsp_body) - 1));
@@ -2146,7 +2300,7 @@ T_DECLARE_SUBCASE(check_request_body, const size_t payloadlen)
 	T_EXPECT_EQ(extra, 0);
 	T_EXPECT_EQ(fixture_close_stream(f), 0);
 
-	/* respond so the exchange completes cleanly */
+	/* Respond so the exchange completes cleanly */
 	T_CHECK(send_response(
 		f->sv[1], "200 OK", MIME_RPCALL, "close", rsp_body,
 		sizeof(rsp_body) - 1));
@@ -2191,7 +2345,7 @@ T_DECLARE_CASE(rpcall_deflate_response_is_decoded)
 	T_CHECK(loop != NULL);
 	reset_stub_state();
 
-	/* deflate-compress the known plaintext to use as the response body */
+	/* Deflate-compress the known plaintext to use as the response body */
 	struct io_stream *w =
 		content_writer(&f->cbuf, sizeof(plain) - 1, CENCODING_DEFLATE);
 	T_CHECK(w != NULL);
@@ -2355,6 +2509,7 @@ T_DECLARE_CASE(context_allocation_failure_recovers)
  * ---------------------------------------------------------------------- */
 
 static const struct testing_suite suite[] = {
+	T_CASE(buffer_allocator_preserves_contents_and_failure_ownership),
 	T_CASE(context_allocation_failure_recovers),
 	T_CASE(api_client_failed_expectation_cleans_fixture),
 	T_CASE(wait_tick_allows_idle_progress),
@@ -2367,6 +2522,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(invoke_uses_invoke_path),
 	T_CASE(invoke_failure_is_logged),
 	T_CASE(rpcall_request_build_failure_issues_nothing),
+	T_CASE(rpcall_request_stream_failures_release_everything),
 	T_CASE(rpcall_unsupported_content_type),
 	T_CASE(rpcall_dialer_failure),
 	T_CASE(rpcall_timeout),
@@ -2398,9 +2554,6 @@ int main(int argc, char **argv)
 	 * the process; MSYS2/Cygwin emulation raises it on close/write races. */
 	const struct sigaction ignore = { .sa_handler = SIG_IGN };
 	(void)sigaction(SIGPIPE, &ignore, NULL);
-
-	/* keep libev clear of the realloc fault injection (see above) */
-	ev_set_allocator(ev_isolated_alloc);
 
 	return testing_main(argc, argv, suite);
 }
