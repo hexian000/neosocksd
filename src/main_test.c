@@ -109,7 +109,7 @@ void tproxy_serve(
  * scheduling delay alone can stretch that past a sub-second watchdog on a
  * loaded runner (ctest -j, a sanitizer build) and fail a healthy case. */
 static const ev_tstamp TEST_WAIT_SEC = (ev_tstamp)T_TIMEOUT_SECONDS;
-/* Re-check period while draining. Under WITH_THREADS a worker clears the session
+/* Recheck period while draining. Under WITH_THREADS a worker clears the session
  * counter on its own thread without waking the main loop, so a plain
  * ev_run(EVRUN_ONCE) would block on the watchdog instead of observing the drop;
  * a short repeating timer wakes the loop so the predicate is re-polled. */
@@ -204,7 +204,7 @@ test_poll_cb(struct ev_loop *loop, struct ev_timer *w, const int revents)
 	(void)w;
 	(void)revents;
 	/* No-op: the timer exists only to wake ev_run(EVRUN_ONCE) so the wait
-	 * loop re-checks its predicate; see drain_sessions(). */
+	 * loop rechecks its predicate; see drain_sessions(). */
 }
 
 static bool test_wait_until(
@@ -378,7 +378,8 @@ bool ruleset_dispatch(
 
 struct ruleset *ruleset_new(
 	struct ev_loop *restrict loop, struct config *restrict conf,
-	struct resolver *restrict resolver, struct dialreq *restrict basereq)
+	struct resolver *restrict resolver,
+	const struct dialreq *restrict basereq)
 {
 	(void)loop;
 	(void)conf;
@@ -391,13 +392,6 @@ void ruleset_setserver(struct ruleset *restrict r, struct server *restrict s)
 {
 	(void)r;
 	(void)s;
-}
-
-void ruleset_setbasereq(
-	struct ruleset *restrict r, struct dialreq *restrict basereq)
-{
-	(void)r;
-	(void)basereq;
 }
 
 void ruleset_free(struct ruleset *restrict r)
@@ -413,8 +407,10 @@ bool ruleset_loadfile(struct ruleset *restrict r, const char *restrict filename)
 }
 
 bool ruleset_reloadconfig(
-	struct ruleset *restrict r, const char *restrict filename)
+	struct ruleset *restrict r, const char *restrict filename,
+	struct dialreq **basereq)
 {
+	(void)basereq;
 	(void)r;
 	(void)filename;
 	return false;
@@ -1784,9 +1780,6 @@ fuzz_ascii_string(struct prng *restrict p, char *restrict buf, const size_t len)
 {
 	for (size_t i = 0; i < len; i++) {
 		buf[i] = (char)(0x20 + (prng_next(p) % 0x5f));
-		if (buf[i] == '\0') {
-			buf[i] = 'x';
-		}
 	}
 	buf[len] = '\0';
 }
@@ -1862,22 +1855,24 @@ static void fuzz_parsehdr_value(
 	}
 }
 
-static void fuzz_connection_tokens(const char *restrict value)
+static void fuzz_connection_tokens(const char *restrict value, const size_t len)
 {
+	const char *const end = value + len;
 	const char *cursor = value;
-	for (size_t i = 0; i <= FUZZ_MAX_HEADER_VALUE; i++) {
+	for (size_t i = 0; i <= len; i++) {
 		const char *tok;
 		size_t toklen;
 		const char *const next =
 			parsehdr_connection_token(cursor, &tok, &toklen);
-		if (next == NULL || *next == '\0') {
-			break;
-		}
-		if (next == cursor) {
-			break;
-		}
+		T_CHECK(next != NULL);
+		T_CHECK(next == end || next > cursor);
+		T_CHECK(next <= end);
 		cursor = next;
+		if (cursor == end) {
+			break;
+		}
 	}
+	T_CHECK(cursor == end);
 }
 
 static void fuzz_http_headers_once(struct prng *restrict p)
@@ -1906,7 +1901,7 @@ static void fuzz_http_headers_once(struct prng *restrict p)
 	CALL_PARSEHDR(parsehdr_expect);
 	CALL_PARSEHDR(parsehdr_connection);
 #undef CALL_PARSEHDR
-	fuzz_connection_tokens(value);
+	fuzz_connection_tokens(value, len);
 }
 T_DECLARE_CASE(fuzz_inflate)
 {
@@ -2001,7 +1996,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(socks5_connect_domain_target_via_real_proxy),
 	T_CASE(socks4a_connect_ipv6_target_via_real_proxy),
 	T_CASE(socks4a_connect_domain_target_via_real_proxy),
-	/* fuzz cases */
+	/* Fuzz cases */
 	T_CASE(fuzz_inflate),
 	T_CASE(fuzz_zlib),
 	T_CASE(fuzz_gzip),

@@ -25,7 +25,7 @@ struct resolver;
 struct server;
 
 struct ruleset_vmstats {
-	/* Number of allocated Lua objects */
+	/* Number of outstanding Lua allocator blocks */
 	size_t num_object;
 	/* Total bytes allocated by Lua VM */
 	size_t byt_allocated;
@@ -46,12 +46,13 @@ struct ruleset_vmstats {
  * @param loop Event loop for asynchronous operations
  * @param conf Configuration for the ruleset
  * @param resolver DNS resolver for name resolution
- * @param basereq Base dial request prepended to all outbound connections
+ * @param basereq Borrowed base dial request prepended to all outbound connections
  * @return New ruleset instance, or NULL on failure
  */
 struct ruleset *ruleset_new(
 	struct ev_loop *restrict loop, struct config *restrict conf,
-	struct resolver *restrict resolver, struct dialreq *restrict basereq);
+	struct resolver *restrict resolver,
+	const struct dialreq *restrict basereq);
 
 /**
  * @brief Attach the proxy server instance to the ruleset.
@@ -69,10 +70,10 @@ void ruleset_setserver(struct ruleset *restrict r, struct server *restrict s);
  * The ruleset does not take ownership of @p basereq.
  *
  * @param r Ruleset instance
- * @param basereq Base dial request prepended to all outbound connections
+ * @param basereq Borrowed base dial request prepended to all outbound connections
  */
 void ruleset_setbasereq(
-	struct ruleset *restrict r, struct dialreq *restrict basereq);
+	struct ruleset *restrict r, const struct dialreq *restrict basereq);
 
 /**
  * @brief Free a ruleset instance. NULL-safe.
@@ -150,17 +151,17 @@ void ruleset_cancel(struct ev_loop *loop, struct ruleset_state *restrict state);
 /** @brief Callback structure for asynchronous ruleset operations */
 struct ruleset_callback {
 	ev_watcher w_finish;
-	/* request.req and rpcall.result are both the first union member and
+	/* Request.req and rpcall.result are both the first union member and
 	 * thus share offset 0; ruleset_state_gc relies on this to clear either
 	 * arm through rpcall.result. Keep them first if this union changes. */
 	union {
 		struct {
-			/* the resolved request; the consumer (forward.c/socks.c)
+			/* The resolved request; the consumer (forward.c/socks.c)
 			 * takes ownership and must dialreq_free() it */
 			struct dialreq *req;
 		} request;
 		struct {
-			/* malloc'd marshalled result; the consumer (api_server.c)
+			/* malloc'd marshaled result; the consumer (api_server.c)
 			 * takes ownership and must free() it. NULL on failure. */
 			const char *result;
 			size_t resultlen;
@@ -196,7 +197,7 @@ void ruleset_request_cancel(
 /**
  * @brief Execute remote procedure call asynchronously.
  * @param r Ruleset instance
- * @param state Caller-owned state slot, NULL-initialised by the caller;
+ * @param state Caller-owned state slot, NULL-initialized by the caller;
  *        see struct ruleset_state for its full contract
  * @param code Stream containing Lua RPC code
  * @param callback Callback structure for result notification
@@ -246,19 +247,23 @@ bool ruleset_loadconfig(
  * Like ruleset_loadconfig(), but the config is already live: the load is
  * refused, leaving the config and the installed ruleset unchanged, when the
  * result would fail the startup checks, change a setting the server applies
- * only at startup, or require authentication with no ruleset installed.
+ * only at startup, require authentication with no ruleset installed, or
+ * fail to build the outbound route.
  *
  * @param r Ruleset instance
  * @param filename Path to Lua file
+ * @param basereq Owner's base request slot. Success replaces and frees the
+ * previous request and updates the ruleset's borrowed pointer.
  * @return true on success, false on error
  */
 bool ruleset_reloadconfig(
-	struct ruleset *restrict r, const char *restrict filename);
+	struct ruleset *restrict r, const char *restrict filename,
+	struct dialreq **basereq);
 
 /**
  * @brief Report whether the Lua global `ruleset` is a loaded table
  *
- * The lookup honours `_G`'s metatable, as a ruleset hook dispatch does, and
+ * The lookup honors `_G`'s metatable, as a ruleset hook dispatch does, and
  * runs protected.
  *
  * @param r Ruleset instance
@@ -297,7 +302,7 @@ struct ruleset_credentials {
  * reaches here.
  *
  * @param r Ruleset instance
- * @param state Caller-owned state slot, NULL-initialised by the caller;
+ * @param state Caller-owned state slot, NULL-initialized by the caller;
  *        see struct ruleset_state for its full contract
  * @param request Host and port (e.g., "www.example.org:80"); the host is the
  *        one the client named and may be an IP literal. Null-terminated, so a
@@ -321,7 +326,7 @@ bool ruleset_resolve(
  * reaches ruleset_resolve().
  *
  * @param r Ruleset instance
- * @param state Caller-owned state slot, NULL-initialised by the caller;
+ * @param state Caller-owned state slot, NULL-initialized by the caller;
  *        see struct ruleset_state for its full contract
  * @param request IPv4 address and port, rendered from the parsed address
  *        (e.g., "192.168.1.1:80")
@@ -343,7 +348,7 @@ bool ruleset_route(
  * reaches ruleset_resolve().
  *
  * @param r Ruleset instance
- * @param state Caller-owned state slot, NULL-initialised by the caller;
+ * @param state Caller-owned state slot, NULL-initialized by the caller;
  *        see struct ruleset_state for its full contract
  * @param request IPv6 address and port, rendered from the parsed address with
  *        the address bracketed (e.g., "[2001:db8::1]:80")
@@ -364,7 +369,7 @@ bool ruleset_route6(
  * Dispatches to ruleset_route() (ATYP_INET), ruleset_route6() (ATYP_INET6),
  * or ruleset_resolve() (ATYP_DOMAIN).
  * @param r Ruleset instance
- * @param state Caller-owned state slot, NULL-initialised by the caller;
+ * @param state Caller-owned state slot, NULL-initialized by the caller;
  *        see struct ruleset_state for its full contract
  * @param request Address and port matching @p atype
  * @param atype Address type (an enum dialaddr_type value) selecting the

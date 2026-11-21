@@ -56,7 +56,7 @@ static bool is_startup_limited(const struct server *restrict s)
 #else
 		const size_t n = s->num_sessions;
 #endif
-		/* count halfopen (accepted, not yet committed) connections
+		/* Count halfopen (accepted, not yet committed) connections
 		 * too: num_sessions alone only reflects fully committed
 		 * transfers, so a burst of connections that are all still
 		 * mid-dial would otherwise all pass this check and commit
@@ -150,7 +150,7 @@ static void accept_cb(
 			continue;
 		}
 
-		/* use the error code returned by the setters, not errno */
+		/* Use the error code returned by the setters, not errno */
 		int setup_err = socket_set_cloexec(fd);
 		if (setup_err == 0) {
 			setup_err = socket_set_nonblock(fd);
@@ -174,7 +174,7 @@ static void timer_cb(
 	const int revents)
 {
 	CHECK_REVENTS(revents, EV_TIMER);
-	/* one arming per failure: repeat only carries the interval */
+	/* One arming per failure: repeat only carries the interval */
 	ev_timer_stop(loop, watcher);
 	struct listener *restrict l = watcher->data;
 	ev_io_start(loop, &l->w_accept);
@@ -197,7 +197,7 @@ static bool add_listener(
 		return false;
 	}
 
-	/* use the error code returned by the setters, not errno */
+	/* Use the error code returned by the setters, not errno */
 	int setup_err = socket_set_cloexec(fd);
 	if (setup_err == 0) {
 		setup_err = socket_set_nonblock(fd);
@@ -210,7 +210,7 @@ static bool add_listener(
 
 	const struct config *restrict conf = s->conf;
 
-	/* failure surfaces later via the bind() check below */
+	/* Failure surfaces later via the bind() check below */
 #if WITH_REUSEPORT
 	LOG_SOCKOPT(
 		"socket_set_reuseport",
@@ -219,7 +219,7 @@ static bool add_listener(
 	LOG_SOCKOPT("socket_set_reuseport", socket_set_reuseport(fd, false));
 #endif
 #if WITH_TPROXY
-	/* transparent mode applies only to the primary proxy listener, not to
+	/* Transparent mode applies only to the primary proxy listener, not to
 	 * a co-configured --api/--http listener */
 	if (conf->transparent && serve == tproxy_serve) {
 		socket_set_transparent(fd, true);
@@ -228,7 +228,7 @@ static bool add_listener(
 	const int backlog = SOMAXCONN;
 #if WITH_TCP_FASTOPEN
 	if (conf->tcp_fastopen) {
-		/* opportunistic; falls back to a normal handshake on failure */
+		/* Opportunistic; falls back to a normal handshake on failure */
 		LOG_SOCKOPT(
 			"socket_set_fastopen",
 			socket_set_fastopen(fd, backlog));
@@ -263,8 +263,8 @@ static bool add_listener(
 	ev_io_init(&l->w_accept, accept_cb, fd, EV_READ);
 	l->w_accept.data = l;
 	/* The backoff is armed on demand by accept_cb() and disarmed by
-	 * timer_cb(), so it must re-arm to the full interval every time. libev
-	 * normalises a timer's deadline against the current time when it stops
+	 * timer_cb(), so it must rearm to the full interval every time. libev
+	 * normalizes a timer's deadline against the current time when it stops
 	 * it, leaving a fired one-shot timer with nothing left to wait: init
 	 * with repeat set so ev_timer_again() arms it to LISTENER_BACKOFF. */
 	ev_timer_init(&l->w_timer, timer_cb, 0.0, LISTENER_BACKOFF);
@@ -279,19 +279,6 @@ static bool add_listener(
 }
 
 #if WITH_RULESET
-/* The boot configuration may change the forward/proxy settings, so the
- * base dial request is rebuilt on reload; on failure the old one is kept. */
-static void server_reload_basereq(struct server *restrict s)
-{
-	if (!dialreq_replace(&s->basereq, s->conf->forward, s->conf->proxy)) {
-		LOGW("reload: unable to parse outbound configuration; keeping the previous one");
-		return;
-	}
-	if (s->ruleset != NULL) {
-		ruleset_setbasereq(s->ruleset, s->basereq);
-	}
-}
-
 /* Reload ruleset from the command-line file; previous ruleset kept on failure. */
 static bool server_reload_ruleset(struct server *restrict s)
 {
@@ -310,7 +297,7 @@ static bool server_reload_ruleset(struct server *restrict s)
 	}
 	bool ok;
 	if (s->conf->boot != NULL) {
-		ok = ruleset_reloadconfig(ruleset, s->conf->boot);
+		ok = ruleset_reloadconfig(ruleset, s->conf->boot, &s->basereq);
 		if (!ok) {
 			LOGW_F("reload: config error: %s",
 			       ruleset_geterror(ruleset, NULL));
@@ -328,7 +315,7 @@ static bool server_reload_ruleset(struct server *restrict s)
 		}
 		return false;
 	}
-	/* drop the engine if no ruleset was installed */
+	/* Drop the engine if no ruleset was installed */
 	if (!ruleset_isvalid(ruleset)) {
 		ruleset_free(ruleset);
 		s->ruleset = NULL;
@@ -354,9 +341,8 @@ static void signal_cb(
 		if (s->conf->boot != NULL || s->conf->ruleset != NULL) {
 			if (server_reload_ruleset(s)) {
 				if (s->conf->boot != NULL) {
-					server_reload_basereq(s);
-					/* a boot config may change loglevel and
-					 * nameserver; re-apply them as startup does */
+					/* A boot config may change loglevel and
+					 * nameserver; reapply them as startup does */
 					slog_setlevel(s->conf->loglevel);
 					resolver_setnameserver(
 						s->resolver, s->conf);
@@ -443,7 +429,7 @@ bool server_bind(
 		.stats = { .started = -1 },
 	};
 	server_init_signals(s);
-	/* mark the server started before adding listeners so server_stop()
+	/* Mark the server started before adding listeners so server_stop()
 	 * always tears down (signal watchers, basereq) even with zero
 	 * listeners, and so uptime spans the whole server lifetime */
 	s->stats.started = (int_least64_t)clock_monotonic_ns();
@@ -505,13 +491,13 @@ void server_start(struct server *restrict s, struct transfer *xfer)
 {
 	s->xfer = xfer;
 	struct ev_loop *restrict loop = s->loop;
-	/* register the accept watchers add_listener() deferred; the sockets are
+	/* Register the accept watchers add_listener() deferred; the sockets are
 	 * already bound and listening (from server_bind, while privileged) */
 	for (size_t i = 0; i < s->num_listeners; i++) {
 		ev_io_start(loop, &s->listeners[i].w_accept);
 	}
 
-	/* the signal watchers were initialized in server_bind(); register them */
+	/* The signal watchers were initialized in server_bind(); register them */
 	ev_signal_start(loop, &s->w_sighup);
 	ev_signal_start(loop, &s->w_sigint);
 	ev_signal_start(loop, &s->w_sigterm);
@@ -554,7 +540,7 @@ void server_stop(struct server *restrict s)
 	}
 
 #if WITH_RULESET
-	/* the server owns the ruleset (installed by server_init, replaced/cleared
+	/* The server owns the ruleset (installed by server_bind, replaced/cleared
 	 * by SIGHUP reload); free it here so ownership stays with the server across
 	 * reloads rather than split with main. Its Lua finalizers can still use the
 	 * base request through the invoke API. */

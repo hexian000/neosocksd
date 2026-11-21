@@ -39,7 +39,7 @@ struct ruleset {
 	struct config *conf;
 	struct resolver *resolver;
 	struct server *server;
-	struct dialreq *basereq;
+	const struct dialreq *basereq;
 	lua_State *L;
 	ev_timer w_ticker;
 	ev_idle w_idle;
@@ -47,7 +47,7 @@ struct ruleset {
 
 /** @brief Registry indices for Lua registry tables */
 enum ruleset_ridx {
-	/* last error */
+	/* Last error */
 	RIDX_LASTERROR = LUA_RIDX_LAST + 1,
 	/* t[lightuserdata] = thread */
 	RIDX_AWAIT_CONTEXT,
@@ -151,7 +151,7 @@ lua_State *aux_getthread(lua_State *restrict L);
  * @param stream Source stream
  * @param chunkname Chunk name for diagnostics
  * @return A lua_load()-style status: LUA_OK on success (compiled chunk on the
- * stack), or non-zero on a compile or read error (message on the stack).
+ * stack), or nonzero on a compile or read error (message on the stack).
  */
 int aux_load(
 	lua_State *restrict L, struct io_stream *restrict stream,

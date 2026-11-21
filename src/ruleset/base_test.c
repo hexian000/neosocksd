@@ -752,10 +752,11 @@ T_DECLARE_CASE(base_aux_todialreq_builds_request)
 	lua_State *restrict L;
 	struct dialreq *req;
 
-	r.basereq =
+	struct dialreq *base =
 		dialreq_parse("base.example:443", "socks5://127.0.0.1:1080");
-	T_CHECK(r.basereq != NULL);
-	T_CLEANUP(free_request, r.basereq);
+	T_CHECK(base != NULL);
+	T_CLEANUP(free_request, base);
+	r.basereq = base;
 	L = new_ruleset_lua(_t_, &r);
 
 	lua_pushstring(L, "example.com:80");
@@ -849,10 +850,11 @@ T_DECLARE_SUBCASE(
 	conf = (struct config){ 0 };
 	static struct ruleset r;
 	r = (struct ruleset){ .conf = &conf };
-	r.basereq =
+	struct dialreq *base =
 		dialreq_parse("base.example:443", "socks5://127.0.0.1:1080");
-	T_CHECK(r.basereq != NULL);
-	T_CLEANUP(free_request, r.basereq);
+	T_CHECK(base != NULL);
+	T_CLEANUP(free_request, base);
+	r.basereq = base;
 	lua_State *restrict L = new_ruleset_lua(_t_, &r);
 	lua_pushstring(L, "sentinel");
 	lua_pushlstring(L, target, target_len);

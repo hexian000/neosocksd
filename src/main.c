@@ -119,7 +119,7 @@ int main(int argc, char *argv[])
 		if (defer_check) {
 			check_config_or_exit(conf, argv[0]);
 		}
-		/* drop the engine if no ruleset was installed */
+		/* Drop the engine if no ruleset was installed */
 		if (!ruleset_isvalid(ruleset)) {
 			ruleset_free(ruleset);
 			ruleset = NULL;
@@ -144,7 +144,7 @@ int main(int argc, char *argv[])
 #endif /* WITH_RULESET */
 
 	/* loglevel and nameserver are latched from CLI values before any boot
-	 * config loads (slog in conf_parseargs, c-ares in resolver_new); re-apply
+	 * config loads (slog in conf_parseargs, c-ares in resolver_new); reapply
 	 * here only for a value a boot config may have changed. */
 #if WITH_LUA
 	if (conf->boot != NULL) {
@@ -184,7 +184,7 @@ int main(int argc, char *argv[])
 #endif
 	CHECKOOM(xfer);
 
-	/* register the accept/signal watchers now that privileges are dropped and
+	/* Register the accept/signal watchers now that privileges are dropped and
 	 * the I/O worker exists */
 	server_start(s, xfer);
 #if WITH_RULESET
@@ -204,10 +204,6 @@ int main(int argc, char *argv[])
 
 	server_stop(s);
 	LOGN("server shutdown gracefully");
-
-	/* the server owns the ruleset once server_init() stores it:
-	 * server_stop() frees it, and a SIGHUP reload may have replaced or
-	 * cleared it, so this local must not be freed here */
 
 	/* Finalize live sessions before freeing the resolver: a session still
 	 * mid-resolution cancels its own query during finalize, and

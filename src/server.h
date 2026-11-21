@@ -222,11 +222,11 @@ static inline size_t server_account_session(struct server *restrict s)
  * Hands @p acc_fd and @p dial_fd to the server's transfer engine. On success
  * the transfer owns both descriptors; the active-session count is incremented,
  * @c num_sessions_peak and @c num_success are updated, and the new count
- * (>= 1) is returned. On failure (transfer_serve OOM) the session-count
- * increment is rolled back and 0 is returned, leaving both descriptors open
- * for the caller to close (transfer_serve does not close them). The caller
- * owns its per-connection bookkeeping (state, timers, @c num_halfopen,
- * logging, gc_unref) in either case.
+ * (>= 1) is returned. On allocation failure or a momentarily full worker
+ * dispatch queue, the session-count increment is rolled back and 0 is returned,
+ * leaving both descriptors open for the caller to close (transfer_serve does
+ * not close them). The caller owns its per-connection bookkeeping (state,
+ * timers, @c num_halfopen, logging, gc_unref) in either case.
  *
  * @return New active-session count on success, or 0 if the transfer could not
  *     be started.
@@ -286,6 +286,10 @@ static inline size_t server_commit_session(
  * transparent proxy, IP_TRANSPARENT) need the capability to bind a port < 1024
  * or set transparent mode. The accept watchers are not registered yet, so call
  * this while still privileged, then drop privileges, then server_start().
+ *
+ * The server takes ownership of the base dial request and, in ruleset builds,
+ * the ruleset before binding any listener. Call server_stop() to release them
+ * and any bound listeners, including when this function returns false.
  *
  * @return true on success; false if any listener fails to bind.
  */

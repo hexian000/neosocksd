@@ -34,7 +34,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-/* defer ruleset.tick() to the idle watcher */
+/* Defer ruleset.tick() to the idle watcher */
 static void tick_cb(struct ev_loop *loop, ev_timer *watcher, const int revents)
 {
 	CHECK_REVENTS(revents, EV_TIMER);
@@ -67,7 +67,7 @@ l_alloc(void *ud, void *ptr, const size_t osize, const size_t nsize)
 #if WITH_ALLOC_CACHE
 	struct mmcache *restrict cache = r->vmcache;
 	if (nsize == 0) {
-		/* free */
+		/* Free */
 		if (ptr == NULL) {
 			return NULL;
 		}
@@ -91,7 +91,7 @@ l_alloc(void *ud, void *ptr, const size_t osize, const size_t nsize)
 	const size_t newshift = mmcache_shift(cache, nsize);
 	void *ret;
 	if (oldshift == newshift && newshift <= cache->max_shift) {
-		/* same size class: the existing block already fits */
+		/* Same size class: the existing block already fits */
 		ret = ptr;
 	} else {
 		/* Grow to class size, not nsize — preserves per-class invariant for mmcache_put(). */
@@ -110,7 +110,7 @@ l_alloc(void *ud, void *ptr, const size_t osize, const size_t nsize)
 	return ret;
 #else /* WITH_ALLOC_CACHE */
 	if (nsize == 0) {
-		/* free */
+		/* Free */
 		if (ptr == NULL) {
 			return NULL;
 		}
@@ -158,25 +158,25 @@ static int ruleset_luainit(lua_State *restrict L)
 	/* await context */
 	lua_newtable(L);
 	lua_rawseti(L, LUA_REGISTRYINDEX, RIDX_AWAIT_CONTEXT);
-	/* idle threads */
+	/* Idle threads */
 	aux_newweaktable(L, "k");
 	lua_rawseti(L, LUA_REGISTRYINDEX, RIDX_IDLE_THREAD);
-	/* forward context: thread pointer -> request state lightuserdata */
+	/* Forward context: thread pointer -> request state lightuserdata */
 	lua_newtable(L);
 	lua_rawseti(L, LUA_REGISTRYINDEX, RIDX_FORWARD_CONTEXT);
 	/* Coroutine lifecycle guards are owned by their thread closures. */
 	aux_newweaktable(L, "v");
 	lua_rawseti(L, LUA_REGISTRYINDEX, RIDX_THREAD_CONTEXT);
-	/* load Lua libraries */
+	/* Load Lua libraries */
 	luaL_openlibs(L);
-	/* restrict package searcher */
+	/* Restrict package searcher */
 	lua_getglobal(L, "package");
 	lua_pushliteral(L, "?.lua");
 	lua_setfield(L, -2, "path");
 	lua_pushliteral(L, "?.so");
 	lua_setfield(L, -2, "cpath");
 	lua_pop(L, 1);
-	/* load built-in libraries */
+	/* Load built-in libraries */
 	const luaL_Reg libs[] = {
 		{ "await", luaopen_await },
 		{ "marshal", luaopen_marshal },
@@ -195,7 +195,8 @@ static int ruleset_luainit(lua_State *restrict L)
 
 struct ruleset *ruleset_new(
 	struct ev_loop *restrict loop, struct config *restrict conf,
-	struct resolver *restrict resolver, struct dialreq *restrict basereq)
+	struct resolver *restrict resolver,
+	const struct dialreq *restrict basereq)
 {
 	struct ruleset *restrict r = malloc(sizeof(struct ruleset));
 	if (r == NULL) {
@@ -209,7 +210,7 @@ struct ruleset *ruleset_new(
 	r->basereq = basereq;
 
 #if WITH_ALLOC_CACHE
-	/* cache freed blocks in [16, 256] bytes to cut allocator churn */
+	/* Cache freed blocks in [16, 256] bytes to cut allocator churn */
 	r->vmcache = mmcache_new(4, 8, 16);
 	if (r->vmcache == NULL) {
 		free(r);
@@ -217,7 +218,7 @@ struct ruleset *ruleset_new(
 	}
 #endif
 
-	/* initialize in advance to prevent undefined behavior */
+	/* Initialize in advance to prevent undefined behavior */
 	ev_timer_init(&r->w_ticker, tick_cb, 1.0, 1.0);
 	r->w_ticker.data = r;
 	ev_idle_init(&r->w_idle, idle_cb);
@@ -263,7 +264,7 @@ void ruleset_setserver(struct ruleset *restrict r, struct server *restrict s)
 }
 
 void ruleset_setbasereq(
-	struct ruleset *restrict r, struct dialreq *restrict basereq)
+	struct ruleset *restrict r, const struct dialreq *restrict basereq)
 {
 	r->basereq = basereq;
 }
@@ -282,7 +283,7 @@ void ruleset_free(struct ruleset *restrict r)
 	free(r);
 }
 
-/* return a string literal and optionally set its length */
+/* Return a string literal and optionally set its length */
 #define CONST_LSTRING(s, len)                                                  \
 	((len) != NULL ? (*(len) = sizeof(s) - 1, "" s) : ("" s))
 
@@ -301,7 +302,7 @@ const char *
 ruleset_geterror(const struct ruleset *restrict r, size_t *restrict len)
 {
 	lua_State *restrict const L = r->L;
-	/* every arm below pushes, and this runs on error paths where growing
+	/* Every arm below pushes, and this runs on error paths where growing
 	 * the stack is exactly what may be unavailable */
 	if (!lua_checkstack(L, 2)) {
 		return CONST_LSTRING("(unprintable error object)", len);
@@ -396,42 +397,38 @@ ruleset_set_openerror(struct ruleset *restrict r, const char *restrict filename)
 	(void)ruleset_pcall(r, record_openerror, 1, 0, (void *)filename);
 }
 
-bool ruleset_loadfile(struct ruleset *restrict r, const char *restrict filename)
+static bool loadfile(
+	struct ruleset *restrict r, const char *restrict filename,
+	const lua_CFunction func, struct dialreq **basereq)
 {
 	struct io_stream *restrict const s = codec_lua_reader(filename);
 	if (s == NULL) {
 		ruleset_set_openerror(r, filename);
 		return false;
 	}
-	const bool ok = ruleset_pcall(r, cfunc_loadfile, 1, 0, (void *)s);
+	const bool ok = ruleset_pcall(
+		r, func, basereq != NULL ? 2 : 1, 0, (void *)s,
+		(void *)basereq);
 	io_stream_close(s);
 	return ok;
 }
 
-static bool loadconfig(
-	struct ruleset *restrict r, const char *restrict filename,
-	const lua_CFunction func)
+bool ruleset_loadfile(struct ruleset *restrict r, const char *restrict filename)
 {
-	struct io_stream *restrict const s = codec_lua_reader(filename);
-	if (s == NULL) {
-		ruleset_set_openerror(r, filename);
-		return false;
-	}
-	const bool ok = ruleset_pcall(r, func, 1, 0, (void *)s);
-	io_stream_close(s);
-	return ok;
+	return loadfile(r, filename, cfunc_loadfile, NULL);
 }
 
 bool ruleset_loadconfig(
 	struct ruleset *restrict r, const char *restrict filename)
 {
-	return loadconfig(r, filename, cfunc_loadconfig);
+	return loadfile(r, filename, cfunc_loadconfig, NULL);
 }
 
 bool ruleset_reloadconfig(
-	struct ruleset *restrict r, const char *restrict filename)
+	struct ruleset *restrict r, const char *restrict filename,
+	struct dialreq **basereq)
 {
-	return loadconfig(r, filename, cfunc_reloadconfig);
+	return loadfile(r, filename, cfunc_reloadconfig, basereq);
 }
 
 bool ruleset_isvalid(struct ruleset *restrict r)
@@ -549,7 +546,7 @@ const char *ruleset_healthy(struct ruleset *restrict r, size_t *len)
 	lua_State *restrict const L = r->L;
 	const bool ok = ruleset_pcall(r, cfunc_healthy, 0, 1);
 	if (!ok) {
-		/* the health check itself failed: report it as unhealthy */
+		/* The health check itself failed: report it as unhealthy */
 		const char *err = ruleset_geterror(r, len);
 		LOGW_F("ruleset.healthy: %s", err);
 		return err;
@@ -560,7 +557,7 @@ const char *ruleset_healthy(struct ruleset *restrict r, size_t *len)
 		if (len != NULL) {
 			*len = 0;
 		}
-		return NULL; /* undefined / nil / empty: healthy */
+		return NULL; /* Undefined / nil / empty: healthy */
 	}
 	if (len != NULL) {
 		*len = n;

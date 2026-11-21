@@ -570,6 +570,20 @@ bool dialaddr_parse(
 	return parse_hostport(addr, s, len);
 }
 
+/* The boot fixtures use at most one proxy. */
+struct dialreq *
+dialreq_parse(const char *restrict addr, const char *restrict csv)
+{
+	struct dialreq *req = dialreq_new(NULL, csv != NULL ? 1 : 0);
+	if (req != NULL &&
+	    ((addr != NULL && !dialaddr_parse(&req->addr, addr, strlen(addr))) ||
+	     (csv != NULL && !dialreq_addproxy(req, csv, strlen(csv))))) {
+		dialreq_free(req);
+		return NULL;
+	}
+	return req;
+}
+
 void dialreq_free(struct dialreq *req)
 {
 	if (req != NULL) {
@@ -686,6 +700,18 @@ static void free_ruleset(struct ev_loop *loop, struct ruleset *restrict r)
 		}
 	}
 	T_CHECK(false);
+}
+
+static bool load_config_chunk(
+	struct ruleset *r, const char *chunk, struct dialreq **basereq)
+{
+	struct string_stream stream;
+	struct io_stream *input = string_stream_open(&stream, chunk);
+	if (basereq == NULL) {
+		return ruleset_pcall(r, cfunc_loadconfig, 1, 0, (void *)input);
+	}
+	return ruleset_pcall(
+		r, cfunc_reloadconfig, 2, 0, (void *)input, (void *)basereq);
 }
 
 static bool
@@ -818,6 +844,7 @@ T_DECLARE_CASE(cfunc_config_global_install_failure_is_atomic)
 		conf.max_sessions = 7;
 		struct ev_loop *loop = NULL;
 		struct ruleset *r = new_ruleset(_t_, &loop, &conf);
+		struct dialreq *basereq = NULL;
 		struct string_stream stream;
 		/* Seed an owned string block so a failed replacement must preserve
 		 * both field values and their original backing allocation. */
@@ -826,26 +853,35 @@ T_DECLARE_CASE(cfunc_config_global_install_failure_is_atomic)
 			(void *)string_stream_open(
 				&stream,
 				"return {proxy = 'socks5://old:80'}")));
+		if (reload) {
+			basereq = dialreq_parse(conf.forward, conf.proxy);
+			T_CHECK(basereq != NULL);
+			ruleset_setbasereq(r, basereq);
+		}
+		const struct dialreq *old_basereq = basereq;
+		const size_t old_requests = num_live_requests;
 		char *old_strings = conf.strings;
 		const char *old_proxy = conf.proxy;
 		const int old_limit = conf.memlimit;
 		const bool old_traceback = conf.traceback;
 		lua_pushboolean(r->L, mode >= 2);
 		lua_setglobal(r->L, "store_before_error");
-		T_EXPECT(!ruleset_pcall(
-			r, reload ? cfunc_reloadconfig : cfunc_loadconfig, 1, 0,
-			(void *)string_stream_open(
-				&stream,
-				"setmetatable(_G, {__newindex = function(t,k,v) "
-				"if k == 'ruleset' then "
-				"if store_before_error then rawset(t,k,v) end "
-				"error('refuse ruleset install') end "
-				"rawset(t,k,v) end}) "
-				"return {max_sessions=9, auth_required=true, proxy='socks5://new:81', "
-				"memlimit=8, traceback=true, ruleset={}}")));
+		T_EXPECT(!load_config_chunk(
+			r,
+			"setmetatable(_G, {__newindex = function(t,k,v) "
+			"if k == 'ruleset' then "
+			"if store_before_error then rawset(t,k,v) end "
+			"error('refuse ruleset install') end "
+			"rawset(t,k,v) end}) "
+			"return {max_sessions=9, auth_required=true, proxy='socks5://new:81', "
+			"memlimit=8, traceback=true, ruleset={}}",
+			reload ? &basereq : NULL));
 		T_EXPECT(
 			strstr(ruleset_geterror(r, NULL),
 			       "refuse ruleset install") != NULL);
+		T_EXPECT_EQ(basereq, old_basereq);
+		T_EXPECT_EQ(r->basereq, old_basereq);
+		T_EXPECT_EQ(num_live_requests, old_requests);
 		T_EXPECT_EQ(conf.max_sessions, 7);
 		T_EXPECT(!conf.auth_required);
 		T_EXPECT_EQ(conf.strings, old_strings);
@@ -855,11 +891,10 @@ T_DECLARE_CASE(cfunc_config_global_install_failure_is_atomic)
 		T_EXPECT_EQ(conf.traceback, old_traceback);
 		T_EXPECT(!ruleset_isvalid(r));
 		T_CHECK(luaL_dostring(r->L, "setmetatable(_G,nil)") == LUA_OK);
-		T_EXPECT(ruleset_pcall(
-			r, reload ? cfunc_reloadconfig : cfunc_loadconfig, 1, 0,
-			(void *)string_stream_open(
-				&stream,
-				"return {max_sessions=9, auth_required=true, memlimit=8, traceback=true, ruleset={}}")));
+		T_EXPECT(load_config_chunk(
+			r,
+			"return {max_sessions=9, auth_required=true, memlimit=8, traceback=true, ruleset={}}",
+			reload ? &basereq : NULL));
 		T_EXPECT_EQ(conf.max_sessions, 9);
 		T_EXPECT(conf.auth_required);
 		T_EXPECT_EQ(conf.memlimit, 8);
@@ -1071,7 +1106,7 @@ T_DECLARE_CASE(ruleset_update_invoke_rpcall_stats_and_tick)
 		&cb));
 	T_EXPECT(wait_until(loop, rpcall_fired, &rpc_result, TEST_WAIT_SEC));
 	T_EXPECT(rpc_result.result != NULL);
-	/* the result buffer holds exactly resultlen bytes with no NUL terminator,
+	/* The result buffer holds exactly resultlen bytes with no NUL terminator,
 	 * so copy into a terminated local before letting strstr scan it */
 	char rbuf[256];
 	T_CHECK(rpc_result.resultlen < sizeof(rbuf));
@@ -1198,7 +1233,7 @@ T_DECLARE_CASE(ruleset_healthy_reports_unhealthy_string_and_null_when_ok)
 	size_t len = 0;
 	const char *s;
 
-	/* a non-empty string marks the service unhealthy */
+	/* A non-empty string marks the service unhealthy */
 	T_EXPECT(ruleset_update(
 		r, NULL, NULL, string_stream_open(&stream, unhealthy_chunk)));
 	s = ruleset_healthy(r, &len);
@@ -1206,7 +1241,7 @@ T_DECLARE_CASE(ruleset_healthy_reports_unhealthy_string_and_null_when_ok)
 	T_EXPECT_EQ(len, strlen("down: db"));
 	T_EXPECT_MEMEQ(s, "down: db", len);
 
-	/* an empty string means healthy */
+	/* An empty string means healthy */
 	T_EXPECT(ruleset_update(
 		r, NULL, NULL, string_stream_open(&stream, empty_chunk)));
 	s = ruleset_healthy(r, &len);
@@ -1218,13 +1253,13 @@ T_DECLARE_CASE(ruleset_healthy_reports_unhealthy_string_and_null_when_ok)
 	s = ruleset_healthy(r, &len);
 	T_EXPECT_EQ(s, NULL);
 
-	/* an absent callback means healthy */
+	/* An absent callback means healthy */
 	T_EXPECT(ruleset_update(
 		r, NULL, NULL, string_stream_open(&stream, without_chunk)));
 	s = ruleset_healthy(r, &len);
 	T_EXPECT_EQ(s, NULL);
 
-	/* a callback that raises is reported as unhealthy */
+	/* A callback that raises is reported as unhealthy */
 	T_EXPECT(ruleset_update(
 		r, NULL, NULL, string_stream_open(&stream, error_chunk)));
 	s = ruleset_healthy(r, &len);
@@ -1265,7 +1300,7 @@ T_DECLARE_CASE(ruleset_healthy_reports_a_raised_error_object)
 }
 
 /* ruleset_isvalid() gates the ruleset global at load time only, so ruleset Lua
- * can replace it with anything afterwards. Every hook must then read as absent
+ * can replace it with anything afterward. Every hook must then read as absent
  * rather than raising "attempt to index a nil value": stats reports no ruleset
  * stats (an empty string, where NULL would mean the lookup failed), healthy
  * stays healthy (NULL, where a string would mark the service down), and the
@@ -1307,7 +1342,7 @@ T_DECLARE_CASE(cfunc_hooks_are_absent_when_ruleset_global_is_not_a_table)
 		T_EXPECT(ruleset_update(
 			r, NULL, NULL,
 			string_stream_open(&stream, update_chunk)));
-		/* the hooks answer while the global is still the loaded table */
+		/* The hooks answer while the global is still the loaded table */
 		T_EXPECT(ruleset_isvalid(r));
 		s = ruleset_healthy(r, &len);
 		T_CHECK(s != NULL);
@@ -1322,7 +1357,7 @@ T_DECLARE_CASE(cfunc_hooks_are_absent_when_ruleset_global_is_not_a_table)
 		T_EXPECT_EQ(len, (size_t)0);
 		T_EXPECT_EQ(ruleset_metrics(r, &len), NULL);
 		T_EXPECT_EQ(ruleset_healthy(r, &len), NULL);
-		/* the tick fires without raising, and runs no hook */
+		/* The tick fires without raising, and runs no hook */
 		ev_invoke(loop, &r->w_ticker, EV_TIMER);
 		ev_invoke(loop, &r->w_idle, EV_IDLE);
 		T_EXPECT(ruleset_invoke(
@@ -1365,7 +1400,7 @@ T_DECLARE_CASE(ruleset_idle_cb_ticks_once_per_interval_and_always_when_idle)
 
 	T_EXPECT(install_ruleset(r, chunk));
 
-	/* interval mode: one tick, then the idle watcher stops */
+	/* Interval mode: one tick, then the idle watcher stops */
 	T_CHECK(r->w_ticker.repeat > 0);
 	ev_idle_start(loop, &r->w_idle);
 	ev_run(loop, EVRUN_NOWAIT);
@@ -1374,7 +1409,7 @@ T_DECLARE_CASE(ruleset_idle_cb_ticks_once_per_interval_and_always_when_idle)
 	ev_run(loop, EVRUN_NOWAIT);
 	T_EXPECT(expect_tick_count(r, 1));
 
-	/* idle mode, as neosocksd.setinterval(-1) arms it */
+	/* Idle mode, as neosocksd.setinterval(-1) arms it */
 	ev_timer_set(&r->w_ticker, 0.0, 0.0);
 	ev_idle_start(loop, &r->w_idle);
 	for (int i = 0; i < 3; i++) {
@@ -1404,7 +1439,7 @@ T_DECLARE_CASE(ruleset_idle_cb_logs_a_raising_tick_and_keeps_ticking)
 
 	T_EXPECT(install_ruleset(r, chunk));
 
-	/* interval mode: the periodic timer survives the raise */
+	/* Interval mode: the periodic timer survives the raise */
 	ev_timer_again(loop, &r->w_ticker);
 	ev_idle_start(loop, &r->w_idle);
 	logcap_start(LOG_LEVEL_WARNING);
@@ -1416,7 +1451,7 @@ T_DECLARE_CASE(ruleset_idle_cb_logs_a_raising_tick_and_keeps_ticking)
 	T_EXPECT(!ev_is_active(&r->w_idle));
 	ev_timer_stop(loop, &r->w_ticker);
 
-	/* idle mode: every iteration raises, and every one still ticks */
+	/* Idle mode: every iteration raises, and every one still ticks */
 	ev_timer_set(&r->w_ticker, 0.0, 0.0);
 	ev_idle_start(loop, &r->w_idle);
 	for (int i = 2; i <= 3; i++) {
@@ -1457,7 +1492,7 @@ T_DECLARE_CASE(ruleset_stats_discards_non_strings_and_reports_a_raise)
 	size_t len = 0;
 	const char *s;
 
-	/* discarded results raise nothing: the last error is still unset */
+	/* Discarded results raise nothing: the last error is still unset */
 	T_EXPECT(install_ruleset(r, table_chunk));
 	logcap_start(LOG_LEVEL_WARNING);
 	s = ruleset_stats(r, 1.0, "q", &len);
@@ -1489,7 +1524,7 @@ T_DECLARE_CASE(ruleset_stats_discards_non_strings_and_reports_a_raise)
 	T_EXPECT(strstr(g_logcap.buf, "stats boom alpha") != NULL);
 	T_EXPECT(strstr(ruleset_geterror(r, NULL), "stats boom alpha") != NULL);
 
-	/* a later discarded result leaves that last error in place */
+	/* A later discarded result leaves that last error in place */
 	T_EXPECT(install_ruleset(r, table_chunk));
 	logcap_start(LOG_LEVEL_WARNING);
 	s = ruleset_stats(r, 1.0, "q", &len);
@@ -1556,7 +1591,7 @@ T_DECLARE_CASE(ruleset_vmstats_track_lua_heap_allocations)
 	T_EXPECT(ruleset_gc(r));
 	T_CALL_SUBCASE(vmstats_match_lua_gc_count, r);
 
-	/* one object: a table with no array or hash part is one allocation */
+	/* One object: a table with no array or hash part is one allocation */
 	lua_settop(L, 0);
 	lua_gc(L, LUA_GCCOLLECT, 0);
 	lua_gc(L, LUA_GCSTOP, 0);
@@ -1622,7 +1657,7 @@ T_DECLARE_CASE(ruleset_cancel_pending_request_clears_callback)
 	 * no-op (the state->cb == NULL guard) */
 	ruleset_cancel(loop, state);
 	T_EXPECT_EQ(state->cb, NULL);
-	/* the callback is already cleared (asserted above), so it cannot fire --
+	/* The callback is already cleared (asserted above), so it cannot fire --
 	 * no wall-clock wait is needed to confirm the request never completes */
 
 	free_ruleset(loop, r);
@@ -1634,7 +1669,7 @@ T_DECLARE_CASE(ruleset_cancel_pending_request_clears_callback)
  * detached the state, so the callback alone still holds the delivered dialreq.
  * A consumer tearing its context down there must both drop the event and free
  * that request -- without the first the event fires into freed memory, without
- * the second the request leaks. A pending operation must also be cancelled and
+ * the second the request leaks. A pending operation must also be canceled and
  * its slot cleared, while a dispatched request remains consumer-owned.
  */
 T_DECLARE_CASE(ruleset_request_cancel_drops_completed_undispatched_request)
@@ -1663,7 +1698,7 @@ T_DECLARE_CASE(ruleset_request_cancel_drops_completed_undispatched_request)
 	ev_init(&cb.w_finish, request_finish_cb);
 	cb.w_finish.data = &result;
 
-	/* the completed-but-undispatched window: a non-yielding handler finishes
+	/* The completed-but-undispatched window: a non-yielding handler finishes
 	 * inside ruleset_route(), leaving w_finish pending with the dialreq
 	 * delivered but not yet taken over by the consumer */
 	T_EXPECT(install_ruleset(r, sync_chunk));
@@ -1676,15 +1711,15 @@ T_DECLARE_CASE(ruleset_request_cancel_drops_completed_undispatched_request)
 	ruleset_request_cancel(loop, &state, &cb);
 	T_EXPECT(!ev_is_pending(&cb.w_finish));
 	T_EXPECT_EQ(cb.request.req, NULL);
-	/* the mock dialreq_free() clears g_last_req, so the delivered request
+	/* The mock dialreq_free() clears g_last_req, so the delivered request
 	 * was really freed rather than merely dropped */
 	T_EXPECT_EQ(g_last_req, NULL);
-	/* the event is no longer pending (asserted above), so it cannot reach
-	 * the consumer -- one non-blocking sweep confirms it without a wait */
+	/* The event is no longer pending (asserted above), so it cannot reach
+	 * the consumer -- one nonblocking sweep confirms it without a wait */
 	ev_run(loop, EVRUN_NOWAIT);
 	T_EXPECT(!result.fired);
 
-	/* still pending: cancellation detaches the live operation and clears
+	/* Still pending: cancellation detaches the live operation and clears
 	 * the caller slot even though no completion event has been fed */
 	T_EXPECT(install_ruleset(r, yield_chunk));
 	result = (struct request_result){
@@ -1700,13 +1735,13 @@ T_DECLARE_CASE(ruleset_request_cancel_drops_completed_undispatched_request)
 	T_EXPECT_EQ(pending->cb, NULL);
 	T_EXPECT_EQ(cb.request.req, NULL);
 	T_EXPECT(!ev_is_pending(&cb.w_finish));
-	/* teardown can run twice before the orphaned coroutine is collected */
+	/* Teardown can run twice before the orphaned coroutine is collected */
 	ruleset_request_cancel(loop, &state, &cb);
 	T_EXPECT_EQ(state, NULL);
 	T_EXPECT_EQ(pending->cb, NULL);
 
-	/* already dispatched: the consumer has taken the event and owns the
-	 * request, so cancelling must not free it out from under them */
+	/* Already dispatched: the consumer has taken the event and owns the
+	 * request, so canceling must not free it out from under them */
 	T_EXPECT(install_ruleset(r, sync_chunk));
 	result = (struct request_result){
 		.callback = &cb,
@@ -2062,12 +2097,10 @@ T_DECLARE_CASE(cfunc_config_rollback_oom_releases_staged_strings)
 		config_rollbacks = 0;
 		config_capture = true;
 		config_rollback_oom = true;
-		struct string_stream stream;
-		const bool ok = ruleset_pcall(
-			r, reload ? cfunc_reloadconfig : cfunc_loadconfig, 1, 0,
-			(void *)string_stream_open(
-				&stream,
-				"return {proxy='socks5://new:81', ruleset={}}"));
+		struct dialreq *basereq = NULL;
+		const bool ok = load_config_chunk(
+			r, "return {proxy='socks5://new:81', ruleset={}}",
+			reload ? &basereq : NULL);
 		config_rollback_oom = false;
 		config_capture = false;
 		g_alloc.failing = false;
@@ -2075,6 +2108,7 @@ T_DECLARE_CASE(cfunc_config_rollback_oom_releases_staged_strings)
 		const bool untouched =
 			conf.strings == NULL && conf.proxy == NULL;
 		const bool staged = config_staged != NULL;
+		const size_t requests = num_live_requests;
 		/* Keep the negative-control run leak-free when old code skips free. */
 		if (config_frees == 0) {
 			free(config_staged);
@@ -2083,6 +2117,7 @@ T_DECLARE_CASE(cfunc_config_rollback_oom_releases_staged_strings)
 		T_EXPECT(!ok);
 		T_EXPECT(staged);
 		T_EXPECT(untouched);
+		T_EXPECT_EQ(requests, (size_t)0);
 		T_EXPECT_EQ(config_rollbacks, (size_t)1);
 		T_EXPECT(g_alloc.failures > 0);
 		T_EXPECT_EQ(config_frees, (size_t)1);
@@ -2108,32 +2143,32 @@ T_DECLARE_CASE(ruleset_geterror_variants)
 	size_t len = 0;
 	const char *err;
 
-	/* nothing recorded reads as the fixed "no error" marker */
+	/* Nothing recorded reads as the fixed "no error" marker */
 	err = ruleset_geterror(r, &len);
 	T_EXPECT_EQ(len, strlen("(nil)"));
 	T_EXPECT_MEMEQ(err, "(nil)", len);
 
-	/* a string message passes through untouched */
+	/* A string message passes through untouched */
 	T_CALL_SUBCASE(check_geterror, r, "return 'sentinel'", "sentinel");
-	/* other primitives render as tostring() would */
+	/* Other primitives render as tostring() would */
 	T_CALL_SUBCASE(check_geterror, r, "return 42", "42");
 	T_CALL_SUBCASE(check_geterror, r, "return true", "true");
-	/* an object without __tostring: type and address */
+	/* An object without __tostring: type and address */
 	T_CALL_SUBCASE(check_geterror, r, "return {}", "table: ");
-	/* a working __tostring carries the ruleset's own message */
+	/* A working __tostring carries the ruleset's own message */
 	T_CALL_SUBCASE(
 		check_geterror, r,
 		"return setmetatable({ code = 7 }, { __tostring = "
 		"function(self) return 'denied code=' .. self.code end })",
 		"denied code=7");
-	/* one that raises degrades to the description of the object */
+	/* One that raises degrades to the description of the object */
 	T_CALL_SUBCASE(
 		check_geterror, r,
 		"return setmetatable({}, { __tostring = "
 		"function() error('tostring boom') end })",
 		"(unprintable table: ");
 
-	/* with the stack full there is no room to even read the stored object */
+	/* With the stack full there is no room to even read the stored object */
 	lua_settop(L, 0);
 	lua_newtable(L);
 	lua_rawseti(L, LUA_REGISTRYINDEX, RIDX_LASTERROR);
@@ -2151,7 +2186,7 @@ T_DECLARE_CASE(ruleset_geterror_variants)
 	T_EXPECT_STREQ(ruleset_geterror(r, NULL), "(unprintable error object)");
 	lua_settop(L, 0);
 
-	/* out of memory defeats the rendering and the store alike, and the
+	/* Out of memory defeats the rendering and the store alike, and the
 	 * failure must not escape as a raise either */
 	g_alloc.alloc = lua_getallocf(L, &g_alloc.ud);
 	lua_setallocf(L, failing_alloc, g_alloc.ud);
@@ -2161,7 +2196,7 @@ T_DECLARE_CASE(ruleset_geterror_variants)
 	lua_setallocf(L, g_alloc.alloc, g_alloc.ud);
 	T_EXPECT_STREQ(err, "(unprintable error object)");
 	T_EXPECT_EQ(len, strlen(err));
-	/* the store never happened, so the object is still what is on record */
+	/* The store never happened, so the object is still what is on record */
 	T_EXPECT_EQ(
 		lua_rawgeti(L, LUA_REGISTRYINDEX, RIDX_LASTERROR), LUA_TTABLE);
 	lua_pop(L, 1);
@@ -2206,7 +2241,7 @@ T_DECLARE_CASE(ruleset_traceback_config_reports_stack_traceback)
 		/* A change after construction must affect both traceback paths. */
 		conf.traceback = traceback[i];
 
-		/* the synchronous path: ruleset_pcallv()'s own errfunc, whose
+		/* The synchronous path: ruleset_pcallv()'s own errfunc, whose
 		 * result is stored as the last error */
 		T_EXPECT(!ruleset_invoke(
 			r,
@@ -2217,7 +2252,7 @@ T_DECLARE_CASE(ruleset_traceback_config_reports_stack_traceback)
 			strstr(err, "stack traceback:") != NULL,
 			(int)traceback[i]);
 
-		/* the asynchronous path: the errfunc aux_async() installs decorates
+		/* The asynchronous path: the errfunc aux_async() installs decorates
 		 * the handler's error before request_finish() logs it; the request
 		 * itself is still rejected either way */
 		T_EXPECT(install_ruleset(r, ruleset_chunk));
@@ -2333,12 +2368,12 @@ T_DECLARE_CASE(ruleset_isvalid_tracks_loaded_table)
 	struct ruleset *const r = new_ruleset(_t_, &loop, &conf);
 	char path[] = TEST_TMPDIR "/ruleset_test_XXXXXX";
 
-	/* a fresh ruleset has no `ruleset' global yet */
+	/* A fresh ruleset has no `ruleset' global yet */
 	T_EXPECT(!ruleset_isvalid(r));
 
 	T_CHECK(write_tempfile(_t_, path, script) == 0);
 	T_EXPECT(ruleset_loadfile(r, path));
-	/* after loading a table-returning script it is valid */
+	/* After loading a table-returning script it is valid */
 	T_EXPECT(ruleset_isvalid(r));
 
 	free_ruleset(loop, r);
@@ -2349,7 +2384,7 @@ T_DECLARE_CASE(ruleset_isvalid_tracks_loaded_table)
  * raises for any undefined name, and still carry no `ruleset' field. The
  * validity check after the load must then read "no ruleset installed" instead
  * of letting the raise escape to the panic handler, which aborts the daemon.
- * The lookup still honours __index, like the hook dispatch it gates.
+ * The lookup still honors __index, like the hook dispatch it gates.
  */
 T_DECLARE_CASE(ruleset_isvalid_survives_raising_global_lookup)
 {
@@ -2372,7 +2407,7 @@ T_DECLARE_CASE(ruleset_isvalid_survives_raising_global_lookup)
 		strstr(ruleset_geterror(r, NULL), "undefined global ruleset") !=
 		NULL);
 
-	/* an __index that supplies the table makes it valid */
+	/* An __index that supplies the table makes it valid */
 	T_EXPECT(ruleset_pcall(
 		r, cfunc_loadconfig, 1, 0,
 		(void *)string_stream_open(
@@ -2414,7 +2449,7 @@ T_DECLARE_CASE(ruleset_api_results_survive_oom)
 	const char *s;
 
 	T_EXPECT(install_ruleset(r, chunk));
-	/* unarmed, each number arrives as its string form */
+	/* Unarmed, each number arrives as its string form */
 	s = ruleset_stats(r, 1.0, NULL, &len);
 	T_CHECK(s != NULL);
 	T_EXPECT_MEMEQ(s, "1.5", len);
@@ -2425,7 +2460,7 @@ T_DECLARE_CASE(ruleset_api_results_survive_oom)
 	T_CHECK(s != NULL);
 	T_EXPECT_MEMEQ(s, "3.5", len);
 
-	/* keep any incidental collection from spending the failure elsewhere */
+	/* Keep any incidental collection from spending the failure elsewhere */
 	(void)lua_gc(L, LUA_GCSTOP, 0);
 	g_alloc.alloc = lua_getallocf(L, &g_alloc.ud);
 	lua_setallocf(L, failing_alloc, g_alloc.ud);
@@ -2439,7 +2474,7 @@ T_DECLARE_CASE(ruleset_api_results_survive_oom)
 	lua_setallocf(L, g_alloc.alloc, g_alloc.ud);
 	(void)lua_gc(L, LUA_GCRESTART, 0);
 
-	/* each failure is reported as one, not raised */
+	/* Each failure is reported as one, not raised */
 	T_EXPECT_EQ(stats, NULL);
 	T_EXPECT_EQ(metrics, NULL);
 	T_CHECK(healthy != NULL);
@@ -2505,10 +2540,10 @@ T_DECLARE_CASE(ruleset_loadconfig_late_memlimit_failure_is_atomic)
 	struct ev_loop *loop = NULL;
 	struct ruleset *const r = new_ruleset(_t_, &loop, &conf);
 
-	/* no ruleset is installed to start with */
+	/* No ruleset is installed to start with */
 	T_EXPECT(!ruleset_isvalid(r));
 
-	/* a config that would replace both the ruleset table and the config
+	/* A config that would replace both the ruleset table and the config
 	 * fields, but whose memlimit is too large to represent in KiB */
 	char src[256];
 	const long long huge = ((long long)INT_LEAST32_MAX >> 10) + 1;
@@ -2522,9 +2557,9 @@ T_DECLARE_CASE(ruleset_loadconfig_late_memlimit_failure_is_atomic)
 	T_CHECK(write_tempfile(_t_, path, src) == 0);
 
 	T_EXPECT(!ruleset_loadconfig(r, path));
-	/* the config fields were not committed before the memlimit failure */
+	/* The config fields were not committed before the memlimit failure */
 	T_EXPECT_EQ(conf.max_sessions, 7);
-	/* nor was the new ruleset table installed */
+	/* Nor was the new ruleset table installed */
 	T_EXPECT(!ruleset_isvalid(r));
 
 	free_ruleset(loop, r);
@@ -2611,7 +2646,7 @@ T_DECLARE_CASE(cfunc_metrics_returns_string_when_defined_and_nil_when_absent)
 	size_t len;
 	const char *s;
 
-	/* with ruleset.metrics defined: returns the string */
+	/* With ruleset.metrics defined: returns the string */
 	T_EXPECT(ruleset_pcall(
 		r, cfunc_update, 3, 0, NULL, "=test",
 		(void *)string_stream_open(&stream, with_metrics_chunk)));
@@ -2623,7 +2658,7 @@ T_DECLARE_CASE(cfunc_metrics_returns_string_when_defined_and_nil_when_absent)
 	T_EXPECT_MEMEQ(s, "custom_metric 1\n", len);
 	lua_pop(r->L, 1);
 
-	/* without ruleset.metrics defined: stack has nil (nresults=1 pads) */
+	/* Without ruleset.metrics defined: stack has nil (nresults=1 pads) */
 	T_EXPECT(ruleset_pcall(
 		r, cfunc_update, 3, 0, NULL, "=test",
 		(void *)string_stream_open(&stream, without_metrics_chunk)));
@@ -2782,7 +2817,7 @@ T_DECLARE_CASE(cfunc_request_credentials_carry_null_bytes)
 			.password = "pass\0y",
 			.password_len = 6,
 		},
-		/* the prefix a lost length would truncate them to */
+		/* The prefix a lost length would truncate them to */
 		{
 			.username = "us",
 			.username_len = 2,
@@ -2914,7 +2949,7 @@ T_DECLARE_CASE(cfunc_request_logs_error_that_cannot_be_rendered)
 		wait_until(loop, request_fired, &result, TEST_WAIT_SEC);
 	logcap_stop();
 	T_EXPECT(fired);
-	/* the request is still rejected, as it always was */
+	/* The request is still rejected, as it always was */
 	T_EXPECT_EQ(result.req, NULL);
 	T_EXPECT(
 		strstr(g_logcap.buf, "ruleset error: (unprintable table: ") !=
@@ -3095,7 +3130,7 @@ T_DECLARE_CASE(cfunc_rpcall_result_survives_gc_before_read)
 	 * use-after-free. */
 	lua_gc(r->L, LUA_GCCOLLECT, 0);
 
-	/* the leading ok=true flag must survive too (see the pinned-shape test
+	/* The leading ok=true flag must survive too (see the pinned-shape test
 	 * above); assert the exact prefix rather than a bare "return " */
 	static const char prefix[] = "return true,\"";
 	T_CHECK(result.resultlen >= sizeof(prefix) - 1);
@@ -3169,8 +3204,8 @@ T_DECLARE_CASE(cfunc_rpcall_chunk_error_reports_failure)
 
 	ev_init(&cb.w_finish, rpcall_finish_cb);
 	cb.w_finish.data = &result;
-	/* a chunk that raises must surface as an rpcall failure, not a
-	 * marshalled (false, "boom") "successful" result */
+	/* A chunk that raises must surface as an rpcall failure, not a
+	 * marshaled (false, "boom") "successful" result */
 	T_EXPECT(ruleset_pcall(
 		r, cfunc_rpcall, 3, 1, (void *)&state,
 		(void *)string_stream_open(&stream, "error('boom')"),
@@ -3339,13 +3374,11 @@ T_DECLARE_CASE(ruleset_resume_idle_pool_oom_without_forward_context)
 }
 
 /*
- * Regression: the finish closures skipped everything once the consumer was
- * gone -- the client cancelled, or await.forward() committed the request --
- * and the error line sat below that early return. The finish closure is the
- * only place a routine's error is reported, so a handler that raised after
- * its client went away left no trace at any log level. Nothing may be
- * delivered to the torn-down consumer, but the error must still be logged; a
- * routine that ends normally there stays silent.
+ * Regression: finish closures returned before logging errors when the client
+ * had canceled or await.forward() had committed the request. Since only the
+ * finish closure reports a routine's error, this hid failures after the client
+ * disconnected. Log the error without delivering anything to the closed
+ * consumer; normal completion must remain silent.
  */
 T_DECLARE_CASE(cfunc_request_finish_logs_error_after_cancel)
 {
@@ -3386,12 +3419,12 @@ T_DECLARE_CASE(cfunc_request_finish_logs_error_after_cancel)
 		state = NULL;
 		T_EXPECT(ruleset_route(r, &state, "127.0.0.1:80", NULL, &cb));
 		T_CHECK(state != NULL);
-		/* the client goes away while the handler waits */
+		/* The client goes away while the handler waits */
 		ruleset_cancel(loop, state);
 		logcap_start(LOG_LEVEL_ERROR);
 		resume_hooked_routine(r);
 		logcap_stop();
-		/* nothing is delivered to the cancelled consumer */
+		/* Nothing is delivered to the canceled consumer */
 		T_EXPECT(!ev_is_pending(&cb.w_finish));
 		T_EXPECT(!result.fired);
 		if (fail[i]) {
@@ -3438,7 +3471,7 @@ T_DECLARE_CASE(cfunc_rpcall_finish_logs_error_after_cancel)
 	T_EXPECT(ruleset_rpcall(
 		r, &state, string_stream_open(&stream, rpcall_chunk), &cb));
 	T_CHECK(state != NULL);
-	/* the HTTP client disconnects mid-chunk */
+	/* The HTTP client disconnects mid-chunk */
 	ruleset_cancel(loop, state);
 	logcap_start(LOG_LEVEL_ERROR);
 	resume_hooked_routine(r);
@@ -3483,14 +3516,14 @@ T_DECLARE_CASE(cfunc_rpcall_syntax_error_does_not_leak_thread)
 		r, cfunc_rpcall, 3, 1, (void *)&state,
 		(void *)string_stream_open(&stream, "return ("), (void *)&cb));
 	T_EXPECT_EQ(r->vmstats.num_thread_active, 0);
-	/* the callback must never fire for a chunk that did not load */
+	/* The callback must never fire for a chunk that did not load */
 	T_EXPECT(!result.fired);
 
 	free_ruleset(loop, r);
 }
 
 /* Fail forward registration after a fresh or reused coroutine is checked out,
- * including Lua's emergency-GC retry. Cancelling and collecting the failed
+ * including Lua's emergency-GC retry. Canceling and collecting the failed
  * startup must balance the count and remove its raw forward-context entry. */
 T_DECLARE_CASE(cfunc_request_startup_oom_releases_checkedout_thread)
 {
@@ -3743,7 +3776,7 @@ T_DECLARE_CASE(ruleset_state_gc_completes_orphaned_async_ops)
 		.callback = &req_cb,
 	};
 
-	/* the rpcall arm */
+	/* The rpcall arm */
 	ev_init(&rpc_cb.w_finish, rpcall_finish_cb);
 	rpc_cb.w_finish.data = &rpc_result;
 	T_EXPECT(ruleset_pcall(
@@ -3754,7 +3787,7 @@ T_DECLARE_CASE(ruleset_state_gc_completes_orphaned_async_ops)
 	lua_pop(r->L, 1);
 	T_CHECK(state != NULL);
 	T_EXPECT_EQ(state->cb, &rpc_cb);
-	/* the operation is suspended: nothing has completed it */
+	/* The operation is suspended: nothing has completed it */
 	T_EXPECT(!ev_is_pending(&rpc_cb.w_finish));
 	T_EXPECT(!rpc_result.fired);
 
@@ -3765,7 +3798,7 @@ T_DECLARE_CASE(ruleset_state_gc_completes_orphaned_async_ops)
 	rpc_cb.rpcall.result = "stale";
 	rpc_cb.rpcall.resultlen = sizeof("stale") - 1;
 
-	/* dropping the last reference must hand the callback back rather than
+	/* Dropping the last reference must hand the callback back rather than
 	 * strand the consumer; state_complete() also detaches the caller's own
 	 * storage slot synchronously */
 	lua_gc(r->L, LUA_GCCOLLECT, 0);
@@ -3776,7 +3809,7 @@ T_DECLARE_CASE(ruleset_state_gc_completes_orphaned_async_ops)
 	T_EXPECT_EQ(rpc_result.result, NULL);
 	T_EXPECT_EQ(rpc_result.resultlen, (size_t)0);
 
-	/* the request arm, where the same finalizer clears request.req */
+	/* The request arm, where the same finalizer clears request.req */
 	T_EXPECT(install_ruleset(r, yield_chunk));
 	ev_init(&req_cb.w_finish, request_finish_cb);
 	req_cb.w_finish.data = &req_result;
@@ -3787,7 +3820,7 @@ T_DECLARE_CASE(ruleset_state_gc_completes_orphaned_async_ops)
 	T_EXPECT_EQ(state->cb, &req_cb);
 	T_EXPECT(!ev_is_pending(&req_cb.w_finish));
 
-	/* the same sentinel idea on the request arm: a delivered request the
+	/* The same sentinel idea on the request arm: a delivered request the
 	 * finalizer must replace with NULL, so the consumer is not handed one
 	 * nobody owns */
 	struct dialreq *const seed = dialreq_new(NULL, 0);
@@ -3858,7 +3891,7 @@ T_DECLARE_CASE(cfunc_loadconfig_extracts_ruleset_and_settings)
 		(void *)string_stream_open(
 			&stream,
 			"return { ruleset = { tag = 1 }, memlimit = 4, traceback = true }")));
-	/* the `ruleset' table is promoted to the global and removed from the
+	/* The `ruleset' table is promoted to the global and removed from the
 	 * config table; memlimit (MiB) and traceback land in conf */
 	lua_getglobal(r->L, "ruleset");
 	T_EXPECT(lua_istable(r->L, -1));
@@ -3896,47 +3929,84 @@ T_DECLARE_CASE(cfunc_reloadconfig_refuses_before_commit)
 	conf.max_sessions = 7;
 	struct ev_loop *loop = NULL;
 	struct ruleset *const r = new_ruleset(_t_, &loop, &conf);
-	struct string_stream stream;
+	struct dialreq *basereq = NULL;
 
-	/* no ruleset installed, and the table brings none */
-	T_EXPECT(!ruleset_pcall(
-		r, cfunc_reloadconfig, 1, 0,
-		(void *)string_stream_open(
-			&stream,
-			"return { auth_required = true, max_sessions = 9 }")));
+	/* No ruleset installed, and the table brings none */
+	T_EXPECT(!load_config_chunk(
+		r, "return { auth_required = true, max_sessions = 9 }",
+		&basereq));
 	T_EXPECT(!conf.auth_required);
 	T_EXPECT_EQ(conf.max_sessions, 7);
 	T_EXPECT(!ruleset_isvalid(r));
 
-	/* the table installs one */
-	T_EXPECT(ruleset_pcall(
-		r, cfunc_reloadconfig, 1, 0,
-		(void *)string_stream_open(
-			&stream,
-			"return { auth_required = true, ruleset = { tag = 1 } }")));
+	/* The table installs one */
+	T_EXPECT(load_config_chunk(
+		r, "return { auth_required = true, ruleset = { tag = 1 } }",
+		&basereq));
 	T_EXPECT(conf.auth_required);
 	T_EXPECT_EQ(ruleset_tag(r->L), 1);
 
-	/* the ruleset already installed stays in place */
-	T_EXPECT(ruleset_pcall(
-		r, cfunc_reloadconfig, 1, 0,
-		(void *)string_stream_open(
-			&stream, "return { max_sessions = 9 }")));
+	/* The ruleset already installed stays in place */
+	T_EXPECT(load_config_chunk(r, "return { max_sessions = 9 }", &basereq));
 	T_EXPECT(conf.auth_required);
 	T_EXPECT_EQ(conf.max_sessions, 9);
 	T_EXPECT_EQ(ruleset_tag(r->L), 1);
 
-	/* a listener change is refused along with the ruleset it carries */
-	T_EXPECT(!ruleset_pcall(
-		r, cfunc_reloadconfig, 1, 0,
-		(void *)string_stream_open(
-			&stream,
-			"return { listen = '127.0.0.1:1081', max_sessions = 11, "
-			"ruleset = { tag = 2 } }")));
+	/* A listener change is refused along with the ruleset it carries */
+	T_EXPECT(!load_config_chunk(
+		r,
+		"return { listen = '127.0.0.1:1081', max_sessions = 11, "
+		"ruleset = { tag = 2 } }",
+		&basereq));
 	T_EXPECT_STREQ(conf.listen, "127.0.0.1:1080");
 	T_EXPECT_EQ(conf.max_sessions, 9);
 	T_EXPECT_EQ(ruleset_tag(r->L), 1);
 
+	free_ruleset(loop, r);
+}
+
+T_DECLARE_CASE(ruleset_reloadconfig_replaces_route_atomically)
+{
+	static struct config conf;
+	conf = make_conf();
+	conf.forward = "localhost:80";
+	struct ev_loop *loop = NULL;
+	struct ruleset *r = new_ruleset(_t_, &loop, &conf);
+	struct dialreq *basereq = NULL;
+	char valid[] = TEST_TMPDIR "/reload_route_XXXXXX";
+	T_CHECK(write_tempfile(
+			_t_, valid,
+			"return { forward = 'localhost:81', proxy = 'http://localhost:82', ruleset = { tag = 1 } }") ==
+		0);
+	T_EXPECT(ruleset_reloadconfig(r, valid, &basereq));
+	T_EXPECT(basereq != NULL);
+	T_EXPECT_EQ(r->basereq, basereq);
+	T_EXPECT_EQ(basereq->addr.port, 81);
+	T_EXPECT_EQ(basereq->num_proxy, (size_t)1);
+	T_EXPECT_EQ(basereq->proxy[0].addr.port, 82);
+	struct dialreq *old = basereq;
+	char *old_strings = conf.strings;
+	static const char *const invalid[] = {
+		"return { forward = 'missing-port', ruleset = { tag = 2 } }",
+		"return { proxy = 'invalid-proxy', ruleset = { tag = 3 } }",
+	};
+	for (size_t i = 0; i < ARRAY_SIZE(invalid); i++) {
+		char path[] = TEST_TMPDIR "/bad_route_XXXXXX";
+		T_CHECK(write_tempfile(_t_, path, invalid[i]) == 0);
+		T_EXPECT(!ruleset_reloadconfig(r, path, &basereq));
+		T_EXPECT(
+			strstr(ruleset_geterror(r, NULL),
+			       "outbound configuration") != NULL);
+		T_EXPECT_EQ(r->basereq, old);
+		T_EXPECT_EQ(basereq, old);
+		T_EXPECT_EQ(conf.strings, old_strings);
+		T_EXPECT_STREQ(conf.forward, "localhost:81");
+		T_EXPECT_STREQ(conf.proxy, "http://localhost:82");
+		T_EXPECT_EQ(ruleset_tag(r->L), 1);
+	}
+	T_EXPECT(ruleset_reloadconfig(r, valid, &basereq));
+	T_EXPECT_EQ(r->basereq, basereq);
+	T_EXPECT_EQ(num_live_requests, (size_t)1);
 	free_ruleset(loop, r);
 }
 
@@ -4045,7 +4115,7 @@ T_DECLARE_CASE(cfunc_loadconfig_rejects_memlimit_overflow)
 		strstr(ruleset_geterror(r, NULL), "failed to load fields") !=
 		NULL);
 
-	/* a non-integer memlimit is rejected by field name, including the float
+	/* A non-integer memlimit is rejected by field name, including the float
 	 * and numeric-string forms an argument checker would coerce */
 	static const char *const non_integer[] = {
 		"return { memlimit = 1.5 }",  "return { memlimit = 2.0 }",
@@ -4064,7 +4134,7 @@ T_DECLARE_CASE(cfunc_loadconfig_rejects_memlimit_overflow)
 	}
 	T_EXPECT_EQ(conf.memlimit, 0);
 
-	/* the boundary value itself is accepted */
+	/* The boundary value itself is accepted */
 	(void)snprintf(
 		chunk, sizeof(chunk), "return { memlimit = %jd }",
 		(intmax_t)(INT_LEAST32_MAX >> 10));
@@ -4090,7 +4160,7 @@ T_DECLARE_CASE(cfunc_healthy_returns_hook_result_and_nil_when_absent)
 	struct ruleset *const r = new_ruleset(_t_, &loop, &conf);
 	struct string_stream stream;
 
-	/* hook present: cfunc_healthy calls it and returns its result */
+	/* Hook present: cfunc_healthy calls it and returns its result */
 	T_EXPECT(ruleset_pcall(
 		r, cfunc_update, 3, 0, NULL, "=test",
 		(void *)string_stream_open(&stream, with_healthy_chunk)));
@@ -4099,7 +4169,7 @@ T_DECLARE_CASE(cfunc_healthy_returns_hook_result_and_nil_when_absent)
 	T_EXPECT(lua_toboolean(r->L, -1));
 	lua_pop(r->L, 1);
 
-	/* hook absent: cfunc_healthy returns nothing (nresults=1 pads to nil) */
+	/* Hook absent: cfunc_healthy returns nothing (nresults=1 pads to nil) */
 	T_EXPECT(ruleset_pcall(
 		r, cfunc_update, 3, 0, NULL, "=test",
 		(void *)string_stream_open(&stream, without_healthy_chunk)));
@@ -4120,13 +4190,13 @@ T_DECLARE_CASE(cfunc_check_memlimit_collects_when_over_limit)
 	struct string_stream stream;
 	lua_State *const L = r->L;
 
-	/* a ruleset table must exist so the cfunc entry point's hook lookup does
+	/* A ruleset table must exist so the cfunc entry point's hook lookup does
 	 * not index a nil global; cfunc_metrics runs check_memlimit first */
 	T_EXPECT(ruleset_pcall(
 		r, cfunc_update, 3, 0, NULL, "=test",
 		(void *)string_stream_open(&stream, "return {}")));
 
-	/* accumulate collectable garbage with the collector stopped so the live
+	/* Accumulate collectable garbage with the collector stopped so the live
 	 * count sits well above a small limit */
 	lua_gc(L, LUA_GCCOLLECT, 0);
 	lua_gc(L, LUA_GCSTOP, 0);
@@ -4145,11 +4215,11 @@ T_DECLARE_CASE(cfunc_check_memlimit_collects_when_over_limit)
 		T_EXPECT_EQ(lua_gc(L, LUA_GCCOUNT, 0), before_kb);
 	}
 
-	/* a 1 MiB limit is far below current usage, so the next cfunc entry
+	/* A 1 MiB limit is far below current usage, so the next cfunc entry
 	 * point must take check_memlimit's enforcement branch (LUA_GCCOLLECT) */
 	conf.memlimit = 1;
 	T_EXPECT(ruleset_pcall(r, cfunc_metrics, 0, 1));
-	lua_pop(L, 1); /* metrics hook absent: padded nil */
+	lua_pop(L, 1); /* Metrics hook absent: padded nil */
 	const int after_kb = lua_gc(L, LUA_GCCOUNT, 0);
 	T_EXPECT(after_kb < before_kb);
 
@@ -4176,7 +4246,7 @@ T_DECLARE_CASE(cfunc_check_memlimit_counts_buffer_built_strings)
 		r, cfunc_update, 3, 0, NULL, "=test",
 		(void *)string_stream_open(&stream, "return {}")));
 
-	/* build 256 strings of 8 KiB through table.concat's buffer, then drop
+	/* Build 256 strings of 8 KiB through table.concat's buffer, then drop
 	 * them all at once, leaving them as garbage the collector has not seen */
 	lua_gc(L, LUA_GCCOLLECT, 0);
 	lua_gc(L, LUA_GCSTOP, 0);
@@ -4190,15 +4260,15 @@ T_DECLARE_CASE(cfunc_check_memlimit_counts_buffer_built_strings)
 	const int limit_mb = (int)(before >> 20);
 	T_CHECK(limit_mb > 0);
 #if LUA_VERSION_NUM >= 505
-	/* the built strings are outside Lua's count, so it sits below the limit */
+	/* The built strings are outside Lua's count, so it sits below the limit */
 	T_EXPECT(lua_gc(L, LUA_GCCOUNT, 0) < limit_mb * 1024);
 #endif
 
-	/* the allocator's total has reached the limit: the next cfunc entry
+	/* The allocator's total has reached the limit: the next cfunc entry
 	 * point must collect, returning the built strings to the allocator */
 	conf.memlimit = limit_mb;
 	T_EXPECT(ruleset_pcall(r, cfunc_metrics, 0, 1));
-	lua_pop(L, 1); /* metrics hook absent: padded nil */
+	lua_pop(L, 1); /* Metrics hook absent: padded nil */
 	const size_t after = r->vmstats.byt_allocated;
 	T_EXPECT(after + (size_t)256 * 8192 < before);
 
@@ -4359,6 +4429,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(cfunc_request_malformed_dial_spec_is_rejected),
 	T_CASE(cfunc_loadconfig_extracts_ruleset_and_settings),
 	T_CASE(cfunc_reloadconfig_refuses_before_commit),
+	T_CASE(ruleset_reloadconfig_replaces_route_atomically),
 	T_CASE(cfunc_loadconfig_rejects_non_table),
 	T_CASE(cfunc_loadconfig_traceback_reaches_the_chunk),
 	T_CASE(cfunc_loadfile_rejects_non_table),

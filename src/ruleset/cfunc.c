@@ -5,6 +5,7 @@
 
 #include "base.h"
 #include "conf.h"
+#include "dialer.h"
 #include "ruleset.h"
 
 #include "io/stream.h"
@@ -109,13 +110,13 @@ static struct dialreq *request_todialreq(lua_State *restrict L)
 		 * op. */
 		lua_pushcfunction(L, protected_todialreq);
 		lua_rotate(L, 2, 1);
-		/* lua stack: ok protected_todialreq arg1 ... argN */
+		/* Lua stack: ok protected_todialreq arg1 ... argN */
 		if (lua_pcall(L, n, 1, 0) == LUA_OK) {
 			req = lua_touserdata(L, -1);
 		}
 	}
 	if (req == NULL) {
-		/* the routine gave up without forwarding: reject by policy */
+		/* The routine gave up without forwarding: reject by policy */
 		LOGD("ruleset: request rejected");
 	}
 	return req;
@@ -126,10 +127,10 @@ static int request_finish(lua_State *restrict L)
 {
 	struct ruleset_state *restrict state =
 		lua_touserdata(L, lua_upvalueindex(1));
-	/* clear the forward context as the routine finishes */
+	/* Clear the forward context as the routine finishes */
 	aux_setforward(L, L, NULL);
 	const bool ok = lua_toboolean(L, 1);
-	/* A NULL callback means the consumer is gone -- the client cancelled, or
+	/* A NULL callback means the consumer is gone -- the client canceled, or
 	 * await.forward() already committed the request -- so there is nothing
 	 * to deliver, but an error the routine raised is still reported below. */
 	if (state->cb != NULL) {
@@ -141,7 +142,7 @@ static int request_finish(lua_State *restrict L)
 		state_complete(L, state);
 	}
 	if (!ok) {
-		/* log the error only after completing: rendering the error
+		/* Log the error only after completing: rendering the error
 		 * object runs its __tostring, which must not observe a
 		 * half-finished op */
 		LOGE_F("ruleset error: %s", aux_errmsg(L, 2));
@@ -186,18 +187,18 @@ int cfunc_request(lua_State *restrict L)
 	lua_pushstring(L, request);
 	push_credential(L, creds->username, creds->username_len);
 	push_credential(L, creds->password, creds->password_len);
-	/* lua stack: state finish ruleset func request username password */
+	/* Lua stack: state finish ruleset func request username password */
 
 	/* Prepare arguments before checking out a coroutine. Its lifecycle
 	 * guard also covers failure while registering the forward context. */
 	lua_State *restrict co = aux_getthread(L);
 	lua_insert(L, 2);
-	/* lua stack: state co finish ruleset func request username password */
+	/* Lua stack: state co finish ruleset func request username password */
 
 	state->cb = in_cb;
 	*pstate = state;
 	state->selfptr = (struct ruleset_state **)pstate;
-	/* register the request for await.forward() */
+	/* Register the request for await.forward() */
 	aux_setforward(L, co, state);
 	const int status = aux_async(co, L, 3, -6);
 	if (status != LUA_OK && status != LUA_YIELD) {
@@ -222,7 +223,7 @@ int cfunc_loadfile(lua_State *restrict L)
 	lua_pushliteral(L, "ruleset");
 	lua_call(L, 1, 1);
 	if (!lua_istable(L, -1)) {
-		/* a non-table result would install a broken global ruleset that
+		/* A non-table result would install a broken global ruleset that
 		 * only fails later per-request; reject it now, like cfunc_update */
 		return luaL_error(
 			L, "ruleset: expected table, got %s",
@@ -241,8 +242,9 @@ static int install_ruleset(lua_State *restrict L)
 }
 
 /* Shared body of loadconfig() and reloadconfig(). */
-static int loadconfig(lua_State *restrict L, const bool reload)
+static int loadconfig(lua_State *restrict L, struct dialreq **basereq)
 {
+	const bool reload = basereq != NULL;
 	check_memlimit(L);
 	ASSERT(lua_gettop(L) == 1);
 	struct io_stream *restrict const s = lua_touserdata(L, 1);
@@ -265,7 +267,7 @@ static int loadconfig(lua_State *restrict L, const bool reload)
 	 * The config table stays on top for conf_loadfromtable. */
 	struct ruleset *restrict r = aux_getruleset(L);
 
-	/* validate the `ruleset` table and remove it from the config table so
+	/* Validate the `ruleset` table and remove it from the config table so
 	 * conf_loadfromtable never sees it; keep its value on the stack to install
 	 * after the staged config validates */
 	lua_getfield(L, 1, "ruleset");
@@ -279,7 +281,7 @@ static int loadconfig(lua_State *restrict L, const bool reload)
 		lua_pushnil(L);
 		lua_setfield(L, 1, "ruleset");
 	}
-	/* a reload installs no ruleset of its own when the table carries none,
+	/* A reload installs no ruleset of its own when the table carries none,
 	 * but keeps the one in place */
 	bool will_have_ruleset = has_ruleset;
 	if (reload && !has_ruleset) {
@@ -306,7 +308,18 @@ static int loadconfig(lua_State *restrict L, const bool reload)
 	if (!ok) {
 		return luaL_error(L, "config: failed to load fields");
 	}
-	lua_pop(L, 1); /* config table: key and ruleset value remain */
+	lua_pop(L, 1); /* Config table: key and ruleset value remain */
+
+	struct dialreq *replacement = NULL;
+	if (reload) {
+		replacement = dialreq_parse(staged.forward, staged.proxy);
+		if (replacement == NULL) {
+			free(staged.strings);
+			return luaL_error(
+				L,
+				"config: unable to parse outbound configuration");
+		}
+	}
 
 	/* Install the global before changing live C state; lua_setglobal may
 	 * invoke __newindex or allocate even though every field was validated. */
@@ -321,6 +334,7 @@ static int loadconfig(lua_State *restrict L, const bool reload)
 		if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
 			/* Release native ownership before rollback, which can itself
 			 * allocate when __newindex raised without storing the field. */
+			dialreq_free(replacement);
 			free(staged.strings);
 			/* A raising __newindex may already have stored the new
 			 * field. Restore its prior raw value without invoking it. */
@@ -334,19 +348,29 @@ static int loadconfig(lua_State *restrict L, const bool reload)
 	}
 	free(r->conf->strings);
 	*r->conf = staged;
+	if (reload) {
+		r->basereq = replacement;
+		dialreq_free(*basereq);
+		*basereq = replacement;
+	}
 	return 0;
 }
 
 /* loadconfig() */
 int cfunc_loadconfig(lua_State *restrict L)
 {
-	return loadconfig(L, false);
+	return loadconfig(L, NULL);
 }
 
-/* reloadconfig() */
+/* reloadconfig(stream, basereq) */
 int cfunc_reloadconfig(lua_State *restrict L)
 {
-	return loadconfig(L, true);
+	ASSERT(lua_gettop(L) == 2);
+	struct dialreq **const basereq =
+		(struct dialreq **)lua_touserdata(L, 2);
+	ASSERT(basereq != NULL);
+	lua_pop(L, 1);
+	return loadconfig(L, basereq);
 }
 
 /* invoke(codestream) */
@@ -375,7 +399,7 @@ static int build_rpcall_result(lua_State *restrict L)
 	lua_pushliteral(L, "return ");
 	lua_getglobal(L, "marshal");
 	lua_rotate(L, 1, 2);
-	/* lua stack: "return " marshal ... */
+	/* Lua stack: "return " marshal ... */
 	lua_call(L, n, 1);
 	lua_concat(L, 2);
 	/* A __concat result can be a number; convert while still protected. */
@@ -390,28 +414,28 @@ static int rpcall_finish(lua_State *restrict L)
 		lua_touserdata(L, lua_upvalueindex(1));
 	/* finish(ok, ...): a false ok means the rpc chunk raised, leaving
 	 * (false, errmsg) on the stack. Surface that as an rpcall failure
-	 * instead of marshalling it as a successful (false, "...") result. */
+	 * instead of marshaling it as a successful (false, "...") result. */
 	if (!lua_toboolean(L, 1)) {
-		/* a NULL callback means the client is gone: there is no failure
+		/* A NULL callback means the client is gone: there is no failure
 		 * to deliver, but the error is still reported */
 		if (state->cb != NULL) {
 			state->cb->rpcall.result = NULL;
 			state->cb->rpcall.resultlen = 0;
 			state_complete(L, state);
 		}
-		/* log after completing: rendering the error object runs its
+		/* Log after completing: rendering the error object runs its
 		 * __tostring, which must not observe a half-finished op */
 		LOGE_F("ruleset rpcall: %s", aux_errmsg(L, 2));
 		return 0;
 	}
 	if (state->cb == NULL) {
-		/* the client is gone: nobody reads the result */
+		/* The client is gone: nobody reads the result */
 		return 0;
 	}
 	const int n = lua_gettop(L);
 	lua_pushcfunction(L, build_rpcall_result);
 	lua_insert(L, 1);
-	/* lua stack: build_rpcall_result ok ... */
+	/* Lua stack: build_rpcall_result ok ... */
 	if (lua_pcall(L, n, 1, 0) != LUA_OK) {
 		/* result-building (marshal, concat, OOM) can raise; report a failed
 		 * result rather than letting the error escape and leave the
@@ -419,14 +443,14 @@ static int rpcall_finish(lua_State *restrict L)
 		state->cb->rpcall.result = NULL;
 		state->cb->rpcall.resultlen = 0;
 		state_complete(L, state);
-		/* log after completing: rendering the error object runs its
+		/* Log after completing: rendering the error object runs its
 		 * __tostring, which must not observe a half-finished op */
 		LOGE_F("ruleset rpcall: %s", aux_errmsg(L, -1));
 		return 0;
 	}
 	size_t len;
 	const char *s = lua_tolstring(L, -1, &len);
-	/* Copy the marshalled result into a C-owned buffer: `s` borrows Lua
+	/* Copy the marshaled result into a C-owned buffer: `s` borrows Lua
 	 * memory freed once this closure returns, but rpcall_cb() reads it later
 	 * from the deferred event. The consumer takes ownership and frees it. */
 	char *result = malloc(len);
@@ -464,13 +488,13 @@ int cfunc_rpcall(lua_State *restrict L)
 	if (aux_load(L, stream, "=(rpc)")) {
 		return lua_error(L);
 	}
-	/* lua stack: state finish chunk */
+	/* Lua stack: state finish chunk */
 	aux_setsandboxenv(L);
 
 	/* Compile and prepare the sandbox before checking out a coroutine. */
 	lua_State *restrict co = aux_getthread(L);
 	lua_insert(L, 2);
-	/* lua stack: state co finish chunk */
+	/* Lua stack: state co finish chunk */
 
 	state->cb = in_cb;
 	*pstate = state;
@@ -509,11 +533,11 @@ static int package_replace(lua_State *restrict L)
 	} else {
 		lua_pop(L, 1);
 	}
-	/* open function */
+	/* Open function */
 	lua_pushvalue(L, idx_openf);
-	/* argument to open function */
+	/* Argument to open function */
 	lua_pushvalue(L, idx_modname);
-	/* call open function */
+	/* Call open function */
 	lua_call(L, 1, 1);
 	if (lua_isnil(L, -1)) {
 		/* No value returned: use true as the module, so that LOADED, _G
@@ -523,14 +547,14 @@ static int package_replace(lua_State *restrict L)
 	}
 	/* modname */
 	lua_pushvalue(L, idx_modname);
-	/* copy of module */
+	/* Copy of module */
 	lua_pushvalue(L, -2);
 	/* LOADED[modname] = module */
 	lua_settable(L, idx_loaded);
 	if (glb) {
 		/* modname */
 		lua_pushvalue(L, idx_modname);
-		/* copy of module */
+		/* Copy of module */
 		lua_pushvalue(L, -2);
 		/* _G[modname] = module */
 		lua_settable(L, idx_glb);
@@ -561,12 +585,12 @@ int cfunc_update(lua_State *restrict L)
 	if (aux_load(L, stream, chunkname)) {
 		return lua_error(L);
 	}
-	/* lua stack: modname chunkname chunk */
+	/* Lua stack: modname chunkname chunk */
 	if (strcmp(modname, "ruleset") == 0) {
 		lua_pushvalue(L, 1);
 		lua_call(L, 1, 1);
 		if (!lua_istable(L, -1)) {
-			/* the caller (/ruleset/update) does not re-check validity, so
+			/* The caller (/ruleset/update) does not recheck validity, so
 			 * reject here rather than wire up a broken global ruleset */
 			return luaL_error(
 				L, "ruleset: expected table, got %s",
@@ -586,7 +610,7 @@ int cfunc_update(lua_State *restrict L)
  * stack slot 1 (clearing everything else) and return true; otherwise clear
  * the stack and return false. A ruleset global that is not a table has no
  * hooks rather than being an error: ruleset_isvalid() gates it at load time
- * only, and ruleset Lua may replace it at any point afterwards. */
+ * only, and ruleset Lua may replace it at any point afterward. */
 static bool get_ruleset_hook(lua_State *restrict L, const char *name)
 {
 	if (lua_getglobal(L, "ruleset") != LUA_TTABLE) {
@@ -622,7 +646,7 @@ int cfunc_stats(lua_State *restrict L)
 	const double dt = *(double *)lua_touserdata(L, 1);
 	const char *const query = lua_touserdata(L, 2);
 	if (!get_ruleset_hook(L, "stats")) {
-		/* no hook: empty string (NULL = error) */
+		/* No hook: empty string (NULL = error) */
 		lua_pushliteral(L, "");
 		return 1;
 	}
@@ -669,7 +693,7 @@ int cfunc_healthy(lua_State *restrict L)
 int cfunc_isvalid(lua_State *restrict L)
 {
 	ASSERT(lua_gettop(L) == 0);
-	/* honours _G's metatable, whose __index may raise */
+	/* Honors _G's metatable, whose __index may raise */
 	lua_pushboolean(L, lua_getglobal(L, "ruleset") == LUA_TTABLE);
 	return 1;
 }

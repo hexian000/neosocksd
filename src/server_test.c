@@ -52,14 +52,14 @@
  * ruleset, dialer), the accept() test stub and shared fixtures.
  *
  * Knobs to steer the stubbed dependencies for the reload and accept-error
- * cases. Defaults (all zero/false) preserve the original behaviour used by
+ * cases. Defaults (all zero/false) preserve the original behavior used by
  * the other cases.
  * ---------------------------------------------------------------------- */
 
 static struct {
-	/* one-shot accept() failure; 0 lets the call through */
+	/* One-shot accept() failure; 0 lets the call through */
 	int accept_fail_errno;
-	/* keep accept_fail_errno armed instead of consuming it */
+	/* Keep accept_fail_errno armed instead of consuming it */
 	bool accept_fail_sticky;
 	/* accept() calls the interposer saw */
 	uint_least32_t accept_calls;
@@ -69,23 +69,40 @@ static struct {
 	/* One-shot socket-setter failures; 0 lets the call through */
 	int cloexec_fail_errno;
 	int nonblock_fail_errno;
-	bool dialreq_parse_ok;
-	int dialreq_replace_calls;
+	struct {
+		int fd;
+		bool enabled;
+	} transparent_calls[SERVER_LISTENERS_MAX];
+	size_t num_transparent_calls;
 	int dialreq_free_calls;
 #if WITH_RULESET
 	bool ruleset_new_ok;
 	bool ruleset_load_ok;
 	int ruleset_new_calls;
+	struct ev_loop *new_loop;
+	struct config *new_conf;
+	struct resolver *new_resolver;
+	const struct dialreq *new_basereq;
+	struct ruleset *server_ruleset;
+	struct server *ruleset_server;
+	struct resolver *nameserver_resolver;
+	const struct config *nameserver_conf;
+	int loadfile_calls;
+	struct ruleset *loadfile_ruleset;
+	const char *loadfile_name;
+	int reloadconfig_calls;
+	struct ruleset *reloadconfig_ruleset;
+	const char *reloadconfig_name;
+	struct dialreq **reloadconfig_basereq;
 	bool ruleset_valid;
 	int ruleset_setserver_calls;
-	int ruleset_setbasereq_calls;
 	int ruleset_free_calls;
 	int dialreq_frees_at_ruleset_free;
 	int resolver_setnameserver_calls;
 #endif /* WITH_RULESET */
 } CONTROL;
 
-/* Restore every knob to its default, so a case starts from the behaviour
+/* Restore every knob to its default, so a case starts from the behavior
  * the untouched mocks provide. */
 static void control_reset(void)
 {
@@ -132,7 +149,7 @@ int test_accept(int fd, struct sockaddr *addr, socklen_t *addrlen)
 int test_socket_set_cloexec(int fd);
 int test_socket_set_nonblock(int fd);
 
-/* no socket setup can fail this way, so a report of it can only have come from
+/* No socket setup can fail this way, so a report of it can only have come from
  * the global errno */
 enum { STALE_ERRNO = EDOM };
 
@@ -307,8 +324,10 @@ static bool vclock_step_until(
 
 void socket_set_transparent(const int fd, const bool tproxy)
 {
-	(void)fd;
-	(void)tproxy;
+	const size_t i = CONTROL.num_transparent_calls++;
+	T_CHECK(i < ARRAY_SIZE(CONTROL.transparent_calls));
+	CONTROL.transparent_calls[i].fd = fd;
+	CONTROL.transparent_calls[i].enabled = tproxy;
 }
 
 #if WITH_TCP_KEEPALIVE_PARAMS
@@ -322,36 +341,11 @@ void socket_set_keepalive(
 }
 #endif /* WITH_TCP_KEEPALIVE_PARAMS */
 
-struct dialreq *
-dialreq_parse(const char *restrict addr, const char *restrict csv)
-{
-	(void)addr;
-	(void)csv;
-	if (!CONTROL.dialreq_parse_ok) {
-		return NULL;
-	}
-	return (struct dialreq *)&dialreq_dummy_tag;
-}
-
 void dialreq_free(struct dialreq *req)
 {
 	if (req != NULL) {
 		CONTROL.dialreq_free_calls++;
 	}
-}
-
-bool dialreq_replace(
-	struct dialreq **restrict req, const char *restrict addr,
-	const char *restrict csv)
-{
-	CONTROL.dialreq_replace_calls++;
-	struct dialreq *restrict newreq = dialreq_parse(addr, csv);
-	if (newreq == NULL) {
-		return false;
-	}
-	dialreq_free(*req);
-	*req = newreq;
-	return true;
 }
 
 void api_serve(
@@ -411,12 +405,13 @@ static int ruleset_dummy_tag;
 
 struct ruleset *ruleset_new(
 	struct ev_loop *restrict loop, struct config *restrict conf,
-	struct resolver *restrict resolver, struct dialreq *restrict basereq)
+	struct resolver *restrict resolver,
+	const struct dialreq *restrict basereq)
 {
-	(void)loop;
-	(void)conf;
-	(void)resolver;
-	(void)basereq;
+	CONTROL.new_loop = loop;
+	CONTROL.new_conf = conf;
+	CONTROL.new_resolver = resolver;
+	CONTROL.new_basereq = basereq;
 	CONTROL.ruleset_new_calls++;
 	if (!CONTROL.ruleset_new_ok) {
 		return NULL;
@@ -426,25 +421,17 @@ struct ruleset *ruleset_new(
 
 void ruleset_setserver(struct ruleset *restrict r, struct server *restrict s)
 {
-	(void)r;
-	(void)s;
+	CONTROL.server_ruleset = r;
+	CONTROL.ruleset_server = s;
 	CONTROL.ruleset_setserver_calls++;
 }
 
 void resolver_setnameserver(
 	struct resolver *restrict r, const struct config *restrict conf)
 {
-	(void)r;
-	(void)conf;
+	CONTROL.nameserver_resolver = r;
+	CONTROL.nameserver_conf = conf;
 	CONTROL.resolver_setnameserver_calls++;
-}
-
-void ruleset_setbasereq(
-	struct ruleset *restrict r, struct dialreq *restrict basereq)
-{
-	(void)r;
-	(void)basereq;
-	CONTROL.ruleset_setbasereq_calls++;
 }
 
 void ruleset_free(struct ruleset *restrict r)
@@ -456,17 +443,26 @@ void ruleset_free(struct ruleset *restrict r)
 
 bool ruleset_loadfile(struct ruleset *restrict r, const char *restrict filename)
 {
-	(void)r;
-	(void)filename;
+	CONTROL.loadfile_calls++;
+	CONTROL.loadfile_ruleset = r;
+	CONTROL.loadfile_name = filename;
 	return CONTROL.ruleset_load_ok;
 }
 
 bool ruleset_reloadconfig(
-	struct ruleset *restrict r, const char *restrict filename)
+	struct ruleset *restrict r, const char *restrict filename,
+	struct dialreq **basereq)
 {
-	(void)r;
-	(void)filename;
-	return CONTROL.ruleset_load_ok;
+	CONTROL.reloadconfig_calls++;
+	CONTROL.reloadconfig_ruleset = r;
+	CONTROL.reloadconfig_name = filename;
+	CONTROL.reloadconfig_basereq = basereq;
+	if (!CONTROL.ruleset_load_ok) {
+		return false;
+	}
+	dialreq_free(*basereq);
+	*basereq = (struct dialreq *)&dialreq_dummy_tag;
+	return true;
 }
 
 bool ruleset_isvalid(struct ruleset *restrict r)
@@ -692,6 +688,8 @@ T_DECLARE_CASE(server_start_accept_and_stop)
 	int client_fd = -1;
 
 	T_EXPECT(server_init(s, loop, &conf, NULL, NULL, NULL, NULL));
+	T_EXPECT(s->listeners[0].serve == socks_serve);
+	T_EXPECT_EQ(CONTROL.num_transparent_calls, (size_t)0);
 	port = bound_port(s->listeners[0].w_accept.fd);
 	client_fd = connect_loopback(fixture, port);
 
@@ -976,7 +974,7 @@ T_DECLARE_SUBCASE(server_accept_pending_error_case, const int err)
 
 	ev_run(loop, EVRUN_NOWAIT);
 
-	/* the armed failure was consumed, so the retry is what served */
+	/* The armed failure was consumed, so the retry is what served */
 	T_EXPECT_EQ(CONTROL.accept_fail_errno, 0);
 	T_EXPECT_EQ(s->listeners[0].stats.num_accept, 1);
 	T_EXPECT_EQ(s->listeners[0].stats.num_serve, 1);
@@ -1038,9 +1036,9 @@ T_DECLARE_CASE(server_accept_listener_error_backs_off)
 }
 
 /*
- * Every retry has to be delayed, not only the first. libev normalises a
+ * Every retry has to be delayed, not only the first. libev normalizes a
  * timer's deadline against the current time when it stops it, so a fired
- * one-shot timer has nothing left to wait and re-arming it with a bare
+ * one-shot timer has nothing left to wait and rearming it with a bare
  * ev_timer_start() schedules it for now: a persistent accept() failure would
  * then spin the listener at full CPU, flooding the log at ERROR level exactly
  * when the daemon can least afford it.
@@ -1050,7 +1048,7 @@ T_DECLARE_CASE(server_accept_listener_error_backs_off)
  */
 T_DECLARE_CASE(server_accept_error_backoff_delays_every_retry)
 {
-	/* the measured window spans BACKOFF_ROUNDS backoff periods, sampled
+	/* The measured window spans BACKOFF_ROUNDS backoff periods, sampled
 	 * BACKOFF_STEPS times each: both scale the listener's own interval, so
 	 * no count here is a wall-clock guess */
 	enum { BACKOFF_ROUNDS = 4, BACKOFF_STEPS = 16 };
@@ -1067,14 +1065,14 @@ T_DECLARE_CASE(server_accept_error_backoff_delays_every_retry)
 	const int client_fd =
 		connect_loopback(fixture, bound_port(l->w_accept.fd));
 
-	/* the interposed accept() never consumes the pending connection, so the
+	/* The interposed accept() never consumes the pending connection, so the
 	 * listener stays readable for as long as the failure is armed */
 	CONTROL.accept_fail_errno = EMFILE;
 	CONTROL.accept_fail_sticky = true;
 	const bool armed = vclock_step_until(
 		loop, listener_backing_off, l, 0.0, BACKOFF_STEPS);
-	/* the delay the listener promises on its first failure: every later
-	 * retry has to honour the same one, so the measured window and its
+	/* The delay the listener promises on its first failure: every later
+	 * retry has to honor the same one, so the measured window and its
 	 * sampling resolution are both derived from it */
 	const ev_tstamp backoff = ev_timer_remaining(loop, &l->w_timer);
 	const double step = backoff / BACKOFF_STEPS;
@@ -1086,7 +1084,7 @@ T_DECLARE_CASE(server_accept_error_backoff_delays_every_retry)
 	const uint_least32_t retries = CONTROL.accept_calls - before;
 	const ev_tstamp last_delay = ev_timer_remaining(loop, &l->w_timer);
 
-	/* the shortage clears: the listener must come back on its own */
+	/* The shortage clears: the listener must come back on its own */
 	CONTROL.accept_fail_sticky = false;
 	CONTROL.accept_fail_errno = 0;
 	const bool recovered = vclock_step_until(
@@ -1098,10 +1096,10 @@ T_DECLARE_CASE(server_accept_error_backoff_delays_every_retry)
 
 	T_EXPECT(armed);
 	T_EXPECT(backoff > 0.0);
-	/* one retry per backoff period, plus at most one on a period boundary */
+	/* One retry per backoff period, plus at most one on a period boundary */
 	T_EXPECT(retries >= 1);
 	T_EXPECT(retries <= (uint_least32_t)BACKOFF_ROUNDS + 1);
-	/* the latest failure is scheduled ahead, not for the current instant */
+	/* The latest failure is scheduled ahead, not for the current instant */
 	T_EXPECT(last_delay >= 0.0);
 	T_EXPECT(recovered);
 }
@@ -1341,6 +1339,9 @@ T_DECLARE_CASE(server_init_multi_mode_listeners)
 	control_reset();
 	struct config conf = make_conf("127.0.0.1:0");
 	conf.forward = "127.0.0.1:8080";
+#if WITH_TPROXY
+	conf.transparent = true;
+#endif
 	conf.http_listen = "127.0.0.1:0";
 	conf.restapi = "127.0.0.1:0";
 	struct server *s = &fixture->server;
@@ -1348,10 +1349,39 @@ T_DECLARE_CASE(server_init_multi_mode_listeners)
 	T_EXPECT(server_init(s, loop, &conf, NULL, NULL, NULL, NULL));
 	/* proxy (forward) + http + api */
 	T_EXPECT_EQ(s->num_listeners, (size_t)3);
+	T_EXPECT(s->listeners[0].serve == forward_serve);
+	T_EXPECT(s->listeners[1].serve == http_proxy_serve);
+	T_EXPECT(s->listeners[2].serve == api_serve);
+	T_EXPECT_EQ(CONTROL.num_transparent_calls, (size_t)0);
 
 	server_stop(s);
 	fixture_finish(fixture);
 }
+
+#if WITH_TPROXY
+T_DECLARE_CASE(server_transparent_setup_applies_only_to_primary_listener)
+{
+	struct server_fixture *fixture = fixture_new(_t_);
+	control_reset();
+	struct config conf = make_conf("127.0.0.1:0");
+	conf.transparent = true;
+	conf.http_listen = "127.0.0.1:0";
+	conf.restapi = "127.0.0.1:0";
+	struct server *s = &fixture->server;
+
+	T_EXPECT(server_bind(s, fixture->loop, &conf, NULL, NULL, NULL));
+	T_EXPECT_EQ(s->num_listeners, (size_t)3);
+	T_EXPECT(s->listeners[0].serve == tproxy_serve);
+	T_EXPECT(s->listeners[1].serve == http_proxy_serve);
+	T_EXPECT(s->listeners[2].serve == api_serve);
+	T_EXPECT_EQ(CONTROL.num_transparent_calls, (size_t)1);
+	T_EXPECT_EQ(
+		CONTROL.transparent_calls[0].fd, s->listeners[0].w_accept.fd);
+	T_EXPECT(CONTROL.transparent_calls[0].enabled);
+
+	fixture_finish(fixture);
+}
+#endif /* WITH_TPROXY */
 
 /* resolve_addr() rejects malformed listen addresses. */
 T_DECLARE_CASE(server_init_rejects_bad_addresses)
@@ -1360,7 +1390,7 @@ T_DECLARE_CASE(server_init_rejects_bad_addresses)
 		struct server_fixture *fixture = fixture_new(_t_);
 		struct ev_loop *loop = fixture->loop;
 		control_reset();
-		/* longer than FQDN_MAX_LENGTH + ":65535" */
+		/* Longer than FQDN_MAX_LENGTH + ":65535" */
 		char addr[600];
 		memset(addr, 'a', sizeof(addr) - 1);
 		addr[sizeof(addr) - 1] = '\0';
@@ -1381,21 +1411,27 @@ T_DECLARE_CASE(server_init_rejects_bad_addresses)
 }
 
 /*
- * server_init() fails on a later listener after an earlier one already
+ * server_bind() fails on a later listener after an earlier one already
  * succeeded; the partially-initialized server must still tear down cleanly.
  */
-T_DECLARE_CASE(server_init_partial_failure_cleanup)
+T_DECLARE_CASE(server_bind_partial_failure_cleanup)
 {
 	struct server_fixture *fixture = fixture_new(_t_);
 	struct ev_loop *loop = fixture->loop;
 	control_reset();
 	struct config conf = make_conf("127.0.0.1:0");
-	/* the proxy listener resolves and binds, but the HTTP listener address
-	 * is malformed, so server_init() aborts with one listener already up */
+	/* The proxy listener resolves and binds, but the HTTP listener address
+	 * is malformed, so server_bind() returns false with one listener already up */
 	conf.http_listen = "not a valid address";
 	struct server *s = &fixture->server;
 
-	T_EXPECT(!server_init(s, loop, &conf, NULL, NULL, NULL, NULL));
+	struct ruleset *ruleset = NULL;
+#if WITH_RULESET
+	ruleset = (struct ruleset *)&ruleset_dummy_tag;
+#endif
+	T_EXPECT(!server_bind(
+		s, loop, &conf, NULL, (struct dialreq *)&dialreq_dummy_tag,
+		ruleset));
 	T_EXPECT_EQ(s->num_listeners, (size_t)1);
 
 	/* server_stop() must release the already-opened listener socket; it also
@@ -1403,6 +1439,11 @@ T_DECLARE_CASE(server_init_partial_failure_cleanup)
 	 * started, so those stops are safe no-ops and nothing leaks on the
 	 * partial-init path */
 	server_stop(s);
+	T_EXPECT_EQ(CONTROL.dialreq_free_calls, 1);
+#if WITH_RULESET
+	T_EXPECT_EQ(CONTROL.ruleset_free_calls, 1);
+	T_EXPECT_EQ(CONTROL.dialreq_frees_at_ruleset_free, 0);
+#endif
 	fixture_finish(fixture);
 }
 
@@ -1427,7 +1468,7 @@ T_DECLARE_CASE(server_listener_setup_failure_reports_setter_errno)
 	logcap_stop();
 
 	T_EXPECT(!ok);
-	/* the armed failure was consumed, so the listener is what tripped it */
+	/* The armed failure was consumed, so the listener is what tripped it */
 	T_EXPECT_EQ(CONTROL.cloexec_fail_errno, 0);
 	T_EXPECT_EQ(s->num_listeners, (size_t)0);
 	T_EXPECT(logcap_has_errno("socket setup", EMFILE));
@@ -1485,12 +1526,19 @@ T_DECLARE_CASE(server_stats_aggregates_listeners)
 	s->listeners[0].stats.num_serve = 2;
 	s->listeners[1].stats.num_accept = 5;
 	s->listeners[1].stats.num_serve = 4;
-	/* the authoritative num_sessions/byt_up/byt_down live in the top-level
+	/* The authoritative num_sessions/byt_up/byt_down live in the top-level
 	 * atomic fields; server_stats must copy those into out (the identically
 	 * named s->stats members stay zero) */
 	s->num_sessions = 7;
 	s->byt_up = 1111;
 	s->byt_down = 2222;
+	s->stats.num_sessions_peak = 17;
+	s->stats.num_reject_ruleset = 19;
+	s->stats.num_reject_timeout = 23;
+	s->stats.num_reject_upstream = 29;
+	s->stats.num_connects = 2;
+	s->stats.connect_ns[0] = 31;
+	s->stats.connect_ns[1] = 37;
 
 	struct server_stats out;
 	server_stats(s, &out);
@@ -1499,6 +1547,13 @@ T_DECLARE_CASE(server_stats_aggregates_listeners)
 	T_EXPECT_EQ(out.num_sessions, (size_t)7);
 	T_EXPECT_EQ(out.byt_up, (uint_least64_t)1111);
 	T_EXPECT_EQ(out.byt_down, (uint_least64_t)2222);
+	T_EXPECT_EQ(out.num_sessions_peak, (size_t)17);
+	T_EXPECT_EQ(out.num_reject_ruleset, (uint_least64_t)19);
+	T_EXPECT_EQ(out.num_reject_timeout, (uint_least64_t)23);
+	T_EXPECT_EQ(out.num_reject_upstream, (uint_least64_t)29);
+	T_EXPECT_EQ(out.num_connects, (size_t)2);
+	T_EXPECT_MEMEQ(
+		out.connect_ns, s->stats.connect_ns, sizeof(out.connect_ns));
 
 	server_stop(s);
 	fixture_finish(fixture);
@@ -1506,7 +1561,7 @@ T_DECLARE_CASE(server_stats_aggregates_listeners)
 
 /*
  * server_bind() binds the listener sockets (the privileged phase) but must not
- * register the accept watcher yet; server_start() registers it afterwards. This
+ * register the accept watcher yet; server_start() registers it afterward. This
  * split lets main() bind a privileged port while still privileged, then drop
  * and spawn the I/O thread, then server_start() after the fork.
  */
@@ -1520,7 +1575,7 @@ T_DECLARE_CASE(server_bind_defers_accept_watcher_until_start)
 
 	T_EXPECT(server_bind(s, loop, &conf, NULL, NULL, NULL));
 	T_EXPECT_EQ(s->num_listeners, (size_t)1);
-	/* bound and listening, but the accept watcher is not registered yet */
+	/* Bound and listening, but the accept watcher is not registered yet */
 	T_EXPECT(!ev_is_active(&s->listeners[0].w_accept));
 
 	server_start(s, NULL);
@@ -1543,16 +1598,26 @@ T_DECLARE_CASE(server_signal_reload_ruleset)
 	struct config conf = make_conf("127.0.0.1:0");
 	conf.ruleset = "ruleset.lua";
 	struct server *s = &fixture->server;
+	uintptr_t resolver_tag = 0;
+	uintptr_t basereq_tag = 0;
+	struct resolver *resolver = (struct resolver *)&resolver_tag;
+	struct dialreq *original = (struct dialreq *)&basereq_tag;
 
-	T_EXPECT(server_init(s, loop, &conf, NULL, NULL, NULL, NULL));
+	T_EXPECT(server_init(s, loop, &conf, resolver, NULL, original, NULL));
 
-	/* engine creation fails -> reload aborts, ruleset stays unset */
+	/* Engine creation fails -> reload aborts, ruleset stays unset */
 	CONTROL.ruleset_new_ok = false;
 	ev_feed_event(loop, &s->w_sighup, EV_SIGNAL);
 	ev_run(loop, EVRUN_NOWAIT);
 	T_EXPECT(s->ruleset == NULL);
+	T_EXPECT_EQ(CONTROL.new_loop, loop);
+	T_EXPECT_EQ(CONTROL.new_conf, &conf);
+	T_EXPECT_EQ(CONTROL.new_resolver, resolver);
+	T_EXPECT_EQ(CONTROL.new_basereq, original);
+	T_EXPECT_EQ(CONTROL.loadfile_calls, 0);
+	T_EXPECT_EQ(CONTROL.ruleset_setserver_calls, 0);
 
-	/* engine creation + load succeed -> ruleset installed */
+	/* Engine creation + load succeed -> ruleset installed */
 	CONTROL.ruleset_new_ok = true;
 	CONTROL.ruleset_load_ok = true;
 	CONTROL.ruleset_valid = true;
@@ -1560,9 +1625,21 @@ T_DECLARE_CASE(server_signal_reload_ruleset)
 	ev_run(loop, EVRUN_NOWAIT);
 	T_EXPECT(s->ruleset != NULL);
 	T_EXPECT_EQ(CONTROL.ruleset_setserver_calls, 1);
+	T_EXPECT_EQ(CONTROL.new_loop, loop);
+	T_EXPECT_EQ(CONTROL.new_conf, &conf);
+	T_EXPECT_EQ(CONTROL.new_resolver, resolver);
+	T_EXPECT_EQ(CONTROL.new_basereq, original);
+	T_EXPECT_EQ(CONTROL.loadfile_ruleset, s->ruleset);
+	T_EXPECT_EQ(CONTROL.loadfile_name, conf.ruleset);
+	T_EXPECT_EQ(CONTROL.reloadconfig_calls, 0);
+	T_EXPECT_EQ(CONTROL.loadfile_calls, 1);
+	T_EXPECT_EQ(CONTROL.server_ruleset, s->ruleset);
+	T_EXPECT_EQ(CONTROL.ruleset_server, s);
+	T_EXPECT_EQ(CONTROL.resolver_setnameserver_calls, 0);
+	T_EXPECT_EQ(s->basereq, original);
 
 	server_stop(s);
-	/* the server owns the reload-created ruleset: server_stop frees it
+	/* The server owns the reload-created ruleset: server_stop frees it
 	 * exactly once. It was previously leaked -- main's local stayed NULL
 	 * across the reload, so shutdown never freed s->ruleset. */
 	T_EXPECT_EQ(CONTROL.ruleset_free_calls, 1);
@@ -1628,32 +1705,46 @@ T_DECLARE_CASE(server_signal_reload_boot_basereq)
 	control_reset();
 	struct config conf = make_conf("127.0.0.1:0");
 	conf.boot = "boot.lua";
+	conf.ruleset = "ignored-command-line.lua";
 	struct server *s = &fixture->server;
+	uintptr_t resolver_tag = 0;
+	uintptr_t basereq_tag = 0;
+	struct resolver *resolver = (struct resolver *)&resolver_tag;
+	struct dialreq *original = (struct dialreq *)&basereq_tag;
 
-	T_EXPECT(server_init(s, loop, &conf, NULL, NULL, NULL, NULL));
+	T_EXPECT(server_init(s, loop, &conf, resolver, NULL, original, NULL));
 
 	CONTROL.ruleset_new_ok = true;
 	CONTROL.ruleset_load_ok = true;
 	CONTROL.ruleset_valid = true;
-	CONTROL.dialreq_parse_ok = true;
 	ev_feed_event(loop, &s->w_sighup, EV_SIGNAL);
 	ev_run(loop, EVRUN_NOWAIT);
 
 	T_EXPECT(s->ruleset != NULL);
-	/* the boot config path rebuilds and re-applies the base request */
-	T_EXPECT_EQ(CONTROL.ruleset_setbasereq_calls, 1);
-	/* a boot config may change the nameserver, so it is re-applied too */
+	T_EXPECT_EQ(CONTROL.new_loop, loop);
+	T_EXPECT_EQ(CONTROL.new_conf, &conf);
+	T_EXPECT_EQ(CONTROL.new_resolver, resolver);
+	T_EXPECT_EQ(CONTROL.new_basereq, original);
+	T_EXPECT_EQ(CONTROL.reloadconfig_calls, 1);
+	T_EXPECT_EQ(CONTROL.reloadconfig_ruleset, s->ruleset);
+	T_EXPECT_EQ(CONTROL.reloadconfig_name, conf.boot);
+	T_EXPECT_EQ(CONTROL.loadfile_calls, 0);
+	T_EXPECT_EQ(CONTROL.server_ruleset, s->ruleset);
+	T_EXPECT_EQ(CONTROL.ruleset_server, s);
+	T_EXPECT_EQ(s->basereq, (struct dialreq *)&dialreq_dummy_tag);
+	T_EXPECT(s->basereq != original);
+	T_EXPECT(CONTROL.reloadconfig_basereq == &s->basereq);
+	T_EXPECT_EQ(CONTROL.dialreq_free_calls, 1);
+	/* A boot config may change the nameserver, so it is re-applied too */
 	T_EXPECT_EQ(CONTROL.resolver_setnameserver_calls, 1);
+	T_EXPECT_EQ(CONTROL.nameserver_resolver, resolver);
+	T_EXPECT_EQ(CONTROL.nameserver_conf, &conf);
 
 	server_stop(s);
 	fixture_finish(fixture);
 }
 
-/*
- * A boot config that fails to reparse forward/proxy must not push a stale
- * base request into the ruleset: the reload should fail open, keeping the
- * previous request and skipping ruleset_setbasereq.
- */
+/* Rejecting a boot configuration keeps an installed engine and its route. */
 T_DECLARE_CASE(server_signal_reload_boot_basereq_parse_failure)
 {
 	struct server_fixture *fixture = fixture_new(_t_);
@@ -1662,20 +1753,29 @@ T_DECLARE_CASE(server_signal_reload_boot_basereq_parse_failure)
 	struct config conf = make_conf("127.0.0.1:0");
 	conf.boot = "boot.lua";
 	struct server *s = &fixture->server;
+	uintptr_t resolver_tag = 0;
+	struct resolver *resolver = (struct resolver *)&resolver_tag;
 	struct dialreq *const original = (struct dialreq *)&dialreq_dummy_tag;
 
-	T_EXPECT(server_init(s, loop, &conf, NULL, NULL, original, NULL));
+	struct ruleset *installed = (struct ruleset *)&ruleset_dummy_tag;
+	T_EXPECT(server_init(
+		s, loop, &conf, resolver, NULL, original, installed));
 
 	CONTROL.ruleset_new_ok = true;
-	CONTROL.ruleset_load_ok = true;
+	CONTROL.ruleset_load_ok = false;
 	CONTROL.ruleset_valid = true;
-	CONTROL.dialreq_parse_ok = false;
 	ev_feed_event(loop, &s->w_sighup, EV_SIGNAL);
 	ev_run(loop, EVRUN_NOWAIT);
 
-	T_EXPECT(s->ruleset != NULL);
-	T_EXPECT_EQ(CONTROL.ruleset_setbasereq_calls, 0);
+	T_EXPECT_EQ(s->ruleset, installed);
 	T_EXPECT_EQ(s->basereq, original);
+	T_EXPECT_EQ(CONTROL.ruleset_free_calls, 0);
+	T_EXPECT_EQ(CONTROL.dialreq_free_calls, 0);
+	T_EXPECT(CONTROL.reloadconfig_basereq == &s->basereq);
+	T_EXPECT_EQ(CONTROL.reloadconfig_ruleset, s->ruleset);
+	T_EXPECT_EQ(CONTROL.reloadconfig_name, conf.boot);
+	T_EXPECT_EQ(CONTROL.loadfile_calls, 0);
+	T_EXPECT_EQ(CONTROL.resolver_setnameserver_calls, 0);
 
 	server_stop(s);
 	fixture_finish(fixture);
@@ -1794,6 +1894,10 @@ T_DECLARE_CASE(server_signal_reload_in_place)
 	T_EXPECT_EQ(CONTROL.ruleset_setserver_calls, 0);
 	T_EXPECT_EQ(CONTROL.ruleset_free_calls, 0);
 	T_EXPECT(s->ruleset == installed);
+	T_EXPECT_EQ(CONTROL.loadfile_ruleset, s->ruleset);
+	T_EXPECT_EQ(CONTROL.loadfile_name, conf.ruleset);
+	T_EXPECT_EQ(CONTROL.reloadconfig_calls, 0);
+	T_EXPECT_EQ(CONTROL.loadfile_calls, 2);
 
 	server_stop(s);
 	fixture_finish(fixture);
@@ -1812,21 +1916,33 @@ T_DECLARE_CASE(server_signal_reload_boot_failure_skips_reapply)
 	conf.boot = "boot.lua";
 	conf.loglevel = LOG_LEVEL_VERBOSE;
 	struct server *s = &fixture->server;
+	uintptr_t resolver_tag = 0;
+	uintptr_t basereq_tag = 0;
+	struct resolver *resolver = (struct resolver *)&resolver_tag;
+	struct dialreq *original = (struct dialreq *)&basereq_tag;
 
-	T_EXPECT(server_init(s, loop, &conf, NULL, NULL, NULL, NULL));
+	T_EXPECT(server_init(s, loop, &conf, resolver, NULL, original, NULL));
 	CONTROL.ruleset_new_ok = true;
 	CONTROL.ruleset_load_ok = false;
 	CONTROL.ruleset_valid = true;
-	CONTROL.dialreq_parse_ok = true;
 	slog_setlevel(LOG_LEVEL_SILENCE);
 	feed_signal(loop, &s->w_sighup);
 	const bool level_applied = LOGLEVEL(FATAL);
 	slog_setlevel(LOG_LEVEL_SILENCE);
 	T_EXPECT(!level_applied);
-	T_EXPECT_EQ(CONTROL.dialreq_replace_calls, 0);
-	T_EXPECT_EQ(CONTROL.ruleset_setbasereq_calls, 0);
 	T_EXPECT_EQ(CONTROL.resolver_setnameserver_calls, 0);
 	T_EXPECT(s->ruleset == NULL);
+	T_EXPECT_EQ(CONTROL.new_loop, loop);
+	T_EXPECT_EQ(CONTROL.new_conf, &conf);
+	T_EXPECT_EQ(CONTROL.new_resolver, resolver);
+	T_EXPECT_EQ(CONTROL.new_basereq, original);
+	T_EXPECT_EQ(CONTROL.reloadconfig_calls, 1);
+	T_EXPECT_EQ(CONTROL.reloadconfig_name, conf.boot);
+	T_EXPECT_EQ(
+		CONTROL.reloadconfig_ruleset,
+		(struct ruleset *)&ruleset_dummy_tag);
+	T_EXPECT_EQ(CONTROL.loadfile_calls, 0);
+	T_EXPECT_EQ(s->basereq, original);
 
 	server_stop(s);
 	fixture_finish(fixture);
@@ -1845,12 +1961,13 @@ T_DECLARE_CASE(server_signal_reload_nothing_reloadable)
 	CONTROL.ruleset_new_ok = true;
 	CONTROL.ruleset_load_ok = true;
 	CONTROL.ruleset_valid = true;
-	CONTROL.dialreq_parse_ok = true;
 	feed_signal(loop, &s->w_sighup);
 	T_EXPECT_EQ(CONTROL.ruleset_new_calls, 0);
-	T_EXPECT_EQ(CONTROL.dialreq_replace_calls, 0);
 	T_EXPECT_EQ(CONTROL.resolver_setnameserver_calls, 0);
 	T_EXPECT(s->ruleset == NULL);
+	T_EXPECT_EQ(CONTROL.loadfile_calls, 0);
+	T_EXPECT_EQ(CONTROL.reloadconfig_calls, 0);
+	T_EXPECT_EQ(CONTROL.ruleset_setserver_calls, 0);
 
 	server_stop(s);
 	fixture_finish(fixture);
@@ -1918,8 +2035,11 @@ static const struct testing_suite suite[] = {
 	T_CASE(server_accept_error_backoff_delays_every_retry),
 	T_CASE(server_dual_listener_independent_accepts),
 	T_CASE(server_init_multi_mode_listeners),
+#if WITH_TPROXY
+	T_CASE(server_transparent_setup_applies_only_to_primary_listener),
+#endif
 	T_CASE(server_init_rejects_bad_addresses),
-	T_CASE(server_init_partial_failure_cleanup),
+	T_CASE(server_bind_partial_failure_cleanup),
 	T_CASE(server_listener_setup_failure_reports_setter_errno),
 	T_CASE(server_accepted_setup_failure_reports_setter_errno),
 	T_CASE(server_stats_aggregates_listeners),
