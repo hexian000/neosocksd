@@ -164,7 +164,7 @@ static void *test_memmem(
 #define memmem test_memmem
 #endif /* !defined(_GNU_SOURCE) */
 
-/* test-only definition of struct globals, used to stub G.conf/G.ruleset */
+/* Test-only definition of struct globals, used to stub G.conf/G.ruleset */
 struct globals {
 	const struct config *conf;
 	struct resolver *resolver;
@@ -191,11 +191,22 @@ const char *const proxy_protocol_str[PROTO_MAX] = {
 };
 
 struct stub_state {
+	const struct dialreq *dialreq_base;
+	struct dialreq *dialreq_created;
+	const struct dialreq *dialed_request;
+	struct dialreq *ruleset_reply_request;
+	size_t dialreq_extra_slots;
+	unsigned dialreq_new_calls;
 	bool dialreq_new_ok;
 	bool dialaddr_parse_ok;
 	bool dialer_invoke_now;
 	bool dialer_result_transferred;
 	int dialer_result_fd;
+	uint_least64_t *dialer_byt_sent, *dialer_byt_recv;
+	struct ev_loop *dialer_loop;
+	const struct config *dialer_conf;
+	struct resolver *dialer_resolver;
+	struct server *dialer_server;
 	enum dialer_error dialer_err;
 	int dialer_syserr;
 	int_least32_t dialreq_free_calls;
@@ -207,21 +218,22 @@ struct stub_state {
 	bool ruleset_state_nonnull;
 	struct ev_loop *ruleset_loop;
 	struct ruleset_state *ruleset_state_ptr;
-	/* the ctx's callback and the ctx->ruleset_state slot, captured at
+	/* The ctx's callback and the ctx->ruleset_state slot, captured at
 	 * dispatch so a case can emulate the ruleset completing out of band */
 	struct ruleset_callback *ruleset_cb_ptr;
 	struct ruleset_state **ruleset_state_slot;
-	/* the published state is still attached to its callback, i.e. a Lua
+	/* The published state is still attached to its callback, i.e. a Lua
 	 * collection of it would still complete it (ruleset_state_gc) */
 	bool ruleset_state_live;
 	int_least32_t ruleset_cancel_calls;
 	int_least32_t dialer_cancel_calls;
 	int_least32_t dialer_do_calls;
-	/* the last request-target handed to dialaddr_parse(), and the address
+	/* The last request-target handed to dialaddr_parse(), and the address
 	 * string the ruleset entry point was called with */
 	int_least32_t dialaddr_parse_calls;
 	char parsed_target[512];
 	int_least32_t ruleset_resolve_calls;
+	struct ruleset *captured_ruleset;
 	char captured_request[DIALADDR_STRLEN + 1];
 	bool captured_creds;
 	char captured_username[512];
@@ -285,7 +297,7 @@ static bool untrack_dialreq_allocation(struct dialreq *restrict req)
 
 static int stub_xfer_count = 0;
 
-/* set the minimal server fields required by production code */
+/* Set the minimal server fields required by production code */
 static void test_server_init(struct server *restrict s)
 {
 	s->conf = &test_conf;
@@ -297,14 +309,26 @@ static void test_server_init(struct server *restrict s)
 
 static void reset_stub_state(void)
 {
-	/* clear a virtual clock a prior timeout case may have left enabled on a
+	/* Clear a virtual clock a prior timeout case may have left enabled on a
 	 * T_EXPECT failure path */
 	vclock_stop();
+	S.dialreq_base = NULL;
+	S.dialreq_created = NULL;
+	S.dialed_request = NULL;
+	S.ruleset_reply_request = NULL;
+	S.dialreq_extra_slots = 0;
+	S.dialreq_new_calls = 0;
 	S.dialreq_new_ok = false;
 	S.dialaddr_parse_ok = true;
 	S.dialer_invoke_now = true;
 	S.dialer_result_fd = -1;
 	S.dialer_result_transferred = false;
+	S.dialer_byt_sent = NULL;
+	S.dialer_byt_recv = NULL;
+	S.dialer_loop = NULL;
+	S.dialer_conf = NULL;
+	S.dialer_resolver = NULL;
+	S.dialer_server = NULL;
 	S.dialer_err = DIALER_ERR_CONNECT;
 	S.dialer_syserr = ECONNREFUSED;
 	S.dialreq_free_calls = 0;
@@ -326,6 +350,7 @@ static void reset_stub_state(void)
 	S.dialaddr_parse_calls = 0;
 	S.parsed_target[0] = '\0';
 	S.ruleset_resolve_calls = 0;
+	S.captured_ruleset = NULL;
 	S.captured_request[0] = '\0';
 	S.captured_creds = false;
 	S.captured_username[0] = '\0';
@@ -346,15 +371,30 @@ const char *dialer_strerror(const enum dialer_error err)
 
 struct dialreq *dialreq_new(const struct dialreq *base, const size_t num_proxy)
 {
-	(void)base;
-	(void)num_proxy;
+	S.dialreq_base = base;
+	S.dialreq_extra_slots = num_proxy;
+	S.dialreq_new_calls++;
 	if (!S.dialreq_new_ok) {
 		return NULL;
 	}
-	struct dialreq *restrict req = calloc(1, sizeof(struct dialreq));
-	if (req != NULL) {
-		track_dialreq_allocation(req);
+	const size_t num_base = base != NULL ? base->num_proxy : 0;
+	struct dialreq *restrict req =
+		calloc(1, sizeof(*req) + (num_base + num_proxy) *
+						 sizeof(req->proxy[0]));
+	if (req == NULL) {
+		return NULL;
 	}
+	req->num_proxy = num_base;
+	req->num_proxy_max = num_base + num_proxy;
+	if (base != NULL) {
+		req->addr = base->addr;
+		/* These fixtures use credential-free proxies. */
+		for (size_t i = 0; i < num_base; i++) {
+			req->proxy[i] = base->proxy[i];
+		}
+	}
+	track_dialreq_allocation(req);
+	S.dialreq_created = req;
 	return req;
 }
 
@@ -409,7 +449,7 @@ bool dialaddr_parse(
 	if (!S.dialaddr_parse_ok) {
 		return false;
 	}
-	/* a fixed address unrelated to the target, so a caller that forwards
+	/* A fixed address unrelated to the target, so a caller that forwards
 	 * the parsed address is distinguishable from one forwarding the bytes */
 	addr->type = ATYP_DOMAIN;
 	addr->port = 80;
@@ -448,8 +488,8 @@ void dialer_init(
 	struct dialer *restrict d, const struct dialer_cb *callback,
 	uint_least64_t *byt_sent, uint_least64_t *byt_recv)
 {
-	(void)byt_sent;
-	(void)byt_recv;
+	S.dialer_byt_sent = byt_sent;
+	S.dialer_byt_recv = byt_recv;
 	d->finish_cb = *callback;
 	d->err = DIALER_OK;
 	d->syserr = 0;
@@ -461,11 +501,12 @@ void dialer_do(
 	struct server *server)
 {
 	d->req = req;
+	S.dialed_request = req;
 	S.dialer_do_calls++;
-	(void)loop;
-	(void)conf;
-	(void)resolver;
-	(void)server;
+	S.dialer_loop = loop;
+	S.dialer_conf = conf;
+	S.dialer_resolver = resolver;
+	S.dialer_server = server;
 	d->err = S.dialer_err;
 	d->syserr = S.dialer_syserr;
 	if (!S.dialer_invoke_now) {
@@ -506,7 +547,7 @@ bool transfer_serve(
 		return false;
 	}
 	stub_xfer_count++;
-	/* the real transfer_serve takes ownership of both fds on success and
+	/* The real transfer_serve takes ownership of both fds on success and
 	 * closes them in release_ctx; emulate that so they do not leak */
 	(void)close(acc_fd);
 	(void)close(dial_fd);
@@ -518,7 +559,7 @@ void ruleset_cancel(struct ev_loop *loop, struct ruleset_state *restrict state)
 	(void)loop;
 	S.ruleset_cancel_calls++;
 	if (state == S.ruleset_state_ptr) {
-		/* production detaches the state from its callback here, which
+		/* Production detaches the state from its callback here, which
 		 * is what makes a later ruleset_state_gc() a no-op */
 		S.ruleset_state_live = false;
 	}
@@ -562,7 +603,7 @@ bool ruleset_resolve(
 	const struct ruleset_credentials *restrict creds,
 	struct ruleset_callback *callback)
 {
-	(void)r;
+	S.captured_ruleset = r;
 	S.ruleset_resolve_calls++;
 	T_CHECK(strlen(request) < sizeof(S.captured_request));
 	(void)snprintf(
@@ -588,11 +629,14 @@ bool ruleset_resolve(
 		return false;
 	}
 	callback->request.req = NULL;
-	if (S.ruleset_reply_with_req) {
+	if (S.ruleset_reply_request != NULL) {
+		callback->request.req = S.ruleset_reply_request;
+		S.ruleset_reply_request = NULL;
+	} else if (S.ruleset_reply_with_req) {
 		callback->request.req = dialreq_new(NULL, 0);
 	}
 	if (S.ruleset_finish_now && S.ruleset_loop != NULL) {
-		/* production's state_complete() detaches the state before the
+		/* Production's state_complete() detaches the state before the
 		 * consumer's callback runs */
 		S.ruleset_state_live = false;
 		callback->w_finish.cb(
@@ -669,6 +713,8 @@ static void logcap_stop(void);
 
 struct proxy_fixture {
 	struct server server;
+	struct config config;
+	max_align_t resolver_tag;
 	struct ev_loop *loop;
 	int peer_fd;
 	int upstream_fd;
@@ -699,6 +745,8 @@ static void fixture_cleanup(void *data)
 	if (!S.dialer_result_transferred) {
 		fixture_close_fd(&S.dialer_result_fd);
 	}
+	dialreq_free(f->server.basereq);
+	dialreq_free(S.ruleset_reply_request);
 	reset_stub_state();
 	logcap_stop();
 	free(f);
@@ -799,7 +847,7 @@ static int write_all(const int fd, const void *buf, size_t len)
 				continue;
 			}
 			if (errno == EAGAIN || errno == EWOULDBLOCK) {
-				/* transient send-buffer backpressure on the
+				/* Transient send-buffer backpressure on the
 				 * nonblocking socketpair: wait for writability
 				 * rather than failing on the first short window */
 				struct pollfd pfd = { .fd = fd,
@@ -870,7 +918,7 @@ static void serve_payload_wedged(
 	*srv_fd = sv[0];
 }
 
-/* Fill fd's send buffer so nothing the proxy queues afterwards can leave. The
+/* Fill fd's send buffer so nothing the proxy queues afterward can leave. The
  * descriptor is nonblocking and its buffer is bounded, so this terminates. */
 static size_t wedge_send_buffer(const int fd)
 {
@@ -934,17 +982,10 @@ static bool has_http_status(
 	const unsigned char *restrict rsp, const size_t n,
 	const char *restrict code_str)
 {
-	const size_t code_len = strlen(code_str);
-	if (n < 12 + code_len) {
-		return false;
-	}
-	if (memmem(rsp, n, "HTTP/1.", 7) == NULL) {
-		return false;
-	}
-	if (memmem(rsp, n, code_str, code_len) == NULL) {
-		return false;
-	}
-	return true;
+	return n >= 13 && strlen(code_str) == 3 &&
+	       memcmp(rsp, "HTTP/1.", 7) == 0 &&
+	       (rsp[7] == '0' || rsp[7] == '1') && rsp[8] == ' ' &&
+	       memcmp(rsp + 9, code_str, 3) == 0 && rsp[12] == ' ';
 }
 
 static bool assert_response_status(
@@ -980,6 +1021,179 @@ static void make_fd_pair(int *restrict a, int *restrict b)
 /* -------------------------------------------------------------------------
  * regression - request-form handling, CONNECT tunneling and proxy behavior.
  * ---------------------------------------------------------------------- */
+
+T_DECLARE_CASE(status_assertion_uses_leading_status_field)
+{
+	static const struct {
+		const char *response;
+		bool matches;
+	} cases[] = {
+		{ "HTTP/1.1 400 Bad Request\r\n\r\n", true },
+		{ "HTTP/1.0 400 Bad Request\r\n\r\n", true },
+		{ "HTTP/1.1 500 Error\r\nContent-Length: 400\r\n\r\n", false },
+		{ "HTTP/1.1 500 Error\r\n\r\n400", false },
+		{ "HTTP/1.1 500 Error 400 \r\n\r\n", false },
+		{ "junk HTTP/1.1 400 Bad Request\r\n\r\n", false },
+		{ "HTTP/1.1 4000 Bad Request\r\n\r\n", false },
+		{ "HTTP/1.1 400Bad Request\r\n\r\n", false },
+		{ "HTTP/1.x 400 Bad Request\r\n\r\n", false },
+		{ "HTTP/1.1 400", false },
+	};
+	for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+		T_EXPECT_EQ(
+			has_http_status(
+				(const unsigned char *)cases[i].response,
+				strlen(cases[i].response), "400"),
+			cases[i].matches);
+	}
+}
+
+/* Both proxies differ from the parsed destination and from each other. */
+static struct dialreq *new_chained_request(void)
+{
+	struct dialreq *const req = dialreq_new(NULL, 2);
+	T_CHECK(req != NULL);
+	req->addr = (struct dialaddr){
+		.type = ATYP_DOMAIN,
+		.port = 8000,
+		.domain = { .len = 9, .name = "base.test" },
+	};
+	req->num_proxy = 2;
+	req->proxy[0] = (struct proxyreq){
+		.proto = PROTO_HTTP,
+		.addr = {
+			.type = ATYP_DOMAIN, .port = 8080,
+			.domain = { .len = 10, .name = "first.test" },
+		},
+	};
+	req->proxy[1] = (struct proxyreq){
+		.proto = PROTO_SOCKS5,
+		.addr = {
+			.type = ATYP_INET, .port = 1080,
+			.in = { .s_addr = htonl(UINT32_C(0x7f000002)) },
+		},
+	};
+	return req;
+}
+
+T_DECLARE_SUBCASE(expect_chained_request, const struct dialreq *req)
+{
+	T_EXPECT_EQ(req->num_proxy, 2);
+	T_EXPECT_EQ(req->proxy[0].proto, PROTO_HTTP);
+	T_EXPECT_EQ(req->proxy[0].addr.type, ATYP_DOMAIN);
+	T_EXPECT_EQ(req->proxy[0].addr.port, 8080);
+	T_EXPECT_EQ(req->proxy[0].addr.domain.len, 10);
+	T_EXPECT_MEMEQ(req->proxy[0].addr.domain.name, "first.test", 10);
+	T_EXPECT_EQ(req->proxy[1].proto, PROTO_SOCKS5);
+	T_EXPECT_EQ(req->proxy[1].addr.type, ATYP_INET);
+	T_EXPECT_EQ(req->proxy[1].addr.port, 1080);
+	T_EXPECT_EQ(req->proxy[1].addr.in.s_addr, htonl(UINT32_C(0x7f000002)));
+}
+
+T_DECLARE_SUBCASE(expect_dialer_handoff, const struct server *s)
+{
+	T_EXPECT(S.dialer_byt_sent == &s->stats.byt_dial_send);
+	T_EXPECT(S.dialer_byt_recv == &s->stats.byt_dial_recv);
+	T_EXPECT(S.dialer_loop == s->loop);
+	T_EXPECT(S.dialer_conf == s->conf);
+	T_EXPECT(S.dialer_resolver == s->resolver);
+	T_EXPECT(S.dialer_server == s);
+}
+
+T_DECLARE_CASE(connect_copies_destination_and_base_proxy_chain)
+{
+	reset_stub_state();
+	struct proxy_fixture *const fixture = fixture_new(_t_);
+	struct ev_loop *loop = NULL;
+	int peer_fd = -1;
+	S.dialreq_new_ok = true;
+	S.dialer_invoke_now = false;
+	init_server(fixture, &loop);
+	fixture->config = test_conf;
+	fixture->server.conf = &fixture->config;
+	fixture->server.resolver = (struct resolver *)&fixture->resolver_tag;
+	struct dialreq *const base = new_chained_request();
+	fixture->server.basereq = base;
+	serve_payload(
+		loop, fixture,
+		"CONNECT destination.test:8443 HTTP/1.1\r\nHost: test\r\n\r\n",
+		&peer_fd);
+	drive_loop(loop);
+
+	T_EXPECT_EQ(S.dialreq_new_calls, 2);
+	T_EXPECT(S.dialreq_base == base);
+	T_EXPECT_EQ(S.dialreq_extra_slots, 0);
+	T_EXPECT_EQ(S.dialer_do_calls, 1);
+	T_CALL_SUBCASE(expect_dialer_handoff, &fixture->server);
+	const struct dialreq *const dialed = S.dialed_request;
+	T_EXPECT(dialed == S.dialreq_created);
+	T_EXPECT(dialed != base);
+	T_CHECK(dialed != NULL);
+	T_EXPECT_EQ(dialed->addr.type, ATYP_DOMAIN);
+	T_EXPECT_EQ(dialed->addr.port, 80);
+	T_EXPECT_EQ(dialed->addr.domain.len, 7);
+	T_EXPECT_MEMEQ(dialed->addr.domain.name, "example", 7);
+	T_CALL_SUBCASE(expect_chained_request, dialed);
+	T_EXPECT_EQ(base->addr.port, 8000);
+	T_EXPECT_MEMEQ(base->addr.domain.name, "base.test", 9);
+	T_EXPECT_EQ(num_dialreq_allocations, 2);
+
+	fixture_close_fd(&fixture->peer_fd);
+	fixture_destroy(fixture);
+	T_EXPECT_EQ(S.dialreq_free_calls, 1);
+	T_EXPECT_EQ(S.dialreq_invalid_free_calls, 0);
+	T_EXPECT_EQ(num_dialreq_allocations, 1);
+}
+
+T_DECLARE_CASE(ruleset_request_reaches_dialer_unchanged)
+{
+	reset_stub_state();
+	struct proxy_fixture *const fixture = fixture_new(_t_);
+	struct ev_loop *loop = NULL;
+	int peer_fd = -1;
+	int_fast32_t ruleset_stub = 0;
+	G.ruleset = (struct ruleset *)&ruleset_stub;
+	S.dialreq_new_ok = true;
+	S.dialer_invoke_now = false;
+	S.ruleset_resolve_ok = true;
+	S.ruleset_finish_now = true;
+	init_server(fixture, &loop);
+	struct dialreq *const resolved = new_chained_request();
+	resolved->addr = (struct dialaddr){
+		.type = ATYP_DOMAIN,
+		.port = 9443,
+		.domain = { .len = 11, .name = "routed.test" },
+	};
+	S.ruleset_reply_request = resolved;
+	serve_payload(
+		loop, fixture,
+		"CONNECT destination.test:8443 HTTP/1.1\r\nHost: test\r\n\r\n",
+		&peer_fd);
+	ev_run(loop, EVRUN_NOWAIT);
+	T_CHECK(fixture->server.stats.num_request == 1);
+	T_CHECK(S.ruleset_resolve_calls == 0);
+	static max_align_t replacement;
+	fixture->server.ruleset = (struct ruleset *)&replacement;
+	drive_loop(loop);
+
+	T_EXPECT_EQ(S.ruleset_resolve_calls, 1);
+	T_EXPECT(S.captured_ruleset == (struct ruleset *)&replacement);
+	T_EXPECT_EQ(S.dialreq_new_calls, 1);
+	T_EXPECT_EQ(S.dialer_do_calls, 1);
+	T_EXPECT(S.dialed_request == resolved);
+	T_EXPECT(S.ruleset_reply_request == NULL);
+	T_EXPECT_EQ(S.dialed_request->addr.type, ATYP_DOMAIN);
+	T_EXPECT_EQ(S.dialed_request->addr.port, 9443);
+	T_EXPECT_EQ(S.dialed_request->addr.domain.len, 11);
+	T_EXPECT_MEMEQ(S.dialed_request->addr.domain.name, "routed.test", 11);
+	T_CALL_SUBCASE(expect_chained_request, S.dialed_request);
+
+	fixture_close_fd(&fixture->peer_fd);
+	fixture_destroy(fixture);
+	T_EXPECT_EQ(S.dialreq_free_calls, 1);
+	T_EXPECT_EQ(S.dialreq_invalid_free_calls, 0);
+	T_EXPECT_EQ(num_dialreq_allocations, 0);
+}
 
 T_DECLARE_CASE(host_validation_before_connect_dispatch)
 {
@@ -1067,7 +1281,7 @@ T_DECLARE_CASE(split_request_is_parsed_incrementally)
 	T_CHECK(write_all(peer_fd, "ample\r\n\r\n", 9) == 0);
 	drive_loop(loop);
 
-	/* a non-CONNECT method is not implemented → 501 */
+	/* A non-CONNECT method is not implemented → 501 */
 	T_EXPECT(assert_response_status(loop, peer_fd, "501"));
 
 	fixture_close_fd(&fixture->peer_fd);
@@ -1137,7 +1351,7 @@ T_DECLARE_CASE(connect_with_invalid_target_returns_400)
 
 	reset_stub_state();
 	S.dialaddr_parse_ok = false;
-	S.dialreq_new_ok = true; /* the failure is the target parse, not OOM */
+	S.dialreq_new_ok = true; /* The failure is the target parse, not OOM */
 	init_server(fixture, &loop);
 
 	serve_payload(loop, fixture, req, &peer_fd);
@@ -1182,10 +1396,10 @@ T_DECLARE_SUBCASE(
 	serve_payload(loop, fixture, req, &peer_fd);
 
 	T_EXPECT(assert_response_status(loop, peer_fd, "400"));
-	/* the raw request-target is what the address parser judged */
+	/* The raw request-target is what the address parser judged */
 	T_EXPECT_EQ(S.dialaddr_parse_calls, 1);
 	T_EXPECT_STREQ(S.parsed_target, target);
-	/* and the ruleset was never handed it */
+	/* And the ruleset was never handed it */
 	T_EXPECT_EQ(S.ruleset_resolve_calls, 0);
 
 	fixture_close_fd(&fixture->peer_fd);
@@ -1202,20 +1416,20 @@ T_DECLARE_SUBCASE(
  * with the same 400 the no-ruleset path gives. */
 T_DECLARE_CASE(ruleset_malformed_connect_target_returns_400)
 {
-	/* past DIALADDR_STRLEN, which the address parser bounds */
+	/* Past DIALADDR_STRLEN, which the address parser bounds */
 	char overlong[300 + sizeof(":80")];
 	memset(overlong, 'x', 300);
 	(void)memcpy(overlong + 300, ":80", sizeof(":80"));
 
 	static const char *const bad[] = {
-		"example.com", /* no port */
-		"/path", /* origin-form */
-		"http://example.com/", /* absolute-form */
-		"*", /* asterisk-form */
-		"a:b:c", /* unbracketed multi-colon */
-		"[foo]:80", /* bracketed non-literal */
-		":80", /* empty host */
-		"example.com:99999", /* port out of range */
+		"example.com", /* No port */
+		"/path", /* Origin-form */
+		"http://example.com/", /* Absolute-form */
+		"*", /* Asterisk-form */
+		"a:b:c", /* Unbracketed multi-colon */
+		"[foo]:80", /* Bracketed non-literal */
+		":80", /* Empty host */
+		"example.com:99999", /* Port out of range */
 	};
 	for (size_t i = 0; i < ARRAY_SIZE(bad); i++) {
 		T_CALL_SUBCASE(expect_target_refused_before_ruleset, bad[i]);
@@ -1266,7 +1480,7 @@ T_DECLARE_CASE(connect_dialreq_oom_returns_500)
 			   "\r\n";
 
 	reset_stub_state();
-	S.dialreq_new_ok = false; /* the allocation, not the target, fails */
+	S.dialreq_new_ok = false; /* The allocation, not the target, fails */
 
 	init_server(fixture, &loop);
 	serve_payload(loop, fixture, req, &peer_fd);
@@ -1693,7 +1907,7 @@ T_DECLARE_CASE(ruleset_auth_rejects_basic_credentials_with_nul)
 		serve_payload(loop, fixture, req, &peer_fd);
 		drive_loop(loop);
 
-		/* the truncated prefix never reached the ruleset */
+		/* The truncated prefix never reached the ruleset */
 		T_EXPECT(!S.captured_creds);
 		T_EXPECT(assert_response_status(loop, peer_fd, "407"));
 
@@ -1759,7 +1973,7 @@ T_DECLARE_CASE(ruleset_resolve_failure_returns_500)
 	fixture_destroy(fixture);
 }
 
-/* Emulate ruleset_state_gc(): a published state the consumer never cancelled
+/* Emulate ruleset_state_gc(): a published state the consumer never canceled
  * stays reachable only from the Lua heap, and the next collection completes it
  * through the callback -- which is the consumer's context, freed or not. */
 static void emulate_ruleset_state_gc(struct ev_loop *loop)
@@ -1793,19 +2007,19 @@ T_DECLARE_CASE(ruleset_resolve_failure_cancels_published_state)
 	reset_stub_state();
 	G.ruleset = (struct ruleset *)&ruleset_stub;
 	S.ruleset_resolve_ok = false;
-	/* the failed start published its state anyway */
+	/* The failed start published its state anyway */
 	S.ruleset_state_nonnull = true;
 
 	init_server(fixture, &loop);
 	serve_payload(loop, fixture, req, &peer_fd);
 
 	T_EXPECT(assert_response_status(loop, peer_fd, "500"));
-	/* the ctx is gone with the response, so collecting the state now must
+	/* The ctx is gone with the response, so collecting the state now must
 	 * be a no-op rather than a write through the callback into freed
 	 * memory -- which a sanitizer build reports here */
 	emulate_ruleset_state_gc(loop);
 	drive_loop(loop);
-	/* only a cancel before the ctx was released can have made it one */
+	/* Only a cancel before the ctx was released can have made it one */
 	T_EXPECT_EQ(S.ruleset_cancel_calls, 1);
 
 	fixture_close_fd(&fixture->peer_fd);
@@ -1894,7 +2108,7 @@ T_DECLARE_CASE(ruleset_forward_commit_establishes_tunnel)
 	T_CHECK(S.ruleset_cb_ptr != NULL);
 	T_CHECK(S.ruleset_cb_ptr->forward != NULL);
 
-	/* emulate await.forward() committing a connected upstream */
+	/* Emulate await.forward() committing a connected upstream */
 	S.ruleset_cb_ptr->forward(loop, S.ruleset_cb_ptr, dialed_fd);
 
 	wait_ctx.s = s;
@@ -1938,23 +2152,23 @@ T_DECLARE_CASE(timeout_in_process_state_cancels_ruleset)
 	S.ruleset_finish_now = false;
 	S.ruleset_state_nonnull = true;
 
-	/* engage the virtual clock before the loop exists, so w_timeout is armed
+	/* Engage the virtual clock before the loop exists, so w_timeout is armed
 	 * on virtual time and no amount of real setup time can cross it */
 	vclock_freeze_now();
 	init_server(fixture, &loop);
 	serve_payload(loop, fixture, req, &peer_fd);
 
-	/* drive to the process state (ruleset pending, w_timeout armed), then
+	/* Drive to the process state (ruleset pending, w_timeout armed), then
 	 * cross the deadline on the virtual clock and fire it -- no real wait */
 	drive_loop(loop);
 	vclock_advance(test_conf.timeout + 1.0);
 	drive_loop(loop);
-	/* the 504 reply is queued on w_send; restore real time so it flushes */
+	/* The 504 reply is queued on w_send; restore real time so it flushes */
 	vclock_stop();
 
 	T_EXPECT(S.ruleset_cancel_calls > 0);
 	T_EXPECT_EQ((uintmax_t)s->stats.num_reject_timeout, (uintmax_t)1);
-	/* the request parsed, so a stalled route answers 504 like a stalled
+	/* The request parsed, so a stalled route answers 504 like a stalled
 	 * dial rather than closing with no status */
 	{
 		unsigned char b[1024];
@@ -2026,7 +2240,7 @@ T_DECLARE_CASE(timeout_before_ruleset_start_answers_504)
 	init_server(fixture, &loop);
 	serve_payload(loop, fixture, req, &peer_fd);
 
-	/* single iterations: the one that parses the request starts the idle
+	/* Single iterations: the one that parses the request starts the idle
 	 * watcher, which libev queues no earlier than the next iteration */
 	for (unsigned int step = 0;
 	     s->stats.num_request == 0 && step < TEST_MAX_STEPS; step++) {
@@ -2034,7 +2248,7 @@ T_DECLARE_CASE(timeout_before_ruleset_start_answers_504)
 	}
 	T_CHECK(s->stats.num_request != 0);
 	T_CHECK(S.ruleset_resolve_calls == 0);
-	/* the expired timer is pending in this iteration, so the idle watcher
+	/* The expired timer is pending in this iteration, so the idle watcher
 	 * is not queued alongside it */
 	vclock_advance(test_conf.timeout + 1.0);
 	ev_run(loop, EVRUN_NOWAIT);
@@ -2047,7 +2261,7 @@ T_DECLARE_CASE(timeout_before_ruleset_start_answers_504)
 		T_EXPECT(n >= 17);
 		T_EXPECT(has_http_status(b, (size_t)n, "504"));
 	}
-	/* the ruleset was never started for the answered request */
+	/* The ruleset was never started for the answered request */
 	T_EXPECT_EQ(S.ruleset_resolve_calls, 0);
 	T_EXPECT_EQ((uintmax_t)s->stats.num_reject_timeout, (uintmax_t)1);
 	T_EXPECT_EQ((uintmax_t)s->stats.num_halfopen, (uintmax_t)0);
@@ -2099,7 +2313,7 @@ T_DECLARE_CASE(process_teardown_cancels_completed_ruleset_request)
 	G.ruleset = (struct ruleset *)&ruleset_stub;
 	S.dialreq_new_ok = true;
 	S.ruleset_resolve_ok = true;
-	S.ruleset_reply_with_req = false; /* delivered by complete_ruleset_cb */
+	S.ruleset_reply_with_req = false; /* Delivered by complete_ruleset_cb */
 	S.ruleset_finish_now = false;
 	S.ruleset_state_nonnull = true;
 
@@ -2110,14 +2324,14 @@ T_DECLARE_CASE(process_teardown_cancels_completed_ruleset_request)
 	T_CHECK(S.ruleset_cb_ptr != NULL);
 	T_CHECK(S.ruleset_state_slot != NULL);
 
-	/* complete the request and cross the deadline in the same sweep */
+	/* Complete the request and cross the deadline in the same sweep */
 	ev_check_init(&w_complete, complete_ruleset_cb);
 	ev_set_priority(&w_complete, EV_MAXPRI);
 	ev_check_start(loop, &w_complete);
 	vclock_advance(test_conf.timeout + 1.0);
 	drive_loop(loop);
 
-	/* the state was already detached, so the teardown could not have gone
+	/* The state was already detached, so the teardown could not have gone
 	 * through ruleset_cancel... */
 	T_EXPECT_EQ(S.ruleset_cancel_calls, 0);
 	/* ...the completion never dispatched into the torn-down ctx, so no dial
@@ -2147,13 +2361,13 @@ T_DECLARE_CASE(timeout_in_connect_state_cancels_dialer)
 	S.dialreq_new_ok = true;
 	S.dialer_invoke_now = false;
 
-	/* engage the virtual clock before the loop exists, so w_timeout is armed
+	/* Engage the virtual clock before the loop exists, so w_timeout is armed
 	 * on virtual time and no amount of real setup time can cross it */
 	vclock_freeze_now();
 	init_server(fixture, &loop);
 	serve_payload(loop, fixture, req, &peer_fd);
 
-	/* drive to the connect state (dialer pending, w_timeout armed), then
+	/* Drive to the connect state (dialer pending, w_timeout armed), then
 	 * cross the deadline on the virtual clock and fire it -- no real wait */
 	drive_loop(loop);
 	vclock_advance(test_conf.timeout + 1.0);
@@ -2163,7 +2377,7 @@ T_DECLARE_CASE(timeout_in_connect_state_cancels_dialer)
 
 	T_EXPECT(S.dialer_cancel_calls > 0);
 	T_EXPECT_EQ((uintmax_t)s->stats.num_reject_timeout, (uintmax_t)1);
-	/* the dial deadline answers 504 rather than closing with no status */
+	/* The dial deadline answers 504 rather than closing with no status */
 	{
 		unsigned char b[1024];
 		const ssize_t n =
@@ -2178,7 +2392,7 @@ T_DECLARE_CASE(timeout_in_connect_state_cancels_dialer)
 
 /* Regression: the connect deadline is a one-shot timer, so libev has already
  * stopped it when timeout_cb() queues the 504. That response is written
- * asynchronously, so unless the deadline is re-armed the context is left with
+ * asynchronously, so unless the deadline is rearmed the context is left with
  * none: a client that never reads holds the accepted descriptor and its
  * num_halfopen slot forever, and num_halfopen gates every new accept. */
 T_DECLARE_CASE(connect_timeout_response_is_deadline_bounded)
@@ -2194,25 +2408,25 @@ T_DECLARE_CASE(connect_timeout_response_is_deadline_bounded)
 	reset_stub_state();
 	test_conf.timeout = 10.0;
 	S.dialreq_new_ok = true;
-	S.dialer_invoke_now = false; /* the dial never completes */
+	S.dialer_invoke_now = false; /* The dial never completes */
 
-	/* engage the virtual clock before the loop exists, so w_timeout is armed
+	/* Engage the virtual clock before the loop exists, so w_timeout is armed
 	 * on virtual time and no amount of real setup time can cross it */
 	vclock_freeze_now();
 	init_server(fixture, &loop);
 	serve_payload_wedged(loop, fixture, req, &peer_fd, &srv_fd);
-	/* the proxy can queue the error page but never drain it */
+	/* The proxy can queue the error page but never drain it */
 	T_CHECK(wedge_send_buffer(srv_fd) > 0);
 
 	drive_loop(loop); /* -> STATE_CONNECT, w_timeout armed */
 	T_EXPECT_EQ((uintmax_t)s->stats.num_halfopen, (uintmax_t)1);
 
 	vclock_advance(test_conf.timeout + 1.0);
-	drive_loop(loop); /* the dial deadline: 504 queued, unsendable */
+	drive_loop(loop); /* The dial deadline: 504 queued, unsendable */
 	T_EXPECT(S.dialer_cancel_calls > 0);
 	T_EXPECT_EQ((uintmax_t)s->stats.num_halfopen, (uintmax_t)1);
 
-	/* the response phase must carry a deadline of its own; crossing it
+	/* The response phase must carry a deadline of its own; crossing it
 	 * releases the context instead of pinning the descriptor and the slot */
 	vclock_advance(test_conf.timeout + 1.0);
 	drive_loop(loop);
@@ -2267,7 +2481,7 @@ T_DECLARE_CASE(connect_pipelined_bytes_forwarded_to_upstream)
 		T_EXPECT_EQ(n, (ssize_t)sizeof(got));
 		T_EXPECT(memcmp(got, payload, sizeof(got)) == 0);
 	}
-	/* the replayed bytes bypass the relay, so only the readahead call site
+	/* The replayed bytes bypass the relay, so only the readahead call site
 	 * can count them; uncounted, they would be missing from the uplink */
 	T_EXPECT((uintmax_t)s->byt_up >= (uintmax_t)(sizeof(payload) - 1));
 
@@ -2345,11 +2559,11 @@ T_DECLARE_CASE(connect_commit_xfer_serve_failure_recovers)
 	T_EXPECT_EQ((uintmax_t)s->stats.num_success, (uintmax_t)0);
 	T_EXPECT_EQ((uintmax_t)s->stats.num_halfopen, (uintmax_t)0);
 	T_EXPECT_EQ((uintmax_t)s->num_sessions, (uintmax_t)0);
-	/* the dialreq was released exactly once, by the ordinary teardown */
+	/* The dialreq was released exactly once, by the ordinary teardown */
 	T_EXPECT_EQ(S.dialreq_free_calls, 1);
 	T_EXPECT_EQ(S.dialreq_invalid_free_calls, 0);
 
-	/* both descriptors were closed by the recovery path */
+	/* Both descriptors were closed by the recovery path */
 	fixture_close_fd(&fixture->peer_fd);
 	fixture_close_fd(&fixture->upstream_fd);
 	fixture_destroy(fixture);
@@ -2486,7 +2700,7 @@ T_DECLARE_CASE(request_unsupported_http_version_returns_400)
 		const ssize_t n =
 			recv_at_least(loop, peer_fd, rsp, sizeof(rsp), 17);
 		T_EXPECT(n >= 17);
-		/* version `%s' must be rejected */
+		/* Version `%s' must be rejected */
 		T_EXPECT(has_http_status(rsp, (size_t)n, "400"));
 		(void)shutdown(peer_fd, SHUT_WR);
 
@@ -2538,13 +2752,13 @@ T_DECLARE_CASE(connect_success_releases_descriptors)
 
 	fixture_close_fd(&fixture->peer_fd);
 	fixture_close_fd(&fixture->upstream_fd);
-	/* the accepted end and the dialed socket belong to the transfer now */
+	/* The accepted end and the dialed socket belong to the transfer now */
 	T_EXPECT_EQ(probe_lowest_fd(), before);
 
 	fixture_destroy(fixture);
 }
 
-/* log capture - the fd-correlation prefix has no output other than the log, so
+/* Log capture - the fd-correlation prefix has no output other than the log, so
  * the case reads back the lines production emitted. */
 static struct {
 	char buf[8192];
@@ -2606,7 +2820,7 @@ static bool logcap_line(
 	return true;
 }
 
-/* The hand-off clears ctx->accepted_fd before logging, so the fd-correlation
+/* The handoff clears ctx->accepted_fd before logging, so the fd-correlation
  * prefix has to carry the descriptor explicitly rather than read it back. */
 T_DECLARE_CASE(connect_transfer_start_log_reports_accepted_fd)
 {
@@ -2650,7 +2864,7 @@ T_DECLARE_CASE(connect_transfer_start_log_reports_accepted_fd)
 	logcap_stop();
 	T_EXPECT(committed);
 
-	/* the stub client formats as 0.0.0.0:0, so the prefix is deterministic */
+	/* The stub client formats as 0.0.0.0:0, so the prefix is deterministic */
 	char want[128];
 	(void)snprintf(
 		want, sizeof(want), "[fd:%d] 0.0.0.0:0: transfer start: [%d<->",
@@ -2666,7 +2880,7 @@ T_DECLARE_CASE(connect_transfer_start_log_reports_accepted_fd)
 	fixture_destroy(fixture);
 }
 
-/* The context finalizes after the hand-off moved its descriptor out, so the
+/* The context finalizes after the handoff moved its descriptor out, so the
  * closing line has none to name. It must print no fd field at all: [fd:-1]
  * names nothing, and the remembered number may already belong to another
  * connection. Lines emitted while the context still owns the descriptor keep
@@ -2713,7 +2927,7 @@ T_DECLARE_CASE(connect_close_log_omits_handed_off_fd)
 
 	T_EXPECT(logcap_line("closing state=", line, sizeof(line)));
 	T_EXPECT(strstr(line, "[fd:") == NULL);
-	/* the same session named its descriptor while it still owned one */
+	/* The same session named its descriptor while it still owned one */
 	(void)snprintf(want, sizeof(want), "[fd:%d] ", accepted_fd);
 	T_EXPECT(logcap_line("http: CONNECT", line, sizeof(line)));
 	T_EXPECT(strstr(line, want) != NULL);
@@ -2741,7 +2955,7 @@ T_DECLARE_CASE(response_send_failure_releases_context)
 	const int before = probe_lowest_fd();
 	T_CHECK(before >= 0);
 	serve_payload(loop, fixture, req, &peer_fd);
-	/* the request stays readable after the peer is gone, so the proxy parses
+	/* The request stays readable after the peer is gone, so the proxy parses
 	 * it and queues a 501 that can no longer be delivered */
 	fixture_close_fd(&fixture->peer_fd);
 	logcap_start(LOG_LEVEL_WARNING);
@@ -2754,7 +2968,7 @@ T_DECLARE_CASE(response_send_failure_releases_context)
 	}
 	T_EXPECT_EQ((uintmax_t)s->stats.num_request, (uintmax_t)1);
 	T_EXPECT_EQ((uintmax_t)s->stats.num_halfopen, (uintmax_t)0);
-	/* the accepted end was closed with the context */
+	/* The accepted end was closed with the context */
 	T_EXPECT_EQ(probe_lowest_fd(), before);
 
 	fixture_destroy(fixture);
@@ -2789,7 +3003,7 @@ T_DECLARE_CASE(connect_pipelined_forward_failure_releases_context)
 	make_fd_pair(&dialed_fd, &upstream_fd);
 	fixture->upstream_fd = upstream_fd;
 	S.dialer_result_fd = dialed_fd;
-	/* the replay to the dialed socket fails with EPIPE */
+	/* The replay to the dialed socket fails with EPIPE */
 	fixture_close_fd(&fixture->upstream_fd);
 	serve_payload(loop, fixture, req, &peer_fd);
 	logcap_start(LOG_LEVEL_WARNING);
@@ -2806,14 +3020,14 @@ T_DECLARE_CASE(connect_pipelined_forward_failure_releases_context)
 			"failed to forward pipelined bytes", line,
 			sizeof(line)));
 	}
-	/* no transfer was started from the failed replay */
+	/* No transfer was started from the failed replay */
 	T_EXPECT_EQ(stub_xfer_count, 0);
 	T_EXPECT_EQ((uintmax_t)s->stats.num_success, (uintmax_t)0);
 	T_EXPECT_EQ((uintmax_t)s->stats.num_halfopen, (uintmax_t)0);
-	/* released once, before the replay; the teardown did not free it again */
+	/* Released once, before the replay; the teardown did not free it again */
 	T_EXPECT_EQ(S.dialreq_free_calls, 1);
 	T_EXPECT_EQ(S.dialreq_invalid_free_calls, 0);
-	/* the accepted end reads EOF, and both proxy-side descriptors are gone */
+	/* The accepted end reads EOF, and both proxy-side descriptors are gone */
 	T_EXPECT_EQ(recv(peer_fd, rsp, sizeof(rsp), MSG_DONTWAIT), (ssize_t)0);
 	fixture_close_fd(&fixture->peer_fd);
 	T_EXPECT_EQ(probe_lowest_fd(), before);
@@ -3005,6 +3219,9 @@ T_DECLARE_CASE(proxy_failed_expectation_cleans_fixture)
 }
 
 static const struct testing_suite suite[] = {
+	T_CASE(status_assertion_uses_leading_status_field),
+	T_CASE(connect_copies_destination_and_base_proxy_chain),
+	T_CASE(ruleset_request_reaches_dialer_unchanged),
 	T_CASE(ruleset_auth_decoding_boundary),
 	T_CASE(context_allocation_failure_recovers),
 	T_CASE(proxy_failed_expectation_cleans_fixture),

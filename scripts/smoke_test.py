@@ -2,15 +2,14 @@
 
 """End-to-end smoke test for the built neosocksd binary.
 
-Drives the real `neosocksd` executable the way live clients do: speaks
-SOCKS4/4A/5 and HTTP (CONNECT) over real sockets, exercises the
-RESTful API over HTTP, and validates ruleset routing, hot reload, proxy chaining
-and TCP forwarding.
+Exercises the built executable through SOCKS4/4A/5, HTTP CONNECT, and the
+RESTful API over real sockets. Verifies ruleset routing, live updates, proxy
+chaining, and TCP forwarding.
 
-The test is hermetic: it starts its own loopback TCP echo server and a tiny
-HTTP responder as proxy targets, so it needs no internet access or external DNS.
-It uses the Python standard library only -- the SOCKS/HTTP proxy clients are
-hand-rolled. Privileged features (TPROXY, privilege drop) are out of scope.
+The test starts a loopback TCP echo server and a small HTTP responder as proxy
+targets. It needs no internet access or external DNS and uses only the Python
+standard library, including custom SOCKS/HTTP clients. It does not cover
+privileged features such as TPROXY or privilege dropping.
 
 Usage:
     scripts/smoke_test.py [--build DIR] [--binary PATH] [--loglevel N]
@@ -41,9 +40,12 @@ from typing import Callable, List, Optional, Tuple
 from unittest.mock import Mock, patch
 
 
+if not __debug__:
+    sys.exit("disable Python optimization to enable smoke-test assertions")
+
+
 ROOT = Path.cwd().resolve()
 DEFAULT_BUILD_DIR = ROOT / "build"
-DEFAULT_OUTPUT = DEFAULT_BUILD_DIR / "smoke_test.md"
 
 HOST = "127.0.0.1"
 HOST6 = "::1"
@@ -52,7 +54,7 @@ IO_TIMEOUT = 5.0
 SHUTDOWN_TIMEOUT = 5.0
 STARTUP_COMPLETE = "starting the main event loop"
 
-# the /ruleset/rpcall wire contract, mirroring MIME_RPCALL and
+# The /ruleset/rpcall wire contract, mirroring MIME_RPCALL and
 # RPCALL_COMPRESS_THRESHOLD in src/proto/http.h
 RPCALL_MIME = "application/x-neosocksd-rpc; version=1"
 RPCALL_COMPRESS_THRESHOLD = 256
@@ -245,7 +247,7 @@ def _socks4_request(
         req = bytearray([0x04, 0x01])
         req += struct.pack("!H", dst_port)
         req += dst_ip
-        req += b"\x00"  # empty userid
+        req += b"\x00"  # Empty userid
         if hostname is not None:
             req += hostname + b"\x00"
         sock.sendall(bytes(req))
@@ -472,7 +474,7 @@ class Targets:
                 self.echo_any_port = port
                 self.echo_any_error = None
             elif _resolves_ipv6("localhost"):
-                # the daemon resolves the hostname target itself and dials
+                # The daemon resolves the hostname target itself and dials
                 # whatever family comes first, so a v4-only echo server here
                 # would be a coin flip rather than a test
                 self.echo_any_error = (
@@ -480,14 +482,14 @@ class Targets:
                     % self.ipv6_error
                 )
             else:
-                # no loopback name can resolve to IPv6, so one family is
+                # No loopback name can resolve to IPv6, so one family is
                 # already every family a hostname target can reach
                 self.echo_any_port = self._add(
                     _ThreadingTCPServer((HOST, 0), _EchoHandler)
                 )
                 self.echo_any_error = None
         except BaseException:
-            # a bind that fails midway must not leak the sockets already
+            # A bind that fails midway must not leak the sockets already
             # bound; these servers are not serving yet, so only close them
             for srv in self._servers:
                 srv.server_close()
@@ -642,7 +644,7 @@ class Daemon:
                 errors="replace")
 
     def stderr_text(self) -> str:
-        # keep the report compact: only the tail matters for diagnosis
+        # Keep the report compact: only the tail matters for diagnosis
         lines = self.stderr_all().splitlines()
         return "\n".join(lines[-25:])
 
@@ -695,7 +697,7 @@ class Daemon:
             return
         rc = self.proc.returncode
         if check and rc != 0:
-            # a graceful SIGTERM handler exits 0; nonzero or a signal kill
+            # A graceful SIGTERM handler exits 0; nonzero or a signal kill
             # (rc < 0) means the shutdown path crashed or aborted
             raise RuntimeError(
                 "%s exited abnormally after SIGTERM (code %d)\n%s"
@@ -959,7 +961,7 @@ def t_cli_startup_shutdown(ctx: Context) -> None:
         listen_port=port,
         loglevel=ctx.loglevel,
     ) as d:
-        # the daemon must still be running here; graceful SIGTERM shutdown is
+        # The daemon must still be running here; graceful SIGTERM shutdown is
         # driven and now verified (exit status 0) by Daemon.__exit__ on the way
         # out of this block.
         assert d.proc.poll() is None, "daemon should still be running"
@@ -1162,7 +1164,7 @@ def t_socks5_udp(ctx: Context) -> None:
                 )
                 usock.sendto(header + payload, (relay_host, relay_port))
                 data, _ = usock.recvfrom(4096)
-            # the reply is SOCKS5-UDP-header-prefixed; the echoed payload trails
+            # The reply is SOCKS5-UDP-header-prefixed; the echoed payload trails
             assert data.endswith(payload), (
                 "UDP relay returned %r, expected trailing %r" % (data, payload)
             )
@@ -1191,7 +1193,7 @@ def t_socks5_bind(ctx: Context) -> None:
                 )
             if bnd_host in ("0.0.0.0", "::"):
                 bnd_host = HOST
-            # a peer connects to the bound port; the daemon sends its second reply
+            # A peer connects to the bound port; the daemon sends its second reply
             peer = socket.create_connection(
                 (bnd_host, bnd_port), timeout=IO_TIMEOUT
             )
@@ -1359,13 +1361,13 @@ def t_ruleset_credentials(ctx: Context) -> None:
         listen_port=listen,
         loglevel=ctx.loglevel,
     ):
-        # the allowed username reaches the ruleset, which routes to echo
+        # The allowed username reaches the ruleset, which routes to echo
         with socks5_connect(
             HOST, listen, HOST, ctx.echo_port,
             user="smoke", password="secret", offer_noauth=False,
         ) as sock:
             echo_roundtrip(sock)
-        # a different username is rejected by the ruleset (CONNECT stage),
+        # A different username is rejected by the ruleset (CONNECT stage),
         # proving the credential was actually inspected
         try:
             socks5_connect(
@@ -1528,16 +1530,15 @@ def t_chain_over_socks4a(ctx: Context) -> None:
 @test("forward/pipe")
 def t_pipe(ctx: Context) -> None:
     """The splice/pipe transfer path (--pipe) must still relay data."""
+    # The parser reaches --help only if it accepts --pipe.
     probe = subprocess.run(
-        [str(ctx.binary), "--pipe", "-l", "%s:0" % HOST, "--dump-config"],
-        capture_output=True,
-        timeout=10,
+        [str(ctx.binary), "--pipe", "--help"], capture_output=True, timeout=10
     )
-    if probe.returncode != 0:
-        assert_rejected(probe, "unknown argument: `--pipe'")
+    unsupported = "unknown argument: `--pipe'"
+    if unsupported.encode() in probe.stderr:
+        assert_rejected(probe, unsupported)
         raise SkipTest("binary built without --pipe (WITH_SPLICE) support")
-    text = (probe.stdout + probe.stderr).decode(errors="replace")
-    assert not SANITIZER_REPORT.search(text), "sanitizer report:\n%s" % text
+    assert_rejected(probe, "usage: ")
     listen = free_port()
     d = Daemon(
         ctx.binary,
@@ -1654,7 +1655,7 @@ def t_api_invoke(ctx: Context) -> None:
         status, _ = api_request(
             api, "POST", "/ruleset/invoke", b"_G.smoke_ok = true")
         assert status == 200, "invoke (set) returned %d" % status
-        # read back: assert fails -> HTTP 500 if state did not persist
+        # Read back: assert fails -> HTTP 500 if state did not persist
         status, body = api_request(
             api, "POST", "/ruleset/invoke", b"assert(_G.smoke_ok, 'state lost')"
         )
@@ -1687,10 +1688,10 @@ def t_api_lua_string_literal(ctx: Context) -> None:
             assert status == 200, "Lua literal check returned %d: %r" % (status, body)
 
 
-def _check_rpcall_result(api_port: int, marshalled: bytes, expr: str) -> None:
+def _check_rpcall_result(api_port: int, marshaled: bytes, expr: str) -> None:
     """Load an rpcall response body back on the daemon and assert `expr`.
 
-    The body is a marshalled `return <ok>, <values>` chunk, so loading it is
+    The body is a marshaled `return <ok>, <values>` chunk, so loading it is
     what the caller's `await.invoke` does with it. `expr` sees `ok` (the rpc
     status flag) plus the first two returned values as `a` and `b`. Checking
     the chunk by running it pins the contract without pinning marshal's exact
@@ -1699,7 +1700,7 @@ def _check_rpcall_result(api_port: int, marshalled: bytes, expr: str) -> None:
     code = (
         "local ok, a, b = assert(load(%s))()\n"
         "assert(%s, 'rpcall result mismatch')\n"
-    ) % (_lua_string(marshalled), expr)
+    ) % (_lua_string(marshaled), expr)
     status, body = api_request(api_port, "POST", "/ruleset/invoke", code.encode())
     assert status == 200, "rpcall result check returned %d: %r" % (status, body)
 
@@ -1708,7 +1709,7 @@ def _check_rpcall_result(api_port: int, marshalled: bytes, expr: str) -> None:
 def t_api_rpcall(ctx: Context) -> None:
     """/ruleset/rpcall is the only endpoint with a content-type contract on both
     directions, the only one that negotiates a deflated response, and the only
-    one whose body is a marshalled Lua chunk. Drive all three."""
+    one whose body is a marshaled Lua chunk. Drive all three."""
     listen = free_port()
     api = free_port()
     ruleset = write_ruleset(ctx.tmpdir, "direct.lua", direct_ruleset())
@@ -1718,7 +1719,7 @@ def t_api_rpcall(ctx: Context) -> None:
         api_port=api,
         loglevel=ctx.loglevel,
     ):
-        # a well-formed call answers with the RPC content type and a body that
+        # A well-formed call answers with the RPC content type and a body that
         # loads back into the values the chunk returned
         status, headers, body = api_request_full(
             api,
@@ -1737,7 +1738,7 @@ def t_api_rpcall(ctx: Context) -> None:
         )
         _check_rpcall_result(api, body, 'ok == true and a == 5 and b == "smoke"')
 
-        # the request content type is enforced: no type, the wrong type, and a
+        # The request content type is enforced: no type, the wrong type, and a
         # future protocol version are all rejected before the chunk runs
         for ctype in (None, "text/plain", "application/x-neosocksd-rpc; version=99"):
             sent = {} if ctype is None else {"Content-Type": ctype}
@@ -1749,7 +1750,7 @@ def t_api_rpcall(ctx: Context) -> None:
                 % (ctype, status, body)
             )
 
-        # a chunk that raises is an rpc failure, not a marshalled false result
+        # A chunk that raises is an rpc failure, not a marshaled false result
         status, body = api_request(
             api,
             "POST",
@@ -1759,7 +1760,7 @@ def t_api_rpcall(ctx: Context) -> None:
         )
         assert status == 500, "a raising rpc chunk returned %d: %r" % (status, body)
 
-        # a result at or over the threshold is deflated when the client accepts
+        # A result at or over the threshold is deflated when the client accepts
         # it, and still loads back to the same value once inflated
         status, headers, body = api_request_full(
             api,
@@ -1858,7 +1859,7 @@ def t_api_rpcall_invoke(ctx: Context) -> None:
                 status,
                 body,
             )
-            # the routine outlives its invoke request: poll until it records an
+            # The routine outlives its invoke request: poll until it records an
             # outcome, then assert on it
             deadline = time.monotonic() + IO_TIMEOUT
             while True:
@@ -1884,7 +1885,7 @@ def t_api_rpcall_invoke(ctx: Context) -> None:
             )
             assert status == 200, "await.invoke result: %r" % body
 
-            # the call went out through api_client.c, so its counters moved
+            # The call went out through api_client.c, so its counters moved
             status, stats = api_request(api, "POST", "/stats")
             assert status == 200, "POST /stats returned %d" % status
             m = re.search(
@@ -1936,7 +1937,7 @@ def t_api_ruleset_update(ctx: Context) -> None:
         else:
             raise AssertionError("stale route survived ruleset hot reload")
 
-        # a rejected update (a chunk that fails to compile) must return non-200
+        # A rejected update (a chunk that fails to compile) must return non-200
         # AND leave the previously loaded ruleset routing traffic: a bad push
         # must never take down routing.
         status, body = api_request(
@@ -1948,7 +1949,7 @@ def t_api_ruleset_update(ctx: Context) -> None:
         assert status != 200, (
             "invalid ruleset update unexpectedly returned 200: %r" % body
         )
-        # the current route must survive the rejected update
+        # The current route must survive the rejected update
         with socks4a_connect(HOST, listen, "hotpath.test", 80) as sock:
             echo_roundtrip(sock)
 

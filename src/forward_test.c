@@ -52,6 +52,8 @@ void *test_context_malloc(const size_t size)
 
 struct forward_fixture {
 	struct server server;
+	struct config config;
+	max_align_t resolver_tag;
 	struct dialreq *base_req;
 	int fds[8];
 };
@@ -107,7 +109,7 @@ enum stub_dialer_mode {
 enum stub_ruleset_mode {
 	STUB_RULESET_FAIL,
 	STUB_RULESET_ASYNC_OK,
-	/* completes asynchronously with no dialreq (a policy rejection) */
+	/* Completes asynchronously with no dialreq (a policy rejection) */
 	STUB_RULESET_ASYNC_REJECT,
 };
 #endif
@@ -124,6 +126,11 @@ static struct {
 	const struct dialreq *dialreq_created;
 
 	enum stub_dialer_mode dialer_mode;
+	uint_least64_t *dialer_byt_sent, *dialer_byt_recv;
+	struct ev_loop *dialer_loop;
+	const struct config *dialer_conf;
+	struct resolver *dialer_resolver;
+	struct server *dialer_server;
 	enum dialer_error dialer_err;
 	int dialer_syserr;
 	int dialer_result_fd;
@@ -134,14 +141,18 @@ static struct {
 	size_t dialer_num_proxy;
 	struct proxyreq dialer_proxy[2];
 
+	struct transfer *xfer_engine;
+	struct transfer_opts xfer_opts;
 	xfer_session_counter *xfer_counters[2];
 	int_least32_t xfer_count;
 	bool xfer_serve_fail;
 
 #if WITH_RULESET
 	enum stub_ruleset_mode ruleset_mode;
+	struct ruleset *dispatched_ruleset;
+	bool dispatched_with_creds;
 	struct ruleset_callback *ruleset_pending_cb;
-	/* the caller's ruleset_state, detached at completion as the real
+	/* The caller's ruleset_state, detached at completion as the real
 	 * state_complete() does */
 	struct ruleset_state **ruleset_selfptr;
 	int_least32_t ruleset_resolve_calls;
@@ -179,7 +190,7 @@ static struct {
 static int stub_ruleset_state_tag = 0;
 #endif
 
-/* log capture - the fd-correlation prefix has no output other than the log, so
+/* Log capture - the fd-correlation prefix has no output other than the log, so
  * the case reads back the lines production emitted. */
 static struct {
 	char buf[8192];
@@ -254,6 +265,12 @@ static void stub_reset(void)
 	STUB.dialreq_base = NULL;
 	STUB.dialreq_created = NULL;
 	STUB.dialer_mode = STUB_DIALER_NONE;
+	STUB.dialer_byt_sent = NULL;
+	STUB.dialer_byt_recv = NULL;
+	STUB.dialer_loop = NULL;
+	STUB.dialer_conf = NULL;
+	STUB.dialer_resolver = NULL;
+	STUB.dialer_server = NULL;
 	STUB.dialer_err = DIALER_ERR_CONNECT;
 	STUB.dialer_syserr = ECONNREFUSED;
 	STUB.dialer_result_fd = -1;
@@ -268,8 +285,12 @@ static void stub_reset(void)
 	}
 	STUB.xfer_count = 0;
 	STUB.xfer_serve_fail = false;
+	STUB.xfer_engine = NULL;
+	STUB.xfer_opts = (struct transfer_opts){ 0 };
 #if WITH_RULESET
 	STUB.ruleset_mode = STUB_RULESET_FAIL;
+	STUB.dispatched_ruleset = NULL;
+	STUB.dispatched_with_creds = false;
 	STUB.ruleset_pending_cb = NULL;
 	STUB.ruleset_selfptr = NULL;
 	STUB.ruleset_resolve_calls = 0;
@@ -556,8 +577,8 @@ void dialer_init(
 	struct dialer *restrict d, const struct dialer_cb *callback,
 	uint_least64_t *byt_sent, uint_least64_t *byt_recv)
 {
-	(void)byt_sent;
-	(void)byt_recv;
+	STUB.dialer_byt_sent = byt_sent;
+	STUB.dialer_byt_recv = byt_recv;
 	d->finish_cb = *callback;
 	d->err = DIALER_OK;
 	d->syserr = 0;
@@ -568,9 +589,10 @@ void dialer_do(
 	const struct config *conf, struct resolver *resolver,
 	struct server *server)
 {
-	(void)conf;
-	(void)resolver;
-	(void)server;
+	STUB.dialer_loop = loop;
+	STUB.dialer_conf = conf;
+	STUB.dialer_resolver = resolver;
+	STUB.dialer_server = server;
 	STUB.dialer_do_calls++;
 	T_CHECK(req != NULL);
 	STUB.dialer_used_created_request = req == STUB.dialreq_created;
@@ -626,13 +648,14 @@ bool transfer_serve(
 	struct transfer *restrict xfer, const int acc_fd, const int dial_fd,
 	const struct transfer_opts *restrict opts)
 {
-	(void)xfer;
+	STUB.xfer_engine = xfer;
+	STUB.xfer_opts = *opts;
 	if (STUB.xfer_serve_fail) {
 		return false;
 	}
 	T_CHECK(STUB.xfer_count < (int_fast32_t)ARRAY_SIZE(STUB.xfer_counters));
 	STUB.xfer_counters[STUB.xfer_count++] = opts->num_sessions;
-	/* the real transfer_serve takes ownership of both fds on success and
+	/* The real transfer_serve takes ownership of both fds on success and
 	 * closes them in release_ctx; emulate that so they do not leak */
 	(void)close(acc_fd);
 	(void)close(dial_fd);
@@ -704,8 +727,8 @@ bool ruleset_dispatch(
 	const struct ruleset_credentials *restrict creds,
 	struct ruleset_callback *callback)
 {
-	(void)r;
-	(void)creds;
+	STUB.dispatched_ruleset = r;
+	STUB.dispatched_with_creds = creds != NULL;
 	const size_t len = strlen(request);
 	T_CHECK(len < sizeof(STUB.ruleset_request));
 	memcpy(STUB.ruleset_request, request, len + 1);
@@ -731,7 +754,7 @@ static struct ruleset_callback *deliver_pending_ruleset(struct ev_loop *loop)
 {
 	T_CHECK(STUB.ruleset_pending_cb != NULL);
 	struct ruleset_callback *restrict cb = STUB.ruleset_pending_cb;
-	/* deliver the request (or NULL for a reject) as request_finish would,
+	/* Deliver the request (or NULL for a reject) as request_finish would,
 	 * just before feeding the completion event */
 	if (STUB.ruleset_mode == STUB_RULESET_ASYNC_OK) {
 		cb->request.req = dialreq_new(NULL, 0);
@@ -741,7 +764,7 @@ static struct ruleset_callback *deliver_pending_ruleset(struct ev_loop *loop)
 		cb->request.req = NULL;
 	}
 	ev_feed_event(loop, &cb->w_finish, EV_CUSTOM);
-	/* a completed operation is detached, so ruleset_cancel no longer
+	/* A completed operation is detached, so ruleset_cancel no longer
 	 * reaches it */
 	*STUB.ruleset_selfptr = NULL;
 	STUB.ruleset_selfptr = NULL;
@@ -821,12 +844,25 @@ static void fixture_tproxy_serve(
  * regression - dialer/ruleset outcomes and connection accounting.
  * ---------------------------------------------------------------------- */
 
+T_DECLARE_SUBCASE(expect_dialer_handoff, const struct server *s)
+{
+	T_EXPECT(STUB.dialer_byt_sent == &s->stats.byt_dial_send);
+	T_EXPECT(STUB.dialer_byt_recv == &s->stats.byt_dial_recv);
+	T_EXPECT(STUB.dialer_loop == s->loop);
+	T_EXPECT(STUB.dialer_conf == s->conf);
+	T_EXPECT(STUB.dialer_resolver == s->resolver);
+	T_EXPECT(STUB.dialer_server == s);
+}
+
 T_DECLARE_CASE(forward_dialer_fail_updates_stats)
 {
 	struct forward_fixture *f = fixture_new();
 	T_CLEANUP(fixture_destroy, f);
 	struct server *s = &f->server;
 	struct ev_loop *loop = s->loop;
+	f->config = test_conf;
+	s->conf = &f->config;
+	s->resolver = (struct resolver *)&f->resolver_tag;
 	struct sockaddr_in accepted_sa = { .sin_family = AF_INET };
 	int accepted_fd = -1;
 	int peer_fd = -1;
@@ -853,6 +889,7 @@ T_DECLARE_CASE(forward_dialer_fail_updates_stats)
 	fixture_close_fd(peer_fd);
 
 	T_EXPECT_EQ(STUB.dialer_do_calls, 1);
+	T_CALL_SUBCASE(expect_dialer_handoff, s);
 	T_EXPECT(STUB.dialreq_base == base_req);
 	T_EXPECT(STUB.dialer_used_created_request);
 	T_EXPECT_EQ(STUB.dialer_target.type, ATYP_INET);
@@ -873,10 +910,10 @@ T_DECLARE_CASE(forward_dialer_fail_updates_stats)
 	T_EXPECT_EQ(s->stats.num_request, 1);
 	T_EXPECT_EQ(s->stats.num_success, 0);
 	T_EXPECT_EQ(s->stats.num_halfopen, 0);
-	/* the counter this path uniquely updates */
+	/* The counter this path uniquely updates */
 	T_EXPECT_EQ(s->stats.num_reject_upstream, (uint_least64_t)1);
 	T_EXPECT_EQ(s->num_sessions, 0);
-	/* the direct dial must own a copy of basereq (not borrow it, which a
+	/* The direct dial must own a copy of basereq (not borrow it, which a
 	 * SIGHUP reload would free mid-dial): teardown frees exactly that copy */
 	T_EXPECT_EQ(STUB.dialreq_free_calls, 1);
 }
@@ -905,7 +942,7 @@ T_DECLARE_CASE(forward_timeout_cancels_pending_dialer)
 	T_CHECK(s->stats.num_halfopen == 1);
 	fire_timeout(loop);
 
-	/* No ruleset: one direct dial attempt, cancelled exactly once by the
+	/* No ruleset: one direct dial attempt, canceled exactly once by the
 	 * timeout, which also records the timeout rejection. */
 	T_EXPECT_EQ(STUB.dialer_do_calls, 1);
 	T_EXPECT_EQ(STUB.dialer_cancel_calls, 1);
@@ -918,7 +955,7 @@ T_DECLARE_CASE(forward_timeout_cancels_pending_dialer)
 	fixture_close_fd(peer_fd);
 }
 
-T_DECLARE_CASE(forward_bidir_timeout_connected_then_finished)
+T_DECLARE_SUBCASE(forward_session_handoff, const bool use_splice)
 {
 	struct forward_fixture *f = fixture_new();
 	T_CLEANUP(fixture_destroy, f);
@@ -931,6 +968,11 @@ T_DECLARE_CASE(forward_bidir_timeout_connected_then_finished)
 	int dialed_fd = -1;
 	int dialed_peer_fd = -1;
 
+#if WITH_SPLICE
+	f->config = test_conf;
+	f->config.pipe = use_splice;
+	s->conf = &f->config;
+#endif
 	STUB.dialer_mode = STUB_DIALER_SUCCESS;
 	set_ipv4_addr(&base_req->addr, 443);
 
@@ -944,6 +986,11 @@ T_DECLARE_CASE(forward_bidir_timeout_connected_then_finished)
 
 	/* After serve: ctx is already unref'd; transfer is running. */
 	T_EXPECT_EQ(STUB.xfer_count, 1);
+	T_EXPECT(STUB.xfer_engine == s->xfer);
+	T_EXPECT(STUB.xfer_opts.byt_up == &s->byt_up);
+	T_EXPECT(STUB.xfer_opts.byt_down == &s->byt_down);
+	T_EXPECT(STUB.xfer_opts.num_sessions == &s->num_sessions);
+	T_EXPECT_EQ(STUB.xfer_opts.use_splice, use_splice);
 	T_EXPECT_EQ(s->stats.num_request, 1);
 	T_EXPECT_EQ(s->stats.num_success, 1);
 	T_EXPECT_EQ(s->stats.num_halfopen, 0);
@@ -960,7 +1007,19 @@ T_DECLARE_CASE(forward_bidir_timeout_connected_then_finished)
 	fixture_close_fd(dialed_peer_fd);
 }
 
-/* The context finalizes after the hand-off moved its descriptor out, so the
+T_DECLARE_CASE(forward_bidir_timeout_connected_then_finished)
+{
+	T_CALL_SUBCASE(forward_session_handoff, false);
+}
+
+#if WITH_SPLICE
+T_DECLARE_CASE(forward_session_handoff_with_splice)
+{
+	T_CALL_SUBCASE(forward_session_handoff, true);
+}
+#endif
+
+/* The context finalizes after the handoff moved its descriptor out, so the
  * closing line has none to name. It must print no fd field at all: [fd:-1]
  * names nothing, and the remembered number may already belong to another
  * connection. Lines emitted while the context still owns the descriptor keep
@@ -996,7 +1055,7 @@ T_DECLARE_CASE(forward_close_log_omits_handed_off_fd)
 
 	T_EXPECT(logcap_line("closing, state=", line, sizeof(line)));
 	T_EXPECT(strstr(line, "[fd:") == NULL);
-	/* the same session named its descriptor while it still owned one */
+	/* The same session named its descriptor while it still owned one */
 	(void)snprintf(want, sizeof(want), "[fd:%d] ", accepted_fd);
 	T_EXPECT(logcap_line(": connect\n", line, sizeof(line)));
 	T_EXPECT(strstr(line, want) != NULL);
@@ -1073,7 +1132,7 @@ T_DECLARE_CASE(forward_direct_dialreq_oom_closes_accepted)
 	T_EXPECT_EQ(s->stats.num_success, 0);
 	T_EXPECT_EQ(s->stats.num_halfopen, 0);
 	T_EXPECT_EQ(s->num_sessions, 0);
-	/* the peer sees EOF: the accepted end was closed */
+	/* The peer sees EOF: the accepted end was closed */
 	T_EXPECT_EQ(recv(peer_fd, &byte, sizeof(byte), MSG_DONTWAIT), 0);
 
 	fixture_close_fd(peer_fd);
@@ -1083,7 +1142,7 @@ T_DECLARE_CASE(forward_direct_dialreq_oom_closes_accepted)
 /* An await.forward() route hands the context an already-connected fd through
  * the ruleset_callback's forward hook while the context is still in
  * STATE_PROCESS: it commits straight to the transfer, with no dial, and the
- * detached ruleset operation is not cancelled on the way out. */
+ * detached ruleset operation is not canceled on the way out. */
 T_DECLARE_CASE(forward_ruleset_forward_hook_commits)
 {
 	struct forward_fixture *f = fixture_new();
@@ -1205,11 +1264,15 @@ T_DECLARE_SUBCASE(forward_ruleset_route_case, const bool ipv6)
 
 	fixture_forward_serve(
 		s, loop, accepted_fd, (const struct sockaddr *)&accepted_sa);
+	static max_align_t replacement;
+	s->ruleset = (struct ruleset *)&replacement;
 	test_drive_once(loop);
 
 	complete_pending_ruleset(loop);
 	fixture_close_fd(peer_fd);
 
+	T_EXPECT(STUB.dispatched_ruleset == (struct ruleset *)&replacement);
+	T_EXPECT(!STUB.dispatched_with_creds);
 	T_EXPECT_EQ(STUB.ruleset_resolve_calls, 0);
 	if (ipv6) {
 		T_EXPECT_EQ(STUB.ruleset_route_calls, 0);
@@ -1221,7 +1284,7 @@ T_DECLARE_SUBCASE(forward_ruleset_route_case, const bool ipv6)
 		T_EXPECT_STREQ(STUB.ruleset_request, "127.0.0.1:443");
 	}
 
-	/* the ruleset-supplied request is dialed; the dialer then fails */
+	/* The ruleset-supplied request is dialed; the dialer then fails */
 	T_EXPECT(STUB.dialer_used_created_request);
 	T_EXPECT_EQ(STUB.dialer_target.type, ATYP_INET);
 	T_EXPECT_EQ(STUB.dialer_target.in.s_addr, htonl(INADDR_LOOPBACK));
@@ -1466,16 +1529,16 @@ T_DECLARE_CASE(forward_ruleset_completed_teardown_cancels_request)
 	test_drive_once(loop);
 	T_CHECK(STUB.ruleset_pending_cb != NULL);
 
-	/* complete the request, but leave the event for the next loop sweep --
+	/* Complete the request, but leave the event for the next loop sweep --
 	 * which the teardown below preempts */
 	struct ruleset_callback *restrict cb = deliver_pending_ruleset(loop);
 	T_CHECK(ev_is_pending(&cb->w_finish));
 
 	T_EXPECT_EQ(gc_finalizeall(), (size_t)1);
 
-	/* the cleared event must not reach the freed context */
+	/* The cleared event must not reach the freed context */
 	test_drive_once(loop);
-	/* the delivered request was released, and by ruleset_request_cancel
+	/* The delivered request was released, and by ruleset_request_cancel
 	 * alone: a completed operation is already detached from ruleset_cancel */
 	T_EXPECT_EQ(STUB.dialreq_free_calls, 1);
 	T_EXPECT_EQ(STUB.ruleset_cancel_calls, 0);
@@ -1521,10 +1584,14 @@ T_DECLARE_SUBCASE(tproxy_ruleset_route_case, const bool ipv6)
 	s->ruleset = (struct ruleset *)s;
 
 	fixture_tproxy_serve(s, loop, accepted_fd, &accepted_sa.sa);
+	static max_align_t replacement;
+	s->ruleset = (struct ruleset *)&replacement;
 	test_drive_once(loop);
 
 	complete_pending_ruleset(loop);
 
+	T_EXPECT(STUB.dispatched_ruleset == (struct ruleset *)&replacement);
+	T_EXPECT(!STUB.dispatched_with_creds);
 	T_EXPECT_EQ(STUB.ruleset_resolve_calls, 0);
 	T_EXPECT_EQ(STUB.ruleset_route_calls, ipv6 ? 0 : 1);
 	T_EXPECT_EQ(STUB.ruleset_route6_calls, ipv6 ? 1 : 0);
@@ -1577,7 +1644,7 @@ T_DECLARE_CASE(tproxy_ruleset_null_after_sighup)
 	s->ruleset = NULL;
 	ev_run(loop, EVRUN_NOWAIT);
 
-	/* the socket destination was dialed directly, not rejected by policy */
+	/* The socket destination was dialed directly, not rejected by policy */
 	T_EXPECT_EQ(STUB.ruleset_route_calls, 0);
 	T_EXPECT_EQ(STUB.dialaddr_set_calls, 1);
 	T_EXPECT_EQ(STUB.dialer_do_calls, 1);
@@ -1600,7 +1667,7 @@ T_DECLARE_CASE(tproxy_unsupported_af_rejects)
 	int accepted_fd = -1;
 	int peer_fd = -1;
 
-	/* an AF_UNIX socket: getsockname reports AF_UNIX */
+	/* An AF_UNIX socket: getsockname reports AF_UNIX */
 	make_socketpair(&accepted_fd, &peer_fd);
 	s->ruleset = (struct ruleset *)s;
 
@@ -1632,7 +1699,7 @@ T_DECLARE_CASE(tproxy_getdest_failure_rejects)
 	fixture_track_fd(pipefd[1]);
 	s->ruleset = (struct ruleset *)s;
 
-	/* the read end is handed in as the accepted fd; getsockname will fail */
+	/* The read end is handed in as the accepted fd; getsockname will fail */
 	fixture_tproxy_serve(
 		s, loop, pipefd[0], (const struct sockaddr *)&accepted_sa);
 	ev_run(loop, EVRUN_NOWAIT);
@@ -1652,6 +1719,9 @@ T_DECLARE_SUBCASE(tproxy_dialer_fail_case, const bool ipv6)
 	T_CLEANUP(fixture_destroy, f);
 	struct server *s = &f->server;
 	struct ev_loop *loop = s->loop;
+	f->config = test_conf;
+	s->conf = &f->config;
+	s->resolver = (struct resolver *)&f->resolver_tag;
 	union sockaddr_max accepted_sa = { 0 };
 	int accepted_fd = -1;
 	union sockaddr_max dest = { 0 };
@@ -1678,6 +1748,7 @@ T_DECLARE_SUBCASE(tproxy_dialer_fail_case, const bool ipv6)
 	T_EXPECT(STUB.dialer_used_created_request);
 	T_EXPECT_EQ(STUB.dialaddr_set_len, destlen);
 	T_EXPECT_EQ(STUB.dialer_do_calls, 1);
+	T_CALL_SUBCASE(expect_dialer_handoff, s);
 	if (ipv6) {
 		T_EXPECT_EQ(STUB.dialer_target.type, ATYP_INET6);
 		T_EXPECT_MEMEQ(
@@ -1694,7 +1765,7 @@ T_DECLARE_SUBCASE(tproxy_dialer_fail_case, const bool ipv6)
 	T_EXPECT_EQ(s->stats.num_request, 1);
 	T_EXPECT_EQ(s->stats.num_success, 0);
 	T_EXPECT_EQ(s->stats.num_halfopen, 0);
-	/* the counter this path uniquely updates */
+	/* The counter this path uniquely updates */
 	T_EXPECT_EQ(s->stats.num_reject_upstream, (uint_least64_t)1);
 	T_EXPECT_EQ(s->num_sessions, 0);
 	errno = 0;
@@ -1766,7 +1837,7 @@ T_DECLARE_CASE(tproxy_makereq_oom_closes_accepted)
 	T_EXPECT_EQ(s->stats.num_success, 0);
 	T_EXPECT_EQ(s->stats.num_halfopen, 0);
 	T_EXPECT_EQ(s->num_sessions, 0);
-	/* nothing opened a descriptor since, so a closed fd is still EBADF */
+	/* Nothing opened a descriptor since, so a closed fd is still EBADF */
 	errno = 0;
 	T_EXPECT_EQ(fcntl(accepted_fd, F_GETFD), -1);
 	T_EXPECT_EQ(errno, EBADF);
@@ -1960,6 +2031,9 @@ static const struct testing_suite suite[] = {
 	T_CASE(forward_dialer_fail_updates_stats),
 	T_CASE(forward_timeout_cancels_pending_dialer),
 	T_CASE(forward_bidir_timeout_connected_then_finished),
+#if WITH_SPLICE
+	T_CASE(forward_session_handoff_with_splice),
+#endif
 	T_CASE(forward_close_log_omits_handed_off_fd),
 	T_CASE(forward_commit_xfer_serve_failure_recovers),
 	T_CASE(forward_direct_dialreq_oom_closes_accepted),

@@ -278,7 +278,7 @@ static int parse_header(struct http_conn *restrict p)
 	return 0;
 }
 
-/* send a short message directly to the socket, bypassing the buffers;
+/* Send a short message directly to the socket, bypassing the buffers;
  * loops on a short send (retrying immediately, not via the event loop)
  * since the caller has no mechanism to resume this later, and gives up
  * only on a hard error or persistent backpressure */
@@ -350,7 +350,7 @@ static int parse_content(struct http_conn *restrict p)
 			len = content_length;
 		}
 		VBUF_APPEND(p->cbuf, p->next, len);
-		/* keep `next` the consumed mark for the whole message, so what
+		/* Keep `next` the consumed mark for the whole message, so what
 		 * remains in rbuf past it is a later message's bytes */
 		p->next += len;
 
@@ -370,7 +370,7 @@ static int parse_content(struct http_conn *restrict p)
 /* recv_*: 1 on success, 0 if no data, -1 on error or EOF */
 static int recv_request(struct http_conn *restrict p)
 {
-	/* reserve 1 byte for the null terminator */
+	/* Reserve 1 byte for the null terminator */
 	size_t n = p->rbuf.cap - p->rbuf.len - 1;
 
 	const int err = socket_recv(p->fd, p->rbuf.data + p->rbuf.len, &n);
@@ -455,7 +455,7 @@ int http_conn_parse(struct http_conn *restrict p)
 		case STATE_PARSE_OK:
 			return 0;
 		}
-		/* no default: -Wswitch guards new enumerators; this is
+		/* No default: -Wswitch guards new enumerators; this is
 		 * unreachable for the current enum */
 		FAILMSGF("unexpected http parser state: %d", p->state);
 	}
@@ -627,14 +627,14 @@ bool parsehdr_accept_encoding(struct http_conn *restrict p, char *restrict value
 	 * explicitly refused, independent of token order. */
 	bool deflate_refused = false;
 	bool selected = false;
-	/* comma-split by hand rather than with the non-reentrant strtok(); each
+	/* Comma-split by hand rather than with the non-reentrant strtok(); each
 	 * element is a content-coding with an optional ";q=..." weight */
 	for (char *token = value; token != NULL;) {
 		char *const comma = strchr(token, ',');
 		if (comma != NULL) {
 			*comma = '\0';
 		}
-		/* split off the optional ";q=..." weight */
+		/* Split off the optional ";q=..." weight */
 		char *const semi = strchr(token, ';');
 		bool acceptable = true;
 		if (semi != NULL) {
@@ -653,14 +653,14 @@ bool parsehdr_accept_encoding(struct http_conn *restrict p, char *restrict value
 						break;
 					}
 					if (*q != '0' && *q != '.') {
-						break; /* end of the qvalue */
+						break; /* End of the qvalue */
 					}
 				}
 			}
 		}
 		const char *const coding = strtrimspace(token);
 		if (http_token_equal(coding, deflate)) {
-			/* an explicit deflate token governs deflate directly: a
+			/* An explicit deflate token governs deflate directly: a
 			 * q=0 here refuses it outright and no later `*` can undo
 			 * that */
 			if (acceptable) {
@@ -669,7 +669,7 @@ bool parsehdr_accept_encoding(struct http_conn *restrict p, char *restrict value
 				deflate_refused = true;
 			}
 		} else if (acceptable && strcmp(coding, "*") == 0) {
-			/* the wildcard selects deflate, whether it is the whole
+			/* The wildcard selects deflate, whether it is the whole
 			 * value or one token among a list (e.g. "gzip, *") --
 			 * but only if deflate was not explicitly refused, which
 			 * the final check enforces */
@@ -864,13 +864,13 @@ const char *parsehdr_connection_token(
 	if (p == NULL) {
 		return NULL;
 	}
-	/* skip OWS and comma separators (RFC 7230 token-list) */
+	/* Skip OWS and comma separators (RFC 7230 token-list) */
 	for (; *p == ' ' || *p == '\t' || *p == ','; p++) {
 	}
 	if (*p == '\0') {
 		return p;
 	}
-	/* locate end of token */
+	/* Locate end of token */
 	const char *const start = p;
 	for (; *p != '\0' && *p != ',' && *p != ' ' && *p != '\t'; p++) {
 	}
@@ -952,7 +952,7 @@ struct io_stream *content_reader(
 		return NULL;
 	}
 
-	/* the ruleset Lua loader pulls the body through io_stream_direct_read,
+	/* The ruleset Lua loader pulls the body through io_stream_direct_read,
 	 * which has no fallback for a stream lacking the slot; every reader
 	 * constructed above provides one */
 	ASSERT(r->vftable->direct_read != NULL);

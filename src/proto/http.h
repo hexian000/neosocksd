@@ -57,7 +57,7 @@ extern const char *const http_content_encoding_str[];
 
 /** @brief Parsed HTTP headers structure */
 struct http_headers {
-	/* hop-by-hop headers. RFC 9110 §5.3: repeated Connection field lines are
+	/* Hop-by-hop headers. RFC 9110 §5.3: repeated Connection field lines are
 	 * one ordered token list; the first line is referenced in place and any
 	 * further lines are comma-joined into `connection_store`, which
 	 * `connection` then points at (never copied out of struct http_conn). */
@@ -67,18 +67,18 @@ struct http_headers {
 	struct {
 		enum transfer_encodings encoding;
 	} transfer;
-	/* representation headers */
+	/* Representation headers */
 	struct {
 		bool has_length : 1;
 		size_t length;
 		char *type;
 		enum content_encodings encoding;
 	} content;
-	/* request headers */
+	/* Request headers */
 	struct {
 		bool has_host : 1;
 		enum content_encodings accept_encoding;
-		/* sticky `deflate;q=0` refusal, so a later Accept-Encoding line's
+		/* Sticky `deflate;q=0` refusal, so a later Accept-Encoding line's
 		 * `*` cannot re-select deflate across combined field lines */
 		bool accept_deflate_refused : 1;
 		struct {
@@ -107,7 +107,7 @@ struct http_parsehdr_cb {
 /** @brief HTTP connection state and I/O buffers for streaming message parsing */
 struct http_conn {
 	enum http_conn_state state;
-	/* initial state, distinguishes request/response parsing */
+	/* Initial state, distinguishes request/response parsing */
 	enum http_conn_state mode;
 	int http_status;
 	int fd;
@@ -118,7 +118,7 @@ struct http_conn {
 	struct http_headers hdr;
 	struct http_parsehdr_cb on_header;
 	size_t wpos, cpos;
-	/* content buffer */
+	/* Content buffer */
 	struct vbuffer *cbuf;
 	struct {
 		BUFFER_HDR;
@@ -259,9 +259,9 @@ bool parsehdr_content_encoding(
 
 /** @brief Result of parsehdr_representation(). */
 enum parsehdr_result {
-	PARSEHDR_UNHANDLED, /**< key is not one of these headers */
-	PARSEHDR_OK, /**< key handled successfully */
-	PARSEHDR_ERROR, /**< key handled, but the value was rejected */
+	PARSEHDR_UNHANDLED, /**< Key is not one of these headers */
+	PARSEHDR_OK, /**< Key handled successfully */
+	PARSEHDR_ERROR, /**< Key handled, but the value was rejected */
 };
 
 /**

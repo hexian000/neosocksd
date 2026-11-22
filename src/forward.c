@@ -28,7 +28,7 @@
 #include <string.h>
 #include <sys/socket.h>
 
-/* never rollback */
+/* Never roll back */
 enum forward_state {
 	STATE_INIT,
 	STATE_PROCESS,
@@ -56,7 +56,7 @@ struct forward_ctx {
 };
 ASSERT_SUPER(struct gcbase, struct forward_ctx, gcbase);
 
-/* Log with an explicit fd for the correlation prefix, for the hand-off path
+/* Log with an explicit fd for the correlation prefix, for the handoff path
  * that has already moved the accepted fd out of the context. */
 #define FW_FD_LOG_F(level, ctx, fd, format, ...)                               \
 	do {                                                                   \
@@ -144,12 +144,12 @@ timeout_cb(struct ev_loop *loop, ev_timer *watcher, const int revents)
 	gc_unref(&ctx->gcbase);
 }
 
-/* start the transfer between the client and @p fd; takes ownership of @p fd */
+/* Start the transfer between the client and @p fd; takes ownership of @p fd */
 static void forward_commit(
 	struct ev_loop *loop, struct forward_ctx *restrict ctx, const int fd)
 {
 	FW_CTX_LOG_F(VERBOSE, ctx, "connected, [fd:%d]", fd);
-	/* cleanup before state change */
+	/* Cleanup before state change */
 	dialreq_free(ctx->dialreq);
 	ctx->dialreq = NULL;
 
@@ -295,7 +295,7 @@ ruleset_cb(struct ev_loop *loop, ev_watcher *watcher, const int revents)
 	ctx->ruleset_state = NULL;
 	struct dialreq *req = ctx->ruleset_callback.request.req;
 	if (req == NULL) {
-		/* the ruleset gave up: reject by policy */
+		/* The ruleset gave up: reject by policy */
 		ctx->s->stats.num_reject_ruleset++;
 		gc_unref(&ctx->gcbase);
 		return;
@@ -369,7 +369,7 @@ static bool tproxy_getdest(
 	const struct forward_ctx *restrict ctx,
 	union sockaddr_max *restrict dest, socklen_t *restrict len)
 {
-	/* only called before the hand-off moves the accepted fd out */
+	/* Only called before the handoff moves the accepted fd out */
 	ASSERT(ctx->accepted_fd >= 0);
 	*dest = (union sockaddr_max){ 0 };
 	*len = sizeof(*dest);

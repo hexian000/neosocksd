@@ -564,17 +564,17 @@ add_early_exit_test(neosocksd_bad_arg "unknown argument: `--zz-invalid-arg'"
 # --auth-required with no ruleset: nothing would check the credentials, so
 # main() must refuse to start rather than run an open proxy.
 if(WITH_RULESET)
-    add_test(NAME neosocksd_auth_without_ruleset
-        COMMAND neosocksd -l 127.0.0.1:0 --auth-required)
-    set_tests_properties(neosocksd_auth_without_ruleset PROPERTIES
-        PASS_REGULAR_EXPRESSION "authentication requires a ruleset" TIMEOUT 5)
+    add_early_exit_test(neosocksd_auth_without_ruleset
+        "authentication requires a ruleset" -l 127.0.0.1:0 --auth-required)
 endif()
 
-# --dump-config: a successful dump must exit 0, not break scripted use
-# (e.g. `neosocksd --dump-config > out.lua && ...`).
+# --dump-config writes the configured listener to stdout on success.
 if(WITH_LUA)
-    add_test(NAME neosocksd_dump_config
-        COMMAND neosocksd -l 127.0.0.1:1080 --dump-config)
+    add_test(NAME neosocksd_dump_config COMMAND sh -c [==[
+out=$("$@") || exit $?
+printf '%s\n' "$out" | grep -Eq '^[[:space:]]*listen = "127\.0\.0\.1:1080",$' ||
+    { echo "configured listener missing from stdout"; exit 1; }
+]==] neosocksd_dump_config "$<TARGET_FILE:neosocksd>" -l 127.0.0.1:1080 --dump-config)
     set_tests_properties(neosocksd_dump_config PROPERTIES TIMEOUT 5)
 endif()
 

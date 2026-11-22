@@ -44,7 +44,7 @@
 
 size_t test_http_date(char *restrict buf, size_t buf_size);
 
-/* when set, the clock has no IMF-fixdate rendering */
+/* When set, the clock has no IMF-fixdate rendering */
 static bool g_http_date_fail;
 
 size_t test_http_date(char *restrict buf, const size_t buf_size)
@@ -186,10 +186,11 @@ static ssize_t recv_nowait(const int fd, void *buf, const size_t len)
 #define TEST_RECV_BUDGET_NS INT64_C(4000000000)
 #define TEST_RECV_TIMEDOUT (-2)
 
-/* Wait for `fd` to become readable, bounded by the watchdog `deadline`
+/* Wait for `fd` readiness, bounded by the watchdog `deadline`
  * (monotonic ns). Returns false once the deadline has passed, or when the
  * monotonic clock is unavailable and the wait cannot be bounded. */
-static bool wait_readable(const int fd, const int_fast64_t deadline)
+static bool
+wait_socket(const int fd, const short events, const int_fast64_t deadline)
 {
 	for (;;) {
 		const int_fast64_t now = clock_monotonic_ns();
@@ -198,7 +199,7 @@ static bool wait_readable(const int fd, const int_fast64_t deadline)
 		}
 		struct pollfd pfd = {
 			.fd = fd,
-			.events = POLLIN,
+			.events = events,
 		};
 		const int ret =
 			poll(&pfd, 1, (int)((deadline - now) / 1000000) + 1);
@@ -209,6 +210,28 @@ static bool wait_readable(const int fd, const int_fast64_t deadline)
 			return false;
 		}
 	}
+}
+
+/* Accumulate an exact byte count; temporary unavailability is not EOF. */
+static bool recv_exact(
+	const int fd, unsigned char *buf, const size_t want,
+	const int_fast64_t deadline)
+{
+	size_t got = 0;
+	while (got < want) {
+		if (!wait_socket(fd, POLLIN, deadline)) {
+			return false;
+		}
+		const ssize_t n = recv_nowait(fd, buf + got, want - got);
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			continue;
+		}
+		if (n <= 0) {
+			return false;
+		}
+		got += (size_t)n;
+	}
+	return true;
 }
 
 /* Receive until the parser reaches a terminal state (0 = done, -1 = error).
@@ -222,7 +245,7 @@ static int http_recv_until_done(struct http_conn *restrict p)
 		if (ret <= 0) {
 			return ret;
 		}
-		if (!wait_readable(p->fd, deadline)) {
+		if (!wait_socket(p->fd, POLLIN, deadline)) {
 			return TEST_RECV_TIMEDOUT;
 		}
 	}
@@ -242,7 +265,7 @@ static int http_recv_nbytes(struct http_conn *restrict p, const size_t want)
 		if (ret <= 0 || *p->byt_recv >= (uint_least64_t)want) {
 			return ret;
 		}
-		if (!wait_readable(p->fd, deadline)) {
+		if (!wait_socket(p->fd, POLLIN, deadline)) {
 			return TEST_RECV_TIMEDOUT;
 		}
 	}
@@ -464,7 +487,7 @@ T_DECLARE_CASE(parsehdr_accept_encoding_cases)
 		T_EXPECT_EQ(q.hdr.accept_encoding, CENCODING_NONE);
 	}
 	{
-		/* the same for the wildcard */
+		/* The same for the wildcard */
 		struct http_conn q = { 0 };
 		char value[] = "*;q=0";
 		T_EXPECT(parsehdr_accept_encoding(&q, value));
@@ -478,14 +501,14 @@ T_DECLARE_CASE(parsehdr_accept_encoding_cases)
 		T_EXPECT_EQ(q.hdr.accept_encoding, CENCODING_NONE);
 	}
 	{
-		/* a nonzero weight (even tiny) keeps the coding acceptable */
+		/* A nonzero weight (even tiny) keeps the coding acceptable */
 		struct http_conn q = { 0 };
 		char value[] = "deflate;q=0.001";
 		T_EXPECT(parsehdr_accept_encoding(&q, value));
 		T_EXPECT_EQ(q.hdr.accept_encoding, CENCODING_DEFLATE);
 	}
 	{
-		/* a q=0 wildcard still lets a later explicit coding match */
+		/* A q=0 wildcard still lets a later explicit coding match */
 		struct http_conn q = { 0 };
 		char value[] = "*;q=0, deflate";
 		T_EXPECT(parsehdr_accept_encoding(&q, value));
@@ -501,7 +524,7 @@ T_DECLARE_CASE(parsehdr_accept_encoding_cases)
 		T_EXPECT_EQ(q.hdr.accept_encoding, CENCODING_NONE);
 	}
 	{
-		/* the symmetric order is wrong the same way: the `*` comes first
+		/* The symmetric order is wrong the same way: the `*` comes first
 		 * but the explicit refusal still wins */
 		struct http_conn q = { 0 };
 		char value[] = "*, deflate;q=0";
@@ -512,7 +535,7 @@ T_DECLARE_CASE(parsehdr_accept_encoding_cases)
 
 T_DECLARE_CASE(parsehdr_content_length_cases)
 {
-	/* each scenario uses its own conn: parsehdr_content_length now
+	/* Each scenario uses its own conn: parsehdr_content_length now
 	 * tracks has_length across calls, so reusing one would make later
 	 * scenarios spuriously hit the duplicate-rejection path below. */
 	{
@@ -583,7 +606,7 @@ T_DECLARE_CASE(parsehdr_content_length_rejects_te_chunked_conflict)
 
 T_DECLARE_CASE(parsehdr_content_encoding_cases)
 {
-	/* one supported coding per message; each scenario uses its own conn now
+	/* One supported coding per message; each scenario uses its own conn now
 	 * that a second coding line is rejected as an unsupported stack */
 	{
 		struct http_conn p = { 0 };
@@ -617,7 +640,7 @@ T_DECLARE_CASE(parsehdr_content_encoding_rejects_stacked)
 
 	T_EXPECT(!parsehdr_content_encoding(&p, "deflate"));
 	T_EXPECT_EQ(p.http_status, HTTP_UNSUPPORTED_MEDIA_TYPE);
-	/* the first coding is left intact, not overwritten by the rejected one */
+	/* The first coding is left intact, not overwritten by the rejected one */
 	T_EXPECT_EQ(p.hdr.content.encoding, CENCODING_GZIP);
 }
 
@@ -637,7 +660,7 @@ T_DECLARE_SUBCASE(
 	T_EXPECT_EQ(parsehdr_transfer_encoding(&p, buf), ok);
 	T_EXPECT_EQ(p.http_status, status);
 	if (!ok) {
-		/* a rejected value records no framing */
+		/* A rejected value records no framing */
 		T_EXPECT_EQ(p.hdr.transfer.encoding, TENCODING_NONE);
 	}
 }
@@ -683,7 +706,7 @@ T_DECLARE_CASE(parsehdr_transfer_encoding_unimplemented_coding)
 	}
 
 	{
-		/* an ambiguous Content-Length framing is a 400 before the
+		/* An ambiguous Content-Length framing is a 400 before the
 		 * coding is judged */
 		struct http_conn p = { 0 };
 		p.http_status = HTTP_BAD_REQUEST;
@@ -717,7 +740,7 @@ T_DECLARE_CASE(parsehdr_transfer_encoding_rejects_double_chunked)
 T_DECLARE_CASE(parsehdr_accept_encoding_refusal_sticks_across_lines)
 {
 	{
-		/* refusal first, then a selecting wildcard on a later line */
+		/* Refusal first, then a selecting wildcard on a later line */
 		struct http_conn p = { 0 };
 		char l1[] = "deflate;q=0";
 		char l2[] = "*";
@@ -726,7 +749,7 @@ T_DECLARE_CASE(parsehdr_accept_encoding_refusal_sticks_across_lines)
 		T_EXPECT_EQ(p.hdr.accept_encoding, CENCODING_NONE);
 	}
 	{
-		/* the symmetric order: the wildcard selects first, a later refusal
+		/* The symmetric order: the wildcard selects first, a later refusal
 		 * still wins */
 		struct http_conn p = { 0 };
 		char l1[] = "*";
@@ -748,12 +771,12 @@ T_DECLARE_CASE(parsehdr_connection_combines_repeated_lines)
 
 	char l1[] = "close";
 	T_EXPECT(parsehdr_connection(&p, l1));
-	/* the common single-line case is referenced in place, not copied */
+	/* The common single-line case is referenced in place, not copied */
 	T_EXPECT(p.hdr.connection == l1);
 
 	char l2[] = "upgrade";
 	T_EXPECT(parsehdr_connection(&p, l2));
-	/* both tokens are visible in the combined list */
+	/* Both tokens are visible in the combined list */
 	T_EXPECT(http_connection_lists(p.hdr.connection, "close"));
 	T_EXPECT(http_connection_lists(p.hdr.connection, "upgrade"));
 }
@@ -766,10 +789,10 @@ T_DECLARE_CASE(parsehdr_connection_rejects_overflow)
 	struct http_conn p = { 0 };
 
 	char tok[] = "keep-alive";
-	/* the first line is referenced in place and always succeeds */
+	/* The first line is referenced in place and always succeeds */
 	T_EXPECT(parsehdr_connection(&p, tok));
 
-	/* each further line appends "keep-alive" plus a separator, so the store
+	/* Each further line appends "keep-alive" plus a separator, so the store
 	 * (HTTP_MAX_CONNECTION bytes) overflows well within this many lines */
 	bool overflowed = false;
 	for (size_t i = 0; i < HTTP_MAX_CONNECTION; i++) {
@@ -880,10 +903,10 @@ T_DECLARE_CASE(content_reader_vbuf_cases)
 		unsigned char buf[8];
 		size_t n = sizeof(buf);
 		T_EXPECT_EQ(io_stream_read(f->reader, buf, &n), 0);
-		T_EXPECT_EQ(n, 0); /* immediate EOF: the stream is empty */
+		T_EXPECT_EQ(n, 0); /* Immediate EOF: the stream is empty */
 		T_EXPECT_EQ(close_stream(&f->reader), 0);
 	}
-	/* a populated cbuf reads back its bytes */
+	/* A populated cbuf reads back its bytes */
 	{
 		f->vbuf = VBUF_NEW(16);
 		T_CHECK(f->vbuf != NULL);
@@ -1012,7 +1035,7 @@ T_DECLARE_CASE(http_resp_errpage_fallback_omits_date_without_clock)
 
 	conn_init_for_test(&p, -1, STATE_PARSE_REQUEST, &cb);
 
-	/* an unknown status code takes the RESPHDR_BEGIN fallback, which
+	/* An unknown status code takes the RESPHDR_BEGIN fallback, which
 	 * carries a Date line while the clock renders */
 	http_resp_errpage(&p, 599);
 	T_EXPECT(memmem(p.wbuf.data, p.wbuf.len, "\r\nDate: ", 8) != NULL);
@@ -1134,7 +1157,7 @@ T_DECLARE_CASE(http_conn_recv_chunked_body_is_not_framed)
 	T_EXPECT_EQ(ret, 0);
 	T_EXPECT_EQ(f->p.state, STATE_PARSE_OK);
 	T_EXPECT_EQ(f->p.hdr.transfer.encoding, TENCODING_CHUNKED);
-	/* the headers parsed, but the body was not framed */
+	/* The headers parsed, but the body was not framed */
 	T_EXPECT(f->p.cbuf == NULL);
 	T_EXPECT(!f->p.hdr.content.has_length);
 
@@ -1163,7 +1186,7 @@ T_DECLARE_CASE(http_conn_recv_empty_te_does_not_downgrade_chunked)
 	const int ret = http_recv_until_done(&f->p);
 	T_EXPECT_EQ(ret, 0);
 	T_EXPECT_EQ(f->p.state, STATE_PARSE_OK);
-	/* the chunked coding survives the empty second line */
+	/* The chunked coding survives the empty second line */
 	T_EXPECT_EQ(f->p.hdr.transfer.encoding, TENCODING_CHUNKED);
 	T_EXPECT(f->p.cbuf == NULL);
 	T_EXPECT(!f->p.hdr.content.has_length);
@@ -1468,7 +1491,7 @@ T_DECLARE_CASE(http_conn_recv_content_later_read_keeps_nul_terminator)
 	T_EXPECT_EQ(http_recv_nbytes(&f->p, sizeof(req1) - 1), 1);
 	T_CHECK(f->p.cbuf != NULL);
 	T_CHECK(VBUF_LEN(f->p.cbuf) == 2);
-	/* poison the spare room, so a terminator can only come from the
+	/* Poison the spare room, so a terminator can only come from the
 	 * bytes read directly into it */
 	memset(f->p.cbuf->data + f->p.cbuf->len, 'X',
 	       f->p.cbuf->cap + 1 - f->p.cbuf->len);
@@ -1518,7 +1541,7 @@ T_DECLARE_CASE(http_conn_recv_expect_continue)
 				   "Content-Length: 5\r\n"
 				   "\r\n";
 	static const char req2[] = "hello";
-	/* the interim response reply_short() writes straight to the socket */
+	/* The interim response reply_short() writes straight to the socket */
 	static const char rsp_expect[] = "HTTP/1.1 100 Continue\r\n\r\n";
 	const size_t rsp_want = sizeof(rsp_expect) - 1;
 
@@ -1531,11 +1554,11 @@ T_DECLARE_CASE(http_conn_recv_expect_continue)
 	T_EXPECT_EQ(ret1, 1);
 	T_EXPECT(f->p.expect_continue);
 
-	/* read the interim response, tolerating fragmented delivery */
+	/* Read the interim response, tolerating fragmented delivery */
 	size_t rsplen = 0;
 	const int_fast64_t deadline =
 		clock_monotonic_ns() + TEST_RECV_BUDGET_NS;
-	while (rsplen < rsp_want && wait_readable(f->sv[1], deadline)) {
+	while (rsplen < rsp_want && wait_socket(f->sv[1], POLLIN, deadline)) {
 		const ssize_t n = recv_nowait(
 			f->sv[1], rsp + rsplen, sizeof(rsp) - rsplen);
 		if (n < 0) {
@@ -1550,7 +1573,7 @@ T_DECLARE_CASE(http_conn_recv_expect_continue)
 	}
 	T_EXPECT_EQ(rsplen, rsp_want);
 	T_EXPECT_MEMEQ(rsp, rsp_expect, rsp_want);
-	/* the interim response is accounted like every other write */
+	/* The interim response is accounted like every other write */
 	T_EXPECT_EQ((uintmax_t)f->cb.byt_sent, (uintmax_t)rsp_want);
 
 	T_CHECK(write_all(f->sv[1], req2, sizeof(req2) - 1));
@@ -1585,7 +1608,7 @@ T_DECLARE_CASE(http_conn_recv_expect_continue_http10)
 	T_EXPECT_EQ(ret1, 1);
 	T_EXPECT_EQ(f->p.state, STATE_PARSE_CONTENT);
 	T_EXPECT(!f->p.expect_continue);
-	/* the interim reply is written synchronously when the body starts, so
+	/* The interim reply is written synchronously when the body starts, so
 	 * nothing pending now means nothing was sent */
 	T_EXPECT_EQ((uintmax_t)f->cb.byt_sent, 0);
 	const ssize_t n = recv_nowait(f->sv[1], rsp, sizeof(rsp));
@@ -1616,7 +1639,7 @@ T_DECLARE_CASE(http_conn_recv_content_early_eof)
 	conn_init_for_test(&f->p, f->sv[0], STATE_PARSE_REQUEST, &f->cb);
 
 	T_CHECK(write_all(f->sv[1], req, sizeof(req) - 1));
-	/* take in the partial body (parser still needs more) in a
+	/* Take in the partial body (parser still needs more) in a
 	 * fragmentation-safe way, then signal EOF and recv to the terminal
 	 * error -- a single recv per phase can race delayed fragments */
 	T_EXPECT_EQ(http_recv_nbytes(&f->p, sizeof(req) - 1), 1);
@@ -1651,15 +1674,15 @@ T_DECLARE_CASE(http_connection_lists_cases)
 {
 	/* NULL value lists nothing */
 	T_EXPECT(!http_connection_lists(NULL, "close"));
-	/* single token, case-insensitive */
+	/* Single token, case-insensitive */
 	T_EXPECT(http_connection_lists("close", "close"));
 	T_EXPECT(http_connection_lists("Close", "close"));
-	/* token in a comma+OWS separated list */
+	/* Token in a comma+OWS separated list */
 	T_EXPECT(http_connection_lists("keep-alive, Upgrade", "upgrade"));
 	T_EXPECT(http_connection_lists("TE, Trailers", "te"));
-	/* absent token */
+	/* Absent token */
 	T_EXPECT(!http_connection_lists("keep-alive", "close"));
-	/* a prefix must not match a longer token */
+	/* A prefix must not match a longer token */
 	T_EXPECT(!http_connection_lists("keep-alive", "keep"));
 	T_EXPECT(!http_connection_lists("close", "clos"));
 }
@@ -1692,7 +1715,7 @@ T_DECLARE_CASE(http_tokens_match_case_insensitively_under_any_locale)
 {
 	use_turkish_ctype(_t_);
 
-	/* a field name spelled with an upper-case I still dispatches */
+	/* A field name spelled with an upper-case I still dispatches */
 	{
 		struct http_conn p = { 0 };
 		char value[] = "chunked";
@@ -1731,7 +1754,7 @@ T_DECLARE_CASE(http_token_equal_folds_ascii_only)
 	T_EXPECT(!http_token_equal("Basic", "Basi"));
 	T_EXPECT(!http_token_equal("Basi", "Basic"));
 	T_EXPECT(!http_token_equal("TE", "TF"));
-	/* bytes outside ASCII fold to nothing, whatever the locale pairs */
+	/* Bytes outside ASCII fold to nothing, whatever the locale pairs */
 	T_EXPECT(!http_token_equal("\xc9", "\xe9"));
 	T_EXPECT(!http_token_equal("\xfd", "I"));
 	T_EXPECT(!http_token_equal("\xdd", "i"));
@@ -1741,7 +1764,7 @@ T_DECLARE_CASE(http_token_equal_folds_ascii_only)
 T_DECLARE_CASE(http_parse_content_length_accepts)
 {
 	size_t out = 12345;
-	/* a bare decimal length is accepted */
+	/* A bare decimal length is accepted */
 	T_EXPECT(http_parse_content_length("0", &out));
 	T_EXPECT_EQ(out, (size_t)0);
 	T_EXPECT(http_parse_content_length("42", &out));
@@ -1756,20 +1779,20 @@ T_DECLARE_CASE(http_parse_content_length_accepts)
 T_DECLARE_CASE(http_parse_content_length_rejects)
 {
 	size_t out = 777;
-	/* empty, signed, or garbage-suffixed values are rejected; the helper does
+	/* Empty, signed, or garbage-suffixed values are rejected; the helper does
 	 * not strip OWS (its callers rely on http_parsehdr having done so) */
 	T_EXPECT(!http_parse_content_length("", &out));
 	T_EXPECT(!http_parse_content_length("-1", &out));
 	T_EXPECT(!http_parse_content_length("+1", &out));
 	T_EXPECT(!http_parse_content_length("12x", &out));
 	T_EXPECT(!http_parse_content_length("12 ", &out));
-	/* a value overflowing uintmax_t is rejected (ERANGE), not clamped to
+	/* A value overflowing uintmax_t is rejected (ERANGE), not clamped to
 	 * SIZE_MAX: on an LP64 target 2^64 would otherwise wrap past the
 	 * `> SIZE_MAX` guard and be silently accepted */
 	T_EXPECT(!http_parse_content_length("18446744073709551616", &out));
 	T_EXPECT(!http_parse_content_length(
 		"999999999999999999999999999999", &out));
-	/* on a rejected value *out is left untouched */
+	/* On a rejected value *out is left untouched */
 	T_EXPECT_EQ(out, (size_t)777);
 }
 
@@ -1782,7 +1805,7 @@ T_DECLARE_CASE(http_parse_content_length_rejects)
  */
 T_DECLARE_CASE(check_rpcall_mime_cases)
 {
-	/* what the client actually sends */
+	/* What the client actually sends */
 	{
 		char s[] = MIME_RPCALL;
 		T_EXPECT(check_rpcall_mime(s));
@@ -1798,7 +1821,7 @@ T_DECLARE_CASE(check_rpcall_mime_cases)
 		char s[] = "application/x-neosocksd-rpc; version=\"1\"";
 		T_EXPECT(check_rpcall_mime(s));
 	}
-	/* an unrelated parameter on either side does not hide the version */
+	/* An unrelated parameter on either side does not hide the version */
 	{
 		char s[] = "application/x-neosocksd-rpc; charset=utf-8;"
 			   " version=1";
@@ -1814,24 +1837,24 @@ T_DECLARE_CASE(check_rpcall_mime_cases)
 		char s[] = "application/x-neosocksd-rpc; version=1;";
 		T_EXPECT(check_rpcall_mime(s));
 	}
-	/* a request without Content-Type reaches the gate as NULL */
+	/* A request without Content-Type reaches the gate as NULL */
 	T_EXPECT(!check_rpcall_mime(NULL));
-	/* type mismatch */
+	/* Type mismatch */
 	{
 		char s[] = "text/plain";
 		T_EXPECT(!check_rpcall_mime(s));
 	}
-	/* subtype mismatch under the right type */
+	/* Subtype mismatch under the right type */
 	{
 		char s[] = "application/json";
 		T_EXPECT(!check_rpcall_mime(s));
 	}
-	/* not a media type at all */
+	/* Not a media type at all */
 	{
 		char s[] = "application";
 		T_EXPECT(!check_rpcall_mime(s));
 	}
-	/* the version parameter is mandatory... */
+	/* The version parameter is mandatory... */
 	{
 		char s[] = MIME_RPCALL_TYPE "/" MIME_RPCALL_SUBTYPE;
 		T_EXPECT(!check_rpcall_mime(s));
@@ -1845,7 +1868,7 @@ T_DECLARE_CASE(check_rpcall_mime_cases)
 		char s[] = "application/x-neosocksd-rpc; version=";
 		T_EXPECT(!check_rpcall_mime(s));
 	}
-	/* a malformed parameter list is rejected, not scanned past */
+	/* A malformed parameter list is rejected, not scanned past */
 	{
 		char s[] = "application/x-neosocksd-rpc; version";
 		T_EXPECT(!check_rpcall_mime(s));
@@ -1922,7 +1945,7 @@ T_DECLARE_CASE(parsehdr_representation_dispatches_by_key)
 			PARSEHDR_OK);
 		T_EXPECT(p.hdr.content.type == value);
 	}
-	/* the key match is case-insensitive */
+	/* The key match is case-insensitive */
 	{
 		struct http_conn p = { 0 };
 		char value[] = "text/html";
@@ -1966,7 +1989,7 @@ T_DECLARE_CASE(parsehdr_representation_dispatches_by_key)
 			parsehdr_representation(&p, "Content-Encoding", value),
 			PARSEHDR_OK);
 	}
-	/* an unhandled key -> UNHANDLED (the caller then tries its own headers) */
+	/* An unhandled key -> UNHANDLED (the caller then tries its own headers) */
 	{
 		struct http_conn p = { 0 };
 		char value[] = "keep-alive";
@@ -2004,10 +2027,9 @@ T_DECLARE_CASE(http_conn_send_resumes_inside_inline_body)
 	T_EXPECT_EQ(f->cb.byt_sent, (uint_least64_t)f->p.wbuf.len);
 	T_EXPECT(f->p.cbuf == NULL);
 	unsigned char received[sizeof(body)];
-	const ssize_t n =
-		recv(f->sv[1], received, sizeof(received), MSG_DONTWAIT);
-	T_CHECK(n >= 0);
-	T_EXPECT_EQ((size_t)n, remaining);
+	const int_fast64_t deadline =
+		clock_monotonic_ns() + TEST_RECV_BUDGET_NS;
+	T_CHECK(recv_exact(f->sv[1], received, remaining, deadline));
 	T_EXPECT_MEMEQ(received, body + 37, remaining);
 }
 
@@ -2031,7 +2053,7 @@ T_DECLARE_CASE(http_conn_send_drains_wbuf_then_cbuf_with_backpressure)
 	static const char header[] = "HTTP/1.1 200 OK\r\n\r\n";
 	BUF_APPEND(f->p.wbuf, header, sizeof(header) - 1);
 
-	/* larger than any socket send buffer, so the first send is partial */
+	/* Larger than any socket send buffer, so the first send is partial */
 	const size_t body_len = (size_t)2 * 1024 * 1024;
 	static unsigned char wire[sizeof(header) - 1 + (size_t)2 * 1024 * 1024];
 	memcpy(wire, header, sizeof(header) - 1);
@@ -2043,7 +2065,7 @@ T_DECLARE_CASE(http_conn_send_drains_wbuf_then_cbuf_with_backpressure)
 	T_CHECK(f->p.cbuf != NULL);
 	VBUF_APPEND(f->p.cbuf, body, body_len);
 
-	/* first send: wbuf drains fully, cbuf partially, then backpressure (1) */
+	/* First send: wbuf drains fully, cbuf partially, then backpressure (1) */
 	int err = -1;
 	T_EXPECT_EQ(http_conn_send(&f->p, f->sv[0], &err), 1);
 	T_EXPECT_EQ(err, 0);
@@ -2052,39 +2074,31 @@ T_DECLARE_CASE(http_conn_send_drains_wbuf_then_cbuf_with_backpressure)
 	T_EXPECT_EQ(
 		(uintmax_t)f->cb.byt_sent, (uintmax_t)(f->p.wpos + f->p.cpos));
 
-	/* drain the receiver and re-send until the whole body is out. Each
-	 * drained round frees at least the socket buffer (>= 1 KiB on any real
-	 * system) of room, so the round count is bounded by the body size. */
+	/* Drain exactly what each send accepted, then wait for socket capacity
+	 * before resuming. Completion depends on byte counts, not a quiet read. */
 	static unsigned char drain[64 * 1024];
 	size_t total_recv = 0;
-	const int max_rounds = (int)(body_len / 1024) + 16;
-	int rounds = 0;
+	const int_fast64_t deadline =
+		clock_monotonic_ns() + TEST_RECV_BUDGET_NS;
 	int r = 1;
-	while (r != 0) {
-		T_CHECK(rounds++ < max_rounds);
-		for (;;) {
-			const ssize_t n = recv(
-				f->sv[1], drain, sizeof(drain), MSG_DONTWAIT);
-			if (n <= 0) {
-				break;
-			}
-			T_CHECK((size_t)n <= sizeof(wire) - total_recv);
-			T_EXPECT_MEMEQ(drain, wire + total_recv, (size_t)n);
-			total_recv += (size_t)n;
-		}
-		r = http_conn_send(&f->p, f->sv[0], &err);
-		T_EXPECT_EQ(err, 0);
-	}
-	/* drain what the final send left in the socket */
 	for (;;) {
-		const ssize_t n =
-			recv(f->sv[1], drain, sizeof(drain), MSG_DONTWAIT);
-		if (n <= 0) {
+		while ((uint_least64_t)total_recv < f->cb.byt_sent) {
+			size_t len = (size_t)f->cb.byt_sent - total_recv;
+			if (len > sizeof(drain)) {
+				len = sizeof(drain);
+			}
+			T_CHECK(len <= sizeof(wire) - total_recv);
+			T_CHECK(recv_exact(f->sv[1], drain, len, deadline));
+			T_EXPECT_MEMEQ(drain, wire + total_recv, len);
+			total_recv += len;
+		}
+		if (r == 0) {
 			break;
 		}
-		T_CHECK((size_t)n <= sizeof(wire) - total_recv);
-		T_EXPECT_MEMEQ(drain, wire + total_recv, (size_t)n);
-		total_recv += (size_t)n;
+		T_CHECK(wait_socket(f->sv[0], POLLOUT, deadline));
+		r = http_conn_send(&f->p, f->sv[0], &err);
+		T_EXPECT(r >= 0);
+		T_EXPECT_EQ(err, 0);
 	}
 
 	T_EXPECT_EQ(f->p.wpos, sizeof(header) - 1);
@@ -2165,7 +2179,7 @@ T_DECLARE_CASE(abandon_http_fixture)
 		}
 	}
 	g_http_date_fail = true;
-	T_EXPECT(false); /* intentionally leave live resources to the runner */
+	T_EXPECT(false); /* Intentionally leave live resources to the runner */
 }
 
 T_DECLARE_CASE(http_failed_expectation_cleans_fixture)

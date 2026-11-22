@@ -75,7 +75,7 @@ static int format_status(
 		ctx->conn.msg.req.url);
 }
 
-/* Log with an explicit fd for the correlation prefix, for the hand-off path
+/* Log with an explicit fd for the correlation prefix, for the handoff path
  * that has already moved the accepted fd out of the context. */
 #define HTTP_FD_LOG_F(level, ctx, fd, format, ...)                             \
 	do {                                                                   \
@@ -234,7 +234,7 @@ static void send_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 		return;
 	}
 	case STATE_RESPONSE:
-		/* a locally-generated response (error page) was fully sent */
+		/* A locally-generated response (error page) was fully sent */
 		gc_unref(&ctx->gcbase);
 		return;
 	default:
@@ -242,7 +242,7 @@ static void send_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 	}
 }
 
-/* commit a connected upstream: queue the CONNECT 200 response and start
+/* Commit a connected upstream: queue the CONNECT 200 response and start
  * draining it to the client; takes ownership of @p fd */
 static void
 http_commit(struct ev_loop *loop, struct http_ctx *restrict ctx, const int fd)
@@ -273,7 +273,7 @@ static void send_errpage(
 
 static void http_connect(struct ev_loop *loop, struct http_ctx *restrict ctx)
 {
-	/* every caller resolves ctx->dialreq (and its error code) first */
+	/* Every caller resolves ctx->dialreq (and its error code) first */
 	ASSERT(ctx->dialreq != NULL);
 	HTTP_CTX_LOG(VERBOSE, ctx, "connect");
 	ctx->state = STATE_CONNECT;
@@ -306,7 +306,7 @@ ruleset_cb(struct ev_loop *loop, ev_watcher *watcher, const int revents)
 	ctx->dialreq = ctx->ruleset_callback.request.req;
 	ctx->ruleset_state = NULL;
 	if (ctx->dialreq == NULL) {
-		/* the ruleset gave up: reject by policy (403) */
+		/* The ruleset gave up: reject by policy (403) */
 		ctx->s->stats.num_reject_ruleset++;
 		send_errpage(loop, ctx, HTTP_FORBIDDEN);
 		return;
@@ -404,7 +404,7 @@ process_cb(struct ev_loop *loop, ev_idle *watcher, const int revents)
 		ruleset, &ctx->ruleset_state, request, &creds,
 		&ctx->ruleset_callback);
 	if (!ok) {
-		/* the context stays alive to flush the error page, but leaves
+		/* The context stays alive to flush the error page, but leaves
 		 * STATE_PROCESS and no longer expects the callback */
 		ruleset_request_cancel(
 			loop, &ctx->ruleset_state, &ctx->ruleset_callback);
@@ -418,7 +418,7 @@ static void
 http_proxy_handle(struct ev_loop *loop, struct http_ctx *restrict ctx)
 {
 	const struct http_message *restrict msg = &ctx->conn.msg;
-	/* only CONNECT tunneling is supported; HTTP request forwarding
+	/* Only CONNECT tunneling is supported; HTTP request forwarding
 	 * (proxy_pass) was removed */
 	if (strcmp(msg->req.method, "CONNECT") != 0) {
 		HTTP_CTX_LOG_F(
@@ -487,7 +487,7 @@ timeout_cb(struct ev_loop *loop, ev_timer *watcher, const int revents)
 	ctx->s->stats.num_reject_timeout++;
 	switch (ctx->state) {
 	case STATE_PROCESS:
-		/* the request parsed but routing it outlived the deadline: the
+		/* The request parsed but routing it outlived the deadline: the
 		 * context stops expecting the ruleset callback */
 		HTTP_CTX_LOG(WARNING, ctx, "process timeout");
 #if WITH_RULESET
@@ -501,14 +501,14 @@ timeout_cb(struct ev_loop *loop, ev_timer *watcher, const int revents)
 		dialer_cancel(&ctx->dialer, loop);
 		break;
 	default:
-		/* the client never finished its request, or never drained the
+		/* The client never finished its request, or never drained the
 		 * response: there is no one to answer, just close */
 		gc_unref(&ctx->gcbase);
 		return;
 	}
-	/* answer 504 rather than closing the client with no status */
+	/* Answer 504 rather than closing the client with no status */
 	send_errpage(loop, ctx, HTTP_GATEWAY_TIMEOUT);
-	/* the one-shot deadline stopped itself before this callback, so re-arm
+	/* The one-shot deadline stopped itself before this callback, so rearm
 	 * it: a client that never reads the queued error page would otherwise
 	 * pin the context with no deadline left */
 	ev_timer_set(&ctx->w_timeout, ctx->s->conf->timeout, 0.0);
