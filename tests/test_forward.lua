@@ -53,7 +53,7 @@ return function(T, api_endpoint)
     end)
 
     T:atest("policy reject after a failed forward is a ruleset reject", function()
-        -- the handler forwards (fails), then returns nil; giving up without a
+        -- The handler forwards (fails), then returns nil; giving up without a
         -- successful forward always rejects by policy (a ruleset reject), never
         -- an upstream failure.
         local before = neosocksd.stats()

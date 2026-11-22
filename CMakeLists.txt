@@ -142,10 +142,10 @@ add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND})
 include(CheckLibraryExists)
 include(CheckCSourceCompiles)
 
-# find math
+# Find math
 check_library_exists(m floor "" LIBM)
 
-# find threads
+# Find threads
 if(ENABLE_THREADS)
     find_package(Threads)
     if(Threads_FOUND)
@@ -155,7 +155,7 @@ if(ENABLE_THREADS)
     endif()
 endif()
 
-# find libatomic if 64-bit atomics need it
+# Find libatomic if 64-bit atomics need it
 if(WITH_THREADS)
     # Some 32-bit targets (e.g. mipsel, armv5, riscv32) have no native 64-bit
     # atomic instructions.  The <stdatomic.h> operations on 64-bit types -- the

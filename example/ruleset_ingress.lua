@@ -21,7 +21,7 @@ _G.redirect = {
 }
 
 _G.route = {
-    -- reject every non-globally-reachable range (RFC 6890 special-purpose)
+    -- Reject every non-globally-reachable range (RFC 6890 special-purpose)
     { inet.subnet("0.0.0.0/8"),       rule.reject() },
     { inet.subnet("10.0.0.0/8"),      rule.reject() },
     { inet.subnet("100.64.0.0/10"),   rule.reject() },
@@ -37,12 +37,12 @@ _G.route = {
     { inet.subnet("203.0.113.0/24"),  rule.reject() },
     { inet.subnet("224.0.0.0/4"),     rule.reject() },
     { inet.subnet("240.0.0.0/4"),     rule.reject() },
-    -- custom rules
+    -- Custom rules
     { composite.maybe(_G, "biglist"), rule.direct(), "biglist" },
 }
 
 _G.route6 = {
-    -- reject every non-globally-reachable range (IANA IPv6 special-purpose
+    -- Reject every non-globally-reachable range (IANA IPv6 special-purpose
     -- registry), including IPv4-mapped addresses that would otherwise
     -- bypass the IPv4 rejects above via ATYP_INET6
     { inet6.subnet("::/128"),          rule.reject() },
@@ -56,7 +56,7 @@ _G.route6 = {
     { inet6.subnet("fc00::/7"),        rule.reject() },
     { inet6.subnet("fe80::/10"),       rule.reject() },
     { inet6.subnet("ff00::/8"),        rule.reject() },
-    -- custom rules
+    -- Custom rules
     { composite.maybe(_G, "biglist6"), rule.direct(), "biglist" },
 }
 
@@ -96,7 +96,7 @@ end
 local function main(...)
     async(update_biglist, nil)
     neosocksd.setinterval(60)
-    -- inherit undefined fields from libruleset
+    -- Inherit undefined fields from libruleset
     return setmetatable(ruleset, {
         __index = function(_, k)
             return _G.libruleset[k]

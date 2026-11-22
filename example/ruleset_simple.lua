@@ -12,13 +12,13 @@ _G.redirect_name  = {
     { match.exact("server.lan:443"),       rule.reject() },
     { match.host("server.lan"),            rule.redirect("127.0.0.1:"),   "localhost" },
     { composite.maybe(_G, "biglist_name"), front_proxy,                   "biglist" },
-    -- go to _G.hosts
+    -- Go to _G.hosts
 }
 
 -- 2. Map unmatched hosts
 _G.hosts          = {
     ["site1.lan"] = "192.168.1.100",
-    -- when matched, go to _G.redirect / _G.redirect6
+    -- When matched, go to _G.redirect / _G.redirect6
     -- otherwise, go to _G.route_default
 }
 
@@ -26,12 +26,12 @@ _G.hosts          = {
 _G.redirect       = {
     { match.exact("1.1.1.1:53"), rule.redirect("127.0.0.53:53") },
     { match.exact("1.0.0.1:53"), rule.redirect("127.0.0.53:53") },
-    -- go to _G.route
+    -- Go to _G.route
 }
 
 _G.redirect6      = {
     { match.port(53), rule.redirect("127.0.0.53:53") },
-    -- go to _G.route6
+    -- Go to _G.route6
 }
 
 -- 4. IP-based routes (for subnet matching)
@@ -40,11 +40,11 @@ _G.route          = {
     { inet.subnet("169.254.0.0/16"),  rule.reject() },
     { inet.subnet("192.168.0.0/16"),  rule.direct(), "lan" },
     { composite.maybe(_G, "biglist"), front_proxy,   "biglist" },
-    -- go to _G.route_default
+    -- Go to _G.route_default
 }
 
 _G.route6         = {
-    -- reject unspecified, multicast, loopback, local or v4-mapped
+    -- Reject unspecified, multicast, loopback, local or v4-mapped
     { inet6.subnet("::/128"),          rule.reject() },
     { inet6.subnet("::1/128"),         rule.reject() },
     { inet6.subnet("fe80::/10"),       rule.reject() },
@@ -52,7 +52,7 @@ _G.route6         = {
     { inet6.subnet("ff00::/8"),        rule.reject() },
     { inet6.subnet("::ffff:0:0/96"),   rule.reject() },
     { composite.maybe(_G, "biglist6"), front_proxy,  "biglist" },
-    -- go to _G.route_default
+    -- Go to _G.route_default
 }
 
 -- 5. Default for unmatched requests

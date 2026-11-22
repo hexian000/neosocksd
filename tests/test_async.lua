@@ -64,7 +64,7 @@ return function(T)
             cb("HELLO", nil, nil)
         end))
         assert(n == 3, string.format("expected 3 values, got %d", n))
-        -- the deferred path resumes the coroutine directly and already kept
+        -- The deferred path resumes the coroutine directly and already kept
         -- the count; pin it so the two paths cannot drift apart
         n = select('#', await.callback(function(cb)
             async(function()
@@ -86,7 +86,7 @@ return function(T)
         local r = table.pack(t:get())
         assert(r.n == 3, string.format("expected ok plus 2 values, got %d", r.n))
         assert(r[1] == true and r[2] == nil and r[3] == nil)
-        -- an already-finished future takes the fast path in get()
+        -- An already-finished future takes the fast path in get()
         local n = select('#', t:get())
         assert(n == 3, string.format("expected 3 values on re-get, got %d", n))
     end)

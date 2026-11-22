@@ -70,7 +70,7 @@ return function(T)
     -- to 1 (single-round failure semantics) for the routing/conn_state tests.
     local DEFAULT_CONN_FAILURE_LIMIT = ag.CONN_FAILURE_LIMIT
 
-    -- relaying is opt-in (relay_cost >= 0); fixtures model ordinary relaying
+    -- Relaying is opt-in (relay_cost >= 0); fixtures model ordinary relaying
     -- peers, so they advertise a zero cost unless a test overrides it
     local function mkpeer(ver, hosts, conns)
         return {
@@ -102,7 +102,7 @@ return function(T)
         t_clock = 0
         fake_rejects = 0
         await.rpcall = orig_rpcall -- undo any per-test mock
-        ag.running = true          -- a prior hot-reload test may have stopped it
+        ag.running = true          -- A prior hot-reload test may have stopped it
         ag.relay_cost = nil        -- relay freely unless a test opts out
         -- Most tests assert single-round failure effects; the multi-failure
         -- tolerance is covered by its own dedicated tests that opt back in.
@@ -229,7 +229,7 @@ return function(T)
     T:atest("expire: stale peer is removed", function()
         reset()
         _G.peerdb["stale"] = mkpeer(1)
-        _G.peerdb["stale"].timestamp = 0 -- far in the past, will expire
+        _G.peerdb["stale"].timestamp = 0 -- Far in the past, will expire
         with_rpcall({ probe = function() return false, "no route" end }, function()
             ag.maintenance()
         end)
@@ -353,7 +353,7 @@ return function(T)
         ag.CONN_FAILURE_LIMIT = 2
         ag.conns = { [1] = { "socks4a://peer2.internal:1080" } }
         t_clock = 1000
-        -- a successful probe establishes conn_state and publishes self.conns
+        -- A successful probe establishes conn_state and publishes self.conns
         with_rpcall({
             probe = function()
                 t_clock = t_clock + 0.002
@@ -363,7 +363,7 @@ return function(T)
             ag.maintenance()
         end)
         assert(ag.conn_state[1] ~= nil, "conn_state must exist after success")
-        -- one failure: tolerated, state kept with a bumped failure counter
+        -- One failure: tolerated, state kept with a bumped failure counter
         t_clock = 1100
         with_rpcall({ probe = function() return false, "connection refused" end }, function()
             ag.maintenance()
@@ -373,7 +373,7 @@ return function(T)
         assert(ag.conn_state[1].fails == 1,
             "consecutive failure count must be 1, got " ..
             tostring(ag.conn_state[1].fails))
-        -- the route must stay advertised so a transient miss does not flap it
+        -- The route must stay advertised so a transient miss does not flap it
         assert(_G.peerdb["self"] and _G.peerdb["self"].conns[1] ~= nil,
             "self must keep advertising the conn during a tolerated failure")
     end)
@@ -392,14 +392,14 @@ return function(T)
             ag.maintenance()
         end)
         assert(ag.conn_state[1] ~= nil, "conn_state must exist after success")
-        -- failure #1: tolerated
+        -- Failure #1: tolerated
         t_clock = 1100
         with_rpcall({ probe = function() return false, "refused" end }, function()
             ag.maintenance()
         end)
         assert(ag.conn_state[1] ~= nil and ag.conn_state[1].fails == 1,
             "first failure must be tolerated (fails == 1)")
-        -- failure #2: reaches the limit, the conn is now considered lost
+        -- Failure #2: reaches the limit, the conn is now considered lost
         t_clock = 1200
         with_rpcall({ probe = function() return false, "refused" end }, function()
             ag.maintenance()
@@ -418,14 +418,14 @@ return function(T)
             return true, "peer2", {}
         end
         with_rpcall({ probe = ok_probe }, function() ag.maintenance() end)
-        -- one failure brings the counter to 1
+        -- One failure brings the counter to 1
         t_clock = 1100
         with_rpcall({ probe = function() return false, "refused" end }, function()
             ag.maintenance()
         end)
         assert(ag.conn_state[1] and ag.conn_state[1].fails == 1,
             "failure counter must be 1 after one miss")
-        -- a success clears the counter
+        -- A success clears the counter
         t_clock = 1200
         with_rpcall({ probe = ok_probe }, function() ag.maintenance() end)
         assert(ag.conn_state[1] ~= nil, "conn_state must exist after recovery")
@@ -462,7 +462,7 @@ return function(T)
         reset()
         t_clock = 1000
         _G.peerdb["self"] = mkpeer(50, { "self-host" }, {})
-        ag.hosts = { "self-host", "added-host" } -- trigger a change
+        ag.hosts = { "self-host", "added-host" } -- Trigger a change
         with_rpcall({ probe = function() return false, "no route" end }, function()
             ag.maintenance()
         end)
@@ -473,12 +473,12 @@ return function(T)
     end)
 
     T:atest("self-entry: version stays monotone when the clock is behind", function()
-        -- After a backwards clock step, max(ver + 1, time.unix()) must keep
+        -- After a backward clock step, max(ver + 1, time.unix()) must keep
         -- publishing strictly increasing versions, never regress.
         reset()
         t_clock = 1000
         _G.peerdb["self"] = mkpeer(20000, { "self-host" }, {}) -- ahead of time.unix()=10000
-        ag.hosts = { "self-host", "added-host" }               -- trigger a change
+        ag.hosts = { "self-host", "added-host" }               -- Trigger a change
         with_rpcall({ probe = function() return false, "no route" end }, function()
             ag.maintenance()
         end)
@@ -711,7 +711,7 @@ return function(T)
 
     T:test("subdomain: the domain suffix matches case-insensitively", function()
         local domain = ag.INTERNAL_DOMAIN
-        -- host names are case-insensitive and a trailing dot only spells out
+        -- hostnames are case-insensitive and a trailing dot only spells out
         -- the implicit root label
         assert(ag._subdomain("host.INTERNAL", domain) == "host",
             "an upper-case suffix must still be recognized")
@@ -721,11 +721,11 @@ return function(T)
             "case and root dot must be tolerated together")
         assert(ag._subdomain("host" .. string.upper(domain), domain) == "host",
             "the whole suffix must fold, not just its first label")
-        -- the extracted prefix keeps its case: on the relay path it carries
+        -- The extracted prefix keeps its case: on the relay path it carries
         -- peer names, which key the peerdb verbatim
         assert(ag._subdomain("Host.Internal", domain) == "Host",
             "the extracted prefix must keep its original case")
-        -- neighbours that must NOT be taken for a subdomain
+        -- neighbors that must NOT be taken for a subdomain
         assert(ag._subdomain(string.upper(domain), domain) == nil,
             "an upper-case fqdn equal to the domain has an empty prefix")
         assert(ag._subdomain(domain .. ".", domain) == nil,
@@ -754,9 +754,9 @@ return function(T)
             { a = true, b = true, c = true }, function(k)
                 ran[k] = true
                 if k == "a" then
-                    error() -- no message: the error value is nil
+                    error() -- No message: the error value is nil
                 elseif k == "b" then
-                    error({ code = "boom" }) -- an error object is not a string
+                    error({ code = "boom" }) -- An error object is not a string
                 end
             end)
         _G.async = orig_async
@@ -1522,7 +1522,7 @@ return function(T)
     -- 16b. Case-insensitive name matching (RFC 4343)
     -- ------------------------------------------------------------------ --
 
-    -- one direct conn to peer2, which advertises `hosts`
+    -- One direct conn to peer2, which advertises `hosts`
     local function mesh_with(hosts)
         reset()
         ag.conns = { [1] = { "socks4a://peer2.internal:1080" } }
@@ -1542,7 +1542,7 @@ return function(T)
 
     T:atest("matcher: an internal name matches whatever its case", function()
         mesh_with({ "peer2-host" })
-        -- every spelling of the same name must stay inside the mesh, or an
+        -- Every spelling of the same name must stay inside the mesh, or an
         -- internal-only host leaks to the default upstream
         for _, addr in ipairs({
             "peer2-host.internal:80",
@@ -1576,7 +1576,7 @@ return function(T)
             assert(ag.matcher(addr) == nil,
                 addr .. " must be left to the next handler")
         end
-        -- a name that merely extends an internal one is not that host: the
+        -- A name that merely extends an internal one is not that host: the
         -- mesh owns the domain, so it rejects instead of falling through
         local ok, err = pcall(ag.matcher, "xpeer2-host.internal:80")
         assert(not ok, "an unknown host under the internal domain must reject")
@@ -1600,14 +1600,14 @@ return function(T)
         }, function()
             ag.maintenance()
         end)
-        -- the index is keyed by the folded name, so a peer's mixed-case
+        -- The index is keyed by the folded name, so a peer's mixed-case
         -- advertisement is reachable by the name a client would send
         local result, conn = ag._resolve_internal("peer2-host", "80")
         assert(conn ~= nil,
             "a mixed-case advertised host must route, got: " .. tostring(result))
         assert(result == "peer2-host.internal:80",
             "must dial the folded name, got " .. tostring(result))
-        -- and this node's own mixed-case host is still recognized as local
+        -- And this node's own mixed-case host is still recognized as local
         assert(ag.matcher("self-host.internal:80") == nil,
             "a local host must be passed to the next handler")
         assert(ag.matcher("SELF-HOST.INTERNAL:80") == nil,
@@ -1650,7 +1650,7 @@ return function(T)
         end
     end)
 
-    -- fold_of returns the spelling an advertised host name is indexed under,
+    -- fold_of returns the spelling an advertised hostname is indexed under,
     -- i.e. the folded form of `host`.
     local function fold_of(host)
         local index = ag._build_index({ peerX = { hosts = { host } } })
@@ -1672,7 +1672,7 @@ return function(T)
         end
     end
 
-    -- a tolower(3) whose case table is not ASCII-invariant: Turkish/Azeri
+    -- A tolower(3) whose case table is not ASCII-invariant: Turkish/Azeri
     -- maps "I" (0x49) to the dotless "\xb1" rather than "i", and ISO-8859-1
     -- folds 0xdd onto 0xfd -- the very pair RFC 4343 names as one that must
     -- not match. Lua truncates tolower's result to a char, so such a mapping
@@ -1682,7 +1682,7 @@ return function(T)
         SIM_TOLOWER[string.char(b)] = string.char(b + 0x20)
     end
     for b = 0xC0, 0xDE do
-        if b ~= 0xD7 then -- the multiplication sign is not a letter
+        if b ~= 0xD7 then -- The multiplication sign is not a letter
             SIM_TOLOWER[string.char(b)] = string.char(b + 0x20)
         end
     end
@@ -1690,7 +1690,7 @@ return function(T)
 
     T:atest("matcher: the fold is ASCII-only, never the locale's (RFC 4343)", function()
         mesh_with({ "peer2-host" })
-        -- every ASCII name folds the same way before and after the locale
+        -- Every ASCII name folds the same way before and after the locale
         -- changes: only the octets >= 0x80 are at stake
         assert_ascii_fold()
         -- string.lower folds each byte through tolower(3), which follows
@@ -1870,7 +1870,7 @@ return function(T)
         with_rpcall({
             probe = function()
                 t_clock = t_clock + 0.002
-                -- same version (1) but newer timestamp
+                -- Same version (1) but newer timestamp
                 return true, "peer2", D { peer2 = 1, peer3 = 1 }
             end,
             sync = function()
@@ -1971,7 +1971,7 @@ return function(T)
 
     T:test("rpc.probe: does not reconcile data (push replaces the reverse pull)", function()
         reset()
-        -- a caller ahead of us used to trigger a pull-back; reconciliation is
+        -- A caller ahead of us used to trigger a pull-back; reconciliation is
         -- now caller-driven via sync, so probe stays a pure digest exchange
         local name, digest = rpc.probe("peer2", D { peer3 = 5 })
         assert(name == "self" and type(digest) == "table")
@@ -1981,7 +1981,7 @@ return function(T)
 
     T:test("rpc.sync: ingests entries pushed by the caller", function()
         reset()
-        -- the caller pushes peer3 (which we lack) and asks for what it lacks
+        -- The caller pushes peer3 (which we lack) and asks for what it lacks
         local name, delta = rpc.sync("peer2", D { self = 0 },
             { peer3 = mkpeer(5, { "peer3-host" }, {}) })
         assert(name == "self")
@@ -1993,7 +1993,7 @@ return function(T)
 
     T:test("rpc.sync: ingestion needs no outbound conn (passive hub)", function()
         reset()
-        -- no conns and no conn_state: a passive hub cannot dial out, yet a
+        -- No conns and no conn_state: a passive hub cannot dial out, yet a
         -- pushed delta must still be ingested from the inbound connection
         ag.conns = {}
         for k in pairs(ag.conn_state) do ag.conn_state[k] = nil end
@@ -2037,7 +2037,7 @@ return function(T)
 
     T:test("rpc.sync: a passive hub relays data between two active peers", function()
         reset()
-        -- this node is a passive hub: no conns, cannot dial out. Active A and
+        -- This node is a passive hub: no conns, cannot dial out. Active A and
         -- B both dial in. A pushes its entry; later B syncs (pushing its own
         -- and pulling what it lacks) and must receive A's entry from the hub.
         ag.conns = {}
@@ -2103,7 +2103,7 @@ return function(T)
         ag.relay_cost = 0 -- opt in so a relay miss reaches the reachability check
         -- known peer, but no conns at all → no route
         _G.peerdb["peer9"] = mkpeer(1, { "peer9-host" }, {})
-        ag.maintenance() -- no conns: just rebuilds the index
+        ag.maintenance() -- No conns: just rebuilds the index
         local woken = 0
         local orig_wake = ag.wake
         ag.wake = function() woken = woken + 1 end
@@ -2164,7 +2164,7 @@ return function(T)
     end
 
     -- Regression: a backed-off interval was slept in PROBE_INTERVAL_MIN slices
-    -- and the wakeup flag re-read after each one, so a quiescent mesh re-entered
+    -- and the wakeup flag reread after each one, so a quiescent mesh re-entered
     -- Lua every 10s forever -- 60 wakeups per PROBE_INTERVAL_MAX round that did
     -- nothing but read a boolean.
     T:atest("sleep_interval: a backed-off interval is not polled in slices", function()
@@ -2177,7 +2177,7 @@ return function(T)
             "the interval must open with an uninterrupted PROBE_INTERVAL_MIN")
         assert(sleeps[2] == ag.PROBE_INTERVAL_MAX - ag.PROBE_INTERVAL_MIN,
             "the remainder must be waited out in one go")
-        -- an interval no longer than the floor needs no timer at all
+        -- An interval no longer than the floor needs no timer at all
         sleeps = record_sleeps(ag.PROBE_INTERVAL_MIN)
         assert(#sleeps == 1 and sleeps[1] == ag.PROBE_INTERVAL_MIN,
             "a minimum-length interval must be a single sleep")
@@ -2231,7 +2231,7 @@ return function(T)
         ag.wake() -- cut it short, stranding the timer recorded above
         local second = park()
         _G.async = orig_async
-        -- fire the timer the first interval left behind; await.sleep is still
+        -- Fire the timer the first interval left behind; await.sleep is still
         -- mocked, so it returns without waiting out the remainder
         local stale = timers[1]
         stale[1](table.unpack(stale, 2, stale.n))
@@ -2280,7 +2280,7 @@ return function(T)
     T:atest("routing: a probe miss diverts traffic to a healthy parallel conn", function()
         reset()
         ag.CONN_FAILURE_LIMIT = 2
-        -- two parallel conns to the same neighbor (e.g. different ISPs)
+        -- Two parallel conns to the same neighbor (e.g. different ISPs)
         ag.conns = {
             [1] = { "socks4a://line1.internal:1080" }, -- fast
             [2] = { "socks4a://line2.internal:1080" }, -- slow
@@ -2340,7 +2340,7 @@ return function(T)
         _G.peerdb["peer3"] = mkpeer(1, { "peer3-host" }, {})
         _G.peerdb["peer3"].timestamp = 5000
         local peer4_data = mkpeer(1, { "peer4-host" }, {})
-        peer4_data.timestamp = 99999 -- far in the future (now = 10000)
+        peer4_data.timestamp = 99999 -- Far in the future (now = 10000)
         with_rpcall({
             probe = function()
                 t_clock = t_clock + 0.002
@@ -2380,7 +2380,7 @@ return function(T)
         assert(route, "peer2 must remain routable via the remaining conn")
         assert(route.conn == ag.conns[1],
             "route must use the conn that still exists, not the removed one")
-        -- when every advertised conn is gone, the peer must be unroutable
+        -- When every advertised conn is gone, the peer must be unroutable
         -- instead of producing a route that cannot be dialed
         ag.conns = {}
         local _, routes2 = ag._build_index(_G.peerdb)
@@ -2429,12 +2429,12 @@ return function(T)
             "conn_state must be migrated")
         assert(ag2.conn_state[1] and ag2.conn_state[1].peername == "peer2",
             "probe history must be migrated")
-        -- the data plane must keep routing immediately after the reload,
+        -- The data plane must keep routing immediately after the reload,
         -- without waiting for the next maintenance round
         local addr, conn = ag2._resolve_internal("peer2-host", 80)
         assert(addr == "peer2-host.internal:80" and conn == ag2.conns[1],
             "routes must be rebuilt from migrated state at load time")
-        -- the new instance learns a peer the old instance never saw
+        -- The new instance learns a peer the old instance never saw
         t_clock = 1100
         with_rpcall({
             probe = function()
@@ -2453,7 +2453,7 @@ return function(T)
         }, function()
             ag2.maintenance()
         end)
-        -- a chain captured from the OLD instance (e.g. by the ruleset's
+        -- A chain captured from the OLD instance (e.g. by the ruleset's
         -- composite.subchain at boot) must dispatch into the newest module
         -- via _G.agent, so it can route to the newly learned peer
         _G.agent = ag2
@@ -2494,7 +2494,7 @@ return function(T)
 
     T:test("relay_cost < 0: a node still routes its own traffic", function()
         reset()
-        -- the source's own outgoing edges are always relaxed, so refusing
+        -- The source's own outgoing edges are always relaxed, so refusing
         -- relay locally only blocks others from transiting through this node
         ag.relay_cost = -1
         ag.conns = { [1] = { "socks4a://peer2.internal:1080" } }
@@ -2546,7 +2546,7 @@ return function(T)
 
     T:test("relay_cost > 0: a costly node is still used as a last resort", function()
         reset()
-        -- only path to peer4 is through the costly peer2; it must still be used
+        -- Only path to peer4 is through the costly peer2; it must still be used
         ag.conns = { [1] = { "socks4a://peer2.internal:1080" } }
         _G.peerdb["self"] = mkpeer(3, { "self-host" }, {
             [1] = { peername = "peer2", rtt = 0.001 },
@@ -2577,12 +2577,12 @@ return function(T)
         }, function()
             ag.maintenance()
         end)
-        -- a relay request that would forward through this node must be refused
+        -- A relay request that would forward through this node must be refused
         local ok, err = pcall(ag.matcher, "peer3-host.peer2.relay.neosocksd.internal:80")
         assert(not ok, "relay_cost < 0 must refuse relay forwarding")
         assert(tostring(err):find("relay disabled"),
             "error must mention 'relay disabled', got: " .. tostring(err))
-        -- the node's own outbound resolution must keep working
+        -- The node's own outbound resolution must keep working
         local handler = ag.matcher("peer2-host.internal:80")
         assert(type(handler) == "function",
             "refusing relay must not block the node's own outbound traffic")
@@ -2594,7 +2594,7 @@ return function(T)
         with_rpcall({ probe = function() return false, "no route" end }, function()
             ag.maintenance()
         end)
-        -- relaying is opt-in: an unset cost means refuse, advertised as the
+        -- Relaying is opt-in: an unset cost means refuse, advertised as the
         -- absence of an entry so peers read this node as non-transit
         assert(_G.peerdb["self"].relay_cost == nil,
             "self entry must not advertise a cost when relaying is refused")
@@ -2627,7 +2627,7 @@ return function(T)
     -- 22. agent.proxy(): the URI scheme set (RFC 3986 s3.1)
     -- ------------------------------------------------------------------ --
 
-    -- the mesh_with() fixture reaches "peer2-host" over one conn, and that
+    -- The mesh_with() fixture reaches "peer2-host" over one conn, and that
     -- host's internal name resolves to itself, so a chain built on MESH_ADDR
     -- has exactly two hops: the URI under test as written, then the conn that
     -- carries it (outermost last).
@@ -2676,13 +2676,13 @@ return function(T)
 
     T:atest("proxy: the scheme set is exactly RFC 3986's, octet by octet", function()
         mesh_with({ "peer2-host" })
-        -- a scheme leads with ALPHA
+        -- A scheme leads with ALPHA
         assert_scheme_set("first", function(c)
             return c .. "x://" .. MESH_ADDR
         end, function(b)
             return (b >= 0x41 and b <= 0x5A) or (b >= 0x61 and b <= 0x7A)
         end)
-        -- and continues with ALPHA / DIGIT / "+" / "-" / "." -- 0x2b, 0x2d
+        -- And continues with ALPHA / DIGIT / "+" / "-" / "." -- 0x2b, 0x2d
         -- and 0x2e, but never the 0x2c that lies between them
         assert_scheme_set("continuation", function(c)
             return "s" .. c .. "://" .. MESH_ADDR
@@ -2696,7 +2696,7 @@ return function(T)
 
     T:atest("proxy: a legal scheme builds the chain, an illegal one is named", function()
         mesh_with({ "peer2-host" })
-        -- the schemes this project dials, an upper-case and a mixed-case
+        -- The schemes this project dials, an upper-case and a mixed-case
         -- spelling (RFC 3986 s3.1 makes the scheme case-insensitive), the
         -- shortest legal scheme, and one carrying every allowed punctuation
         for _, scheme in ipairs({
@@ -2710,7 +2710,7 @@ return function(T)
                 uri .. " must be dialed over the mesh conn, got " ..
                 table.concat(hops, ", "))
         end
-        -- only the first hop is resolved through the mesh; the outer ones are
+        -- Only the first hop is resolved through the mesh; the outer ones are
         -- dialed by the peer that receives them and are passed through as
         -- written, so narrowing the scheme set must not reject them
         local carried, err = proxy_hops("socks5://" .. MESH_ADDR,
@@ -2720,17 +2720,17 @@ return function(T)
         assert(carried[1] == "so,cks5://198.51.100.1:1080",
             "an outer hop must be passed through as written, got " ..
             carried[1])
-        -- every rejected URI names itself, because the chain is built once
+        -- Every rejected URI names itself, because the chain is built once
         -- while a dialer failure is reported per request
         for _, uri in ipairs({
             "so,cks5://" .. MESH_ADDR, -- 0x2c is not "+", "-" or "."
-            "1socks://" .. MESH_ADDR,  -- a scheme leads with ALPHA, not DIGIT
-            "socks 5://" .. MESH_ADDR, -- nor is a space in the set
-            "://" .. MESH_ADDR,        -- the scheme is not optional
-            MESH_ADDR,                 -- nor is the delimiter
+            "1socks://" .. MESH_ADDR,  -- A scheme leads with ALPHA, not DIGIT
+            "socks 5://" .. MESH_ADDR, -- Nor is a space in the set
+            "://" .. MESH_ADDR,        -- The scheme is not optional
+            MESH_ADDR,                 -- Nor is the delimiter
             "socks5:/" .. MESH_ADDR,
-            "socks5://", -- and the address is not optional either
-            "",          -- nor is anything at all a proxy URI
+            "socks5://", -- And the address is not optional either
+            "",          -- Nor is anything at all a proxy URI
         }) do
             local hops, err = proxy_hops(uri)
             assert(hops == nil, string.format("%q must be rejected, built %q",
@@ -2753,19 +2753,19 @@ return function(T)
             assert(err:find(where, 1, true), string.format(
                 "the error must name %s, got: %s", where, err))
         end
-        -- the first hop is the one the mesh resolves and the reason the
+        -- The first hop is the one the mesh resolves and the reason the
         -- function exists: without it the chain is empty and the action
         -- returns the address unchanged, which is rule.direct()
         refuse("proxy #1")                                    -- no argument at all
-        refuse("proxy #1", nil)                               -- a field that was never set
+        refuse("proxy #1", nil)                               -- A field that was never set
         refuse("proxy #1", nil, "socks5://198.51.100.1:1080") -- ... behind a valid outer hop
-        refuse("proxy #1", 42)                                -- a hop that is not a URI
-        -- an outer hop is carried rather than resolved, but a hole among the
+        refuse("proxy #1", 42)                                -- A hop that is not a URI
+        -- An outer hop is carried rather than resolved, but a hole among the
         -- outer hops would drop every hop behind it just as quietly
         refuse("proxy #2", "socks5://" .. MESH_ADDR, nil)
         refuse("proxy #3", "socks5://" .. MESH_ADDR,
             "socks5://198.51.100.1:1080", {})
-        -- a chain of real URIs is built exactly as before
+        -- A chain of real URIs is built exactly as before
         local hops, err = proxy_hops("socks5://" .. MESH_ADDR)
         assert(hops ~= nil and #hops == 2 and
             hops[1] == "socks5://" .. MESH_ADDR and hops[2] == MESH_HOP,
@@ -2785,20 +2785,20 @@ return function(T)
 
     T:atest("proxy: a first hop outside the internal domain names itself", function()
         mesh_with({ "peer2-host" })
-        -- every other proxy string in a ruleset is an outside address, so
+        -- Every other proxy string in a ruleset is an outside address, so
         -- writing one here is an ordinary mistake; the rejection has to say
         -- which URI it was and the domain it had to be under, or the author
         -- is left with nothing but the position of the check
         local domain = string.format("%q", ag.INTERNAL_DOMAIN)
         for _, uri in ipairs({
-            "socks5://example.com:1080",                 -- an outside name
-            "socks5://198.51.100.1:1080",                -- an IPv4 literal
-            "socks5://[2001:db8::1]:1080",               -- an IPv6 literal
-            "socks5://peer2-host:1080",                  -- no domain at all
-            "socks5://peer2-hostinternal:1080",          -- no label separator
+            "socks5://example.com:1080",                 -- An outside name
+            "socks5://198.51.100.1:1080",                -- An IPv4 literal
+            "socks5://[2001:db8::1]:1080",               -- An IPv6 literal
+            "socks5://peer2-host:1080",                  -- No domain at all
+            "socks5://peer2-hostinternal:1080",          -- No label separator
             "socks5://peer2-host.internal.example:1080", -- another domain
-            "socks5://internal:1080",                    -- the bare label
-            "socks5://.internal:1080",                   -- the domain, no host
+            "socks5://internal:1080",                    -- The bare label
+            "socks5://.internal:1080",                   -- The domain, no host
         }) do
             local hops, err = proxy_hops(uri)
             assert(hops == nil, string.format("%q must be rejected, built %q",
@@ -2826,7 +2826,7 @@ return function(T)
 
     T:atest("proxy: naming the rejection does not move the boundary", function()
         mesh_with({ "peer2-host" })
-        -- the accepted set is unchanged: an internal name in any spelling
+        -- The accepted set is unchanged: an internal name in any spelling
         -- RFC 4343 makes equal still resolves through the mesh
         for _, uri in ipairs({
             "socks5://" .. MESH_ADDR,
@@ -2841,7 +2841,7 @@ return function(T)
                 " must be resolved to the folded internal name and dialed " ..
                 "over the mesh conn, got " .. table.concat(hops, ", "))
         end
-        -- and only the first hop is resolved here, so the outer ones are
+        -- And only the first hop is resolved here, so the outer ones are
         -- still carried to the peer as written, internal domain or not
         local hops, err = proxy_hops("socks5://" .. MESH_ADDR,
             "socks5://198.51.100.1:1080", "http://example.com:8080")
@@ -2851,7 +2851,7 @@ return function(T)
             hops[2] == "socks5://198.51.100.1:1080",
             "an outer hop must be passed through as written, got " ..
             table.concat(hops, ", "))
-        -- an internal name the mesh cannot reach is still the neighbouring
+        -- An internal name the mesh cannot reach is still the neighbouring
         -- report, not this one: the first-hop check only spells the domain
         local unknown, uerr = proxy_hops("socks5://nosuchhost.internal:1080")
         assert(unknown == nil, "an unknown internal host must be rejected")
@@ -2880,13 +2880,13 @@ return function(T)
     T:atest("matcher: a client-supplied name cannot end the line", function()
         mesh_with({ "peer2-host" })
         ag.relay_cost = 0 -- opt in to relaying, so the relay branch is reached
-        -- every rejection that names something the client wrote
+        -- Every rejection that names something the client wrote
         for _, case in ipairs({
-            -- a name under the internal domain that no peer advertises
+            -- A name under the internal domain that no peer advertises
             { "evil" .. FORGED .. ".internal:80",                        "unknown host" },
-            -- a relay to a peer name the client made up
+            -- A relay to a peer name the client made up
             { "x.peer9" .. FORGED .. ".relay.neosocksd.internal:80",     "peer not reachable" },
-            -- a relay whose last label names no host, so it resolves to no
+            -- A relay whose last label names no host, so it resolves to no
             -- peer name at all
             { "evil" .. FORGED .. ".relay.neosocksd.internal:80",        "peer not reachable" },
         }) do
@@ -2910,13 +2910,13 @@ return function(T)
             "relaying must be refused, got: " .. err)
         assert(not err:find("\n", 1, true) and err:find("\\n", 1, true),
             "the refusal must stay on one line, got: " .. err)
-        -- and every line the mesh logs about a request it accepts
+        -- And every line the mesh logs about a request it accepts
         ag.relay_cost = 0
         ag.verbose = true
         local accepted = {
-            -- a relay carries the name the client wrote to the next hop
+            -- A relay carries the name the client wrote to the next hop
             "evil" .. FORGED .. ".peer2.relay.neosocksd.internal:80",
-            -- a CONNECT request-target puts the client's bytes in the port,
+            -- A CONNECT request-target puts the client's bytes in the port,
             -- which the mesh resolves as a passthrough
             "peer2-host.internal:80" .. FORGED,
             -- ... and logs with the rewritten address beside it

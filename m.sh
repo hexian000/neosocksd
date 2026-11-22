@@ -3,7 +3,7 @@
 cd "$(dirname "$0")"
 set -ex
 
-# empty the build directory, preserving build/tmp (the scratch area that
+# Empty the build directory, preserving build/tmp (the scratch area that
 # AGENTS.md documents as surviving clean rebuilds)
 clean_build() {
     mkdir -p build
@@ -12,11 +12,11 @@ clean_build() {
 
 case "$1" in
 "fmt")
-    # format code
+    # Format code
     python3 scripts/format.py .
     ;;
 "c")
-    # clean artifacts
+    # Clean artifacts
     clean_build
     rm -f compile_commands.json
     ;;
@@ -40,7 +40,7 @@ case "$1" in
     sed "s/^Version: dev$/Version: ${VERSION_REPLACEMENT}/g" API.md >build/doc/API.md
     ;;
 "x")
-    # cross compiling, environment vars need to be set
+    # Cross compiling, environment vars need to be set
     : "${SYSROOT:?SYSROOT must be set}"
     clean_build && cd build
     cmake \
@@ -53,7 +53,7 @@ case "$1" in
     ls -lh bin/neosocksd
     ;;
 "vanilla")
-    # rebuild without ruleset
+    # Rebuild without ruleset
     clean_build && cd build
     cmake \
         -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
@@ -66,7 +66,7 @@ case "$1" in
     ls -lh bin/neosocksd
     ;;
 "posix")
-    # rebuild for strict POSIX compliance
+    # Rebuild for strict POSIX compliance
     clean_build && cd build
     cmake \
         -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
@@ -79,7 +79,7 @@ case "$1" in
     ls -lh bin/neosocksd
     ;;
 "clang")
-    # rebuild with Linux clang/lld
+    # Rebuild with Linux clang/lld
     clean_build && cd build
     cmake \
         -DCMAKE_BUILD_TYPE="RelWithDebInfo" \
@@ -92,7 +92,7 @@ case "$1" in
     ls -lh bin/neosocksd
     ;;
 "msys2")
-    # rebuild with MSYS 2
+    # Rebuild with MSYS 2
     clean_build && cd build
     cmake \
         -DCMAKE_BUILD_TYPE="Release" \
@@ -107,7 +107,7 @@ case "$1" in
     ls -lh "neosocksd-win32.${HOST}.zip"
     ;;
 "ndk")
-    # rebuild with Android NDK
+    # Rebuild with Android NDK
     : "${ANDROID_API_LEVEL:?ANDROID_API_LEVEL must be set}"
     : "${ANDROID_NDK_ROOT:?ANDROID_NDK_ROOT must be set}"
     : "${ABI_NAME:?ABI_NAME must be set}"
@@ -126,7 +126,7 @@ case "$1" in
     ls -lh bin/neosocksd
     ;;
 "san")
-    # rebuild with clang & sanitizers
+    # Rebuild with clang & sanitizers
     clean_build && cd build
     cmake \
         -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
@@ -141,7 +141,7 @@ case "$1" in
     ls -lh bin/neosocksd
     ;;
 "min")
-    # rebuild for minimized size
+    # Rebuild for minimized size
     clean_build && cd build
     cmake \
         -DCMAKE_BUILD_TYPE="MinSizeRel" \
@@ -151,7 +151,7 @@ case "$1" in
     ls -lh bin/neosocksd
     ;;
 "p")
-    # rebuild for profiling
+    # Rebuild for profiling
     clean_build && cd build
     cmake \
         -DCMAKE_BUILD_TYPE="RelWithDebInfo" \
@@ -164,7 +164,7 @@ case "$1" in
     ls -lh bin/neosocksd
     ;;
 "r")
-    # rebuild for release
+    # Rebuild for release
     clean_build && cd build
     cmake \
         -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
@@ -177,7 +177,7 @@ case "$1" in
     ls -lh bin/neosocksd
     ;;
 "d")
-    # rebuild for debug
+    # Rebuild for debug
     clean_build && cd build
     cmake \
         -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
@@ -191,7 +191,7 @@ case "$1" in
     ls -lh bin/neosocksd
     ;;
 "")
-    # incremental build
+    # Incremental build
     mkdir -p build && cd build
     cmake .. && cmake --build .
     ls -lh bin/neosocksd

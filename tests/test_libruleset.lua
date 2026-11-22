@@ -127,7 +127,7 @@ return function(T)
             string.format("expected 4,3,2 newest-first, got %s,%s,%s",
                 tostring(r:get(1)), tostring(r:get(2)), tostring(r:get(3))))
         assert(r:get(4) == nil, "nothing beyond the capacity is retained")
-        -- the evicted slot must be gone, not left dangling past the ring
+        -- The evicted slot must be gone, not left dangling past the ring
         assert(rawget(r, 4) == nil, "stale element left beyond the capacity")
         r:push(5)
         assert(r:get(1) == 5 and r:get(2) == 4 and r:get(3) == 3,
@@ -308,7 +308,7 @@ return function(T)
         local m = inet6.subnet("2001:db8::/96")
         local ip1, ip2 = neosocksd.parse_ipv6("2001:db8::1")
         assert(m(ip1, ip2))
-        -- same high 64 bits but different top-32 of low half
+        -- Same high 64 bits but different top-32 of low half
         local ip3, ip4 = neosocksd.parse_ipv6("2001:db8:0:0:1::1")
         assert(not m(ip3, ip4))
     end)
@@ -554,7 +554,7 @@ return function(T)
             local ok, m = pcall(match.domain, entries)
             assert(ok, string.format("match.domain({%q, %q}) raised: %s",
                 entries[1], entries[2], tostring(m)))
-            -- the shorter suffix subsumes the longer entry either way
+            -- The shorter suffix subsumes the longer entry either way
             for _, v in ipairs(entries) do
                 assert(m(v .. ":80"), string.format(
                     "%q not matched by {%q, %q}", v, entries[1], entries[2]))
@@ -646,7 +646,7 @@ return function(T)
         assert(entry and entry.msg:find("^bad(", 1, true), string.format(
             "the invalid pattern was not reported, newest event is %q",
             entry and entry.msg or "<none>"))
-        -- the remaining patterns still compile and match
+        -- The remaining patterns still compile and match
         assert(m("10.0.0.1:80"))
         assert(not m("192.168.1.1:80"))
     end)
@@ -847,7 +847,7 @@ return function(T)
     -- rule.resolve and rule.loopback dispatch to route_/route6_/resolve_,
     -- which read their tables from _G. withtables installs exactly the given
     -- ones for the duration of the call and restores the previous set
-    -- afterwards, so a failing case cannot leak state into its neighbours.
+    -- afterward, so a failing case cannot leak state into its neighbors.
     local DECISION_TABLES = {
         "redirect", "redirect6", "redirect_name",
         "route", "route6", "route_default",
@@ -1002,7 +1002,7 @@ return function(T)
             tostring(t[1][1]), tostring(t[2][1])))
         assert(math.type(t[1][1]) == math.type(2), "an integer weight became a float")
         assert(t[1][2] == a and t[2][2] == b, "the actions were replaced")
-        -- a second instance over the same entries sees the same ratios
+        -- A second instance over the same entries sees the same ratios
         local calls = { 0, 0 }
         t[1][2] = function() calls[1] = calls[1] + 1 end
         t[2][2] = function() calls[2] = calls[2] + 1 end
@@ -1303,7 +1303,7 @@ return function(T)
         env.secrets = { ["alice"] = "s3cr3t" }
         assert(mod.resolve(AUTH_ADDR, "mallory", "s3cr3t") == nil,
             "an unknown username must be rejected")
-        -- no credentials at all: SOCKS4 without a user ID, SOCKS5 without the
+        -- No credentials at all: SOCKS4 without a user ID, SOCKS5 without the
         -- username/password method, HTTP without Proxy-Authorization
         assert(mod.resolve(AUTH_ADDR) == nil,
             "a request without credentials must be rejected")
@@ -1535,7 +1535,7 @@ return function(T)
     --
     -- ruleset.resolve is reached with a SOCKS5 DOMAINNAME (RFC 1928, 5: a
     -- length-prefixed byte string) or an HTTP CONNECT request-target, neither
-    -- of which the server validates, with the port appended. A host name holds
+    -- of which the server validates, with the port appended. A hostname holds
     -- letters, digits, hyphens and dots (RFC 1035, 2.3.1; RFC 1123, 2.1) and an
     -- IPv6 literal is only unambiguous in brackets (RFC 3986, 3.2.2), so
     -- anything else forms no "host:port" authority and every site that reads
@@ -1543,22 +1543,22 @@ return function(T)
 
     -- Addresses a client can produce that name no reachable host
     local MALFORMED_ADDRS = {
-        "a:b:80",               -- a colon in the name
-        "2001:db8::7:80",       -- an IPv6 literal sent as a domain name
+        "a:b:80",               -- A colon in the name
+        "2001:db8::7:80",       -- An IPv6 literal sent as a domain name
         "a:b:c:d:e:80",         -- several colons
-        "evil.example:9999:80", -- a name carrying a port of its own
-        "host::80",             -- a trailing colon
-        ":host:80",             -- a leading colon
-        ":80",                  -- an empty name
-        "[foo]:80",             -- brackets around something not an IPv6 literal
-        "[2001:db8::7:80",      -- an unterminated bracket
-        "noport",               -- a request-target with no port at all
+        "evil.example:9999:80", -- A name carrying a port of its own
+        "host::80",             -- A trailing colon
+        ":host:80",             -- A leading colon
+        ":80",                  -- An empty name
+        "[foo]:80",             -- Brackets around something not an IPv6 literal
+        "[2001:db8::7:80",      -- An unterminated bracket
+        "noport",               -- A request-target with no port at all
     }
 
     T:test("resolve decides a malformed client name instead of raising", function()
         local mod, env, forwarded = newruleset(false)
         local matched, defaulted = 0, 0
-        -- a chain that matches nothing, only counts: a malformed address must
+        -- A chain that matches nothing, only counts: a malformed address must
         -- not reach a rule, and must not become a match for one either
         env.redirect_name = {
             { function(_) matched = matched + 1 end },
@@ -1572,7 +1572,7 @@ return function(T)
                 addr, tostring(ret)))
             assert(ret == nil, string.format(
                 "decide.resolve(%q) must reject, got %q", addr, tostring(ret)))
-            -- the whole callback, not just the decision function
+            -- The whole callback, not just the decision function
             ok, ret = pcall(mod.resolve, addr)
             assert(ok, string.format("resolve(%q) raised: %s",
                 addr, tostring(ret)))
@@ -1604,15 +1604,15 @@ return function(T)
         }
         env.route_default = { rule.direct() }
         local cases = {
-            -- a name no rule claims falls through to the default route
+            -- A name no rule claims falls through to the default route
             { "plain.example:80",   "plain.example:80" },
-            -- a name a rule rejects is still rejected
+            -- A name a rule rejects is still rejected
             { "blocked.example:80", nil },
             -- _G.hosts maps a name into the address-based tables
             { "mapped.example:80",  "127.0.0.1:8080" },
-            -- an IPv4 literal sent as a domain name still reaches _G.route
+            -- An IPv4 literal sent as a domain name still reaches _G.route
             { "192.0.2.7:80",       "192.0.2.7:80" },
-            -- a bracketed IPv6 literal is a valid authority: _G.route6 decides
+            -- A bracketed IPv6 literal is a valid authority: _G.route6 decides
             { "[2001:db8::7]:80",   nil },
             -- ... and an address outside it still takes the default route
             { "[2001:db9::7]:80",   "[2001:db9::7]:80" },
@@ -1634,7 +1634,7 @@ return function(T)
         env.redirect_name = {
             { match.any(), rule.direct(), "tagged" },
         }
-        -- a newline is as legal in a DOMAINNAME as any other byte, and
+        -- A newline is as legal in a DOMAINNAME as any other byte, and
         -- string.format("%q") spells it as a backslash and a real newline
         local FORGED = "\nE 1970-01-01T00-00-00+0000 forged.c-1 forged line"
         local tagged = "evil.example" .. FORGED .. ":80"
@@ -1650,7 +1650,7 @@ return function(T)
         assert(printed.n == 2 and not printed[2]:find("\n", 1, true),
             string.format("a rejection must log one line, got %d: %q",
                 printed.n, tostring(printed[2])))
-        -- the rejection is a routine event, recorded like any other decision
+        -- The rejection is a routine event, recorded like any other decision
         local entry = env.recent_events:get(1)
         assert(entry and entry.msg:find("invalid address", 1, true),
             string.format("expected the rejection recorded, got %q",
@@ -1695,7 +1695,7 @@ return function(T)
             assert(dst == "10.0.0.4:8080", string.format(
                 "%q must take the mapped route, got %q", addr, tostring(dst)))
         end
-        -- an unmapped name still falls through, and keeps the spelling the
+        -- An unmapped name still falls through, and keeps the spelling the
         -- client sent: a trailing dot also tells the resolver not to apply
         -- its search list
         for _, addr in ipairs({
@@ -1718,7 +1718,7 @@ return function(T)
             assert(dst == "10.0.0.4:8080", string.format(
                 "%q must take the IPv4 route, got %q", addr, tostring(dst)))
         end
-        -- an address that is not a literal at all is still a name
+        -- An address that is not a literal at all is still a name
         local dst = mod.decide.resolve("192.0.2.7.9:80")
         assert(dst == "192.0.2.7.9:80", string.format(
             "a non-literal must fall through unchanged, got %q", tostring(dst)))
@@ -1791,7 +1791,7 @@ return function(T)
     local BENCH_ITERS = 100000
     local CHAIN_LEN   = 16
 
-    -- redirect chain: string-address matchers (each rule calls splithostport)
+    -- Redirect chain: string-address matchers (each rule calls splithostport)
     T:bench("decide.route redirect chain", BENCH_ITERS, function()
         local saved_redirect      = _G.redirect
         local saved_route         = _G.route

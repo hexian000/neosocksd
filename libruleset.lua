@@ -2,15 +2,14 @@
 -- This code is licensed under MIT license (see LICENSE for details)
 
 -- [[ libruleset.lua: ruleset and RPC facilities ]] --
--- A live view over neosocksd.config(), never a snapshot: a "config" chunk (-c)
--- requires this module while the table it returns has not been applied yet, and
--- a reload replaces the configuration again later, so a table captured here
--- would answer with the pre-config values for the life of the process. Every
--- read reaches the configuration that is in effect right now.
+-- Read the current configuration through neosocksd.config(). A "config" chunk
+-- (-c) can require this module before its returned table is applied, and a
+-- reload can replace that configuration later. Capturing a table here would
+-- retain the earlier values; this view reads the effective value each time.
 --
--- The view is kept in an upvalue as well as published as _G.config: a ruleset
--- that assigns its own snapshot to the global must not silently turn the reads
--- below -- the credential policy among them -- back into stale ones.
+-- Keep a local reference as well as publishing _G.config. Assigning a snapshot
+-- to the global must not make this module's reads, including its credential
+-- policy, depend on stale values.
 local getconfig = neosocksd.config
 local config = setmetatable({}, {
     __name = "config",
@@ -35,7 +34,7 @@ local function printf(...)
 end
 _G.printf = printf
 
--- a fixed-length layout conforming to both ISO 8601 and RFC 3339
+-- A fixed-length layout conforming to both ISO 8601 and RFC 3339
 local function format_timestamp(t)
     local s = os.date("%FT%T%z", math.floor(t))
     return s:sub(1, -3) .. ":" .. s:sub(-2, -1)
@@ -136,7 +135,7 @@ function rlist:new(cap, t)
     t = t or {}
     local n = #t
     if n > cap then
-        -- seeding is equivalent to pushing each element in order, so an
+        -- Seeding is equivalent to pushing each element in order, so an
         -- over-long seed keeps the newest cap elements and drops the rest
         table.move(t, n - cap + 1, n, 1)
         for i = cap + 1, n do
@@ -212,7 +211,7 @@ _G.rlist = rlist
 -- Renders a string as a quoted literal for a log line. string.format's "%q"
 -- escapes every byte that would otherwise break the line except the newline,
 -- which it writes as a backslash followed by a real newline: one such byte in
--- a client-supplied name or user name would end the log line there and let the
+-- a client-supplied name or username would end the log line there and let the
 -- peer append lines of its own.
 local function quoted(s)
     return (strformat("%q", s):gsub("\\\n", "\\n"))
@@ -435,7 +434,7 @@ local function runchain_(t, ...)
     return nil
 end
 
--- routing decision functions (forward-declared): each returns the resolved
+-- Routing decision functions (forward-declared): each returns the resolved
 -- "addr, proxyN, ..., proxy1" or nil to reject
 local default_, route_, route6_, resolve_
 
@@ -528,27 +527,22 @@ function match.any(...)
     end
 end
 
--- A host name is case-insensitive and a trailing dot only spells out the
--- implicit root label (RFC 1034, RFC 4343), so "foo.INTERNAL", "foo.internal."
--- and "foo.internal" all name the same host. match.exact/host/domain/
--- domaintree and the _G.hosts lookup in resolve_() therefore fold every name
--- to one spelling before comparing or indexing it -- the compiled match
--- table/tree as well as the incoming address, since normalizing one side alone
--- still misses -- so that a request can't dodge a reject/redirect rule by
--- spelling its target differently.
--- The case fold is ASCII-only, the way RFC 4343 defines name comparison.
--- string.lower() would fold through tolower(3), which follows the process
--- locale (the daemon calls setlocale(LC_ALL, "")): in a locale where "I" does
--- not fold to "i" (Turkish) it stops folding exactly the spellings these
--- matchers exist to catch, and a mapping outside 0-255 substitutes a different
--- byte instead. This is the call the C side already makes with
--- utils/ctype_ascii.h.
+-- Hostnames are case-insensitive, and a trailing dot denotes the implicit root
+-- label (RFC 1034, RFC 4343). Thus "foo.INTERNAL", "foo.internal.", and
+-- "foo.internal" name the same host. Normalize both configured match tables
+-- and incoming addresses before comparison or lookup so alternate spellings
+-- cannot bypass reject or redirect rules. This applies to match.exact, host,
+-- domain, domaintree, and the _G.hosts lookup in resolve_().
+-- Fold ASCII letters only, as RFC 4343 requires. string.lower() uses the
+-- process locale through tolower(3), so it can miss ASCII equivalents such as
+-- "I" and "i" in Turkish or substitute another byte for a mapping outside
+-- 0-255. The C implementation uses utils/ctype_ascii.h for the same reason.
 local lower_replacement = {}
 for b = string.byte("A"), string.byte("Z") do
     lower_replacement[string.char(b)] = string.char(b + 0x20)
 end
 
--- folds a bare host name
+-- Folds a bare hostname
 local function foldname(name)
     name = name:gsub("[A-Z]", lower_replacement)
     if name:endswith(".") then
@@ -558,7 +552,7 @@ local function foldname(name)
 end
 
 -- Folds the host part of a "host:port" address in place: the root dot can
--- only be the last byte of a host name, so it stands directly before the port
+-- only be the last byte of a hostname, so it stands directly before the port
 -- separator. Rewriting in place keeps an IPv6 literal's brackets, which
 -- splitting and rejoining would drop. Ports and IP-literal digits/separators
 -- are unaffected, so this is safe for an "ip:port" literal as well.
@@ -655,7 +649,7 @@ function match.domain(s)
             local seg = path[i]
             local sub = t[seg]
             if sub == true then
-                -- a shorter suffix already in the tree subsumes this entry
+                -- A shorter suffix already in the tree subsumes this entry
                 t = nil
                 break
             end
@@ -665,7 +659,7 @@ function match.domain(s)
             end
             t = sub
         end
-        -- in the reverse order an existing subtree is simply replaced by the
+        -- In the reverse order an existing subtree is simply replaced by the
         -- terminal true, which subsumes every entry that was under it
         if t then
             t[path[1]] = true
@@ -674,11 +668,10 @@ function match.domain(s)
     return match.domaintree(tree)
 end
 
--- Note: match.domaintree() folds only the queried address, not `tree` itself
--- -- a manually-constructed tree (as opposed to one built by match.domain()
--- above, which already folds) should use lowercase keys to match
--- case-insensitively. A trailing dot needs no such care: splitting a name
--- into labels drops the empty root label, so no tree entry can spell it out.
+-- match.domaintree() normalizes the queried address but leaves `tree` unchanged.
+-- Use lowercase keys in manually constructed trees; match.domain() already
+-- normalizes the trees it builds. Splitting a name into labels drops the empty
+-- root label, so a trailing dot needs no special handling in the tree.
 function match.domaintree(tree)
     if type(tree) ~= "table" then
         error("domain tree should be a table", 2)
@@ -720,7 +713,7 @@ function match.pattern(s)
     end
 end
 
--- provide basic compatibility for widely-used escape sequences
+-- Provide basic compatibility for widely-used escape sequences
 local escape_replacement = {
     ["\\d"] = "[0-9]",
     ["\\D"] = "[^0-9]",
@@ -840,7 +833,7 @@ end
 function rule.resolve()
     return function(addr)
         -- await.resolve takes a bare hostname and returns a bare IP literal,
-        -- so the port has to be split off first and joined back afterwards
+        -- so the port has to be split off first and joined back afterward
         local host, port = splithostport(addr)
         local ip = await.resolve(host)
         if not ip then
@@ -943,7 +936,7 @@ function lb.iwrr(t, cyclesize)
     if max == 0 then
         return function(...) end
     end
-    -- normalize into copies: the caller keeps its declared weights, which a
+    -- Normalize into copies: the caller keeps its declared weights, which a
     -- second lb.iwrr over the same entries, or a renderer, still reads back
     local active = {}
     for _, v in ipairs(t) do
@@ -1040,7 +1033,7 @@ end
 -- resolve_() is reached with a name the client chose: a SOCKS5 DOMAINNAME is a
 -- length-prefixed byte string (RFC 1928, 5) and an HTTP CONNECT request-target
 -- is not validated before the ruleset sees it either, so the address is that
--- byte string with the port appended. A host name is letters, digits, hyphens
+-- byte string with the port appended. A hostname is letters, digits, hyphens
 -- and dots (RFC 1035, 2.3.1; RFC 1123, 2.1), so it never holds a colon, and an
 -- IPv6 literal is only unambiguous in brackets (RFC 3986, 3.2.2). A name
 -- breaking either rule forms no "host:port" authority, and splithostport()
@@ -1179,7 +1172,7 @@ local function with_authenticate(f)
     end
 end
 
--- wrap a decision function to forward the request via await.forward()
+-- Wrap a decision function to forward the request via await.forward()
 local function forwarding(decide)
     return function(addr)
         return await.forward(decide(addr))
@@ -1190,16 +1183,16 @@ ruleset.resolve = with_authenticate(forwarding(resolve_))
 ruleset.route = with_authenticate(forwarding(route_))
 ruleset.route6 = with_authenticate(forwarding(route6_))
 
--- the routing decision functions (return a decision; do not forward)
+-- The routing decision functions (return a decision; do not forward)
 ruleset.decide = {
     resolve = resolve_,
     route = route_,
     route6 = route6_,
 }
 
--- forward `addr` through each proxy chain until one connects; each chain is a
--- proxy-URI list (empty = direct). returns true on success, false if every
--- chain fails (the request is then rejected by policy).
+-- Try each proxy chain for `addr` until one connects. Each chain is a list of
+-- proxy URIs; an empty list means a direct connection. Return true on success,
+-- or false if all chains fail, in which case the request is rejected by policy.
 function ruleset.failover(addr, chains)
     for _, chain in ipairs(chains) do
         if await.forward(addr, table.unpack(chain)) then

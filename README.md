@@ -5,7 +5,7 @@
 [![Downloads](https://img.shields.io/github/downloads/hexian000/neosocksd/total.svg)](https://github.com/hexian000/neosocksd/releases)
 [![Release](https://img.shields.io/github/release/hexian000/neosocksd.svg?style=flat)](https://github.com/hexian000/neosocksd/releases)
 
-A fast, lightweight SOCKS/HTTP proxy server written in C, with an optional Lua ruleset engine for per-connection routing, load balancing and live reconfiguration. Ships with `agent.lua`, a module for building an autonomous overlay network across multiple LANs.
+neosocksd is a fast, lightweight SOCKS/HTTP proxy server written in C. Its optional Lua ruleset engine supports per-connection routing, load balancing, and live reconfiguration. The included `agent.lua` module builds an autonomous overlay network across multiple LANs.
 
 Status: **Stable**
 
@@ -28,13 +28,13 @@ Status: **Stable**
 
 ## Features
 
-- **Protocols**: [SOCKS4](https://www.openssh.com/txt/socks4.protocol)/[SOCKS4A](https://www.openssh.com/txt/socks4a.protocol), SOCKS5 ([RFC 1928](https://datatracker.ietf.org/doc/html/rfc1928), with [RFC 1929](https://datatracker.ietf.org/doc/html/rfc1929) auth), HTTP/1.1 `CONNECT` ([RFC 9110 §9.3.6](https://datatracker.ietf.org/doc/html/rfc9110#section-9.3.6)), plain TCP port forwarding, and Linux transparent proxying ([TPROXY](https://docs.kernel.org/networking/tproxy.html)).
+- **Protocols**: [SOCKS4](https://www.openssh.com/txt/socks4.protocol)/[SOCKS4A](https://www.openssh.com/txt/socks4a.protocol), SOCKS5 ([RFC 1928](https://datatracker.ietf.org/doc/html/rfc1928), with [RFC 1929](https://datatracker.ietf.org/doc/html/rfc1929) authentication), HTTP/1.1 `CONNECT` ([RFC 9110 §9.3.6](https://datatracker.ietf.org/doc/html/rfc9110#section-9.3.6)), plain TCP port forwarding, and Linux transparent proxying ([TPROXY](https://docs.kernel.org/networking/tproxy.html)).
 - **Fast and small**: 10+ Gbps per x86 core on Linux with `--pipe` (measured in 2024); <800 KiB executable on most platforms\*.
-- **Lua ruleset**: resolve, route, authenticate and load-balance every connection in Lua, with built-in async I/O and RPC helpers.
-- **RESTful API**: live stats, Prometheus metrics, and hot-reloading of the ruleset and Lua modules without a restart.
+- **Lua ruleset**: resolve, route, authenticate, and load-balance connections in Lua, with built-in asynchronous I/O and RPC helpers.
+- **RESTful API**: live statistics, Prometheus metrics, and ruleset and Lua module updates without restarting the server.
 - **Proxy chains**: forward outbound connections through a chain of SOCKS4A/SOCKS5/HTTP upstreams.
-- **IPv6**: supported in both forwarding and resolving; a name resolving to IPv4 and IPv6 addresses is dialed with Happy Eyeballs ([RFC 8305](https://datatracker.ietf.org/doc/html/rfc8305)).
-- **Portable**: ISO C11 and POSIX.1-2008; cross-compiles for Android (NDK) and Windows (MSYS2), see [m.sh](m.sh).
+- **IPv6**: supported for forwarding and name resolution; names resolving to both IPv4 and IPv6 addresses use Happy Eyeballs ([RFC 8305](https://datatracker.ietf.org/doc/html/rfc8305)).
+- **Portable**: ISO C11 and POSIX.1-2008, with cross-compilation for Android (NDK) and Windows (MSYS2). See [m.sh](m.sh).
 - **Legacy SOCKS5 commands**, off by default and available in plain proxy mode only (not with `-r`/`-x`): BIND (`--enable-socks5-bind`) and UDP ASSOCIATE (`--enable-socks5-udp`).
 - **No built-in encryption** — pair with external tools for transport security. Authentication is basic (plaintext credentials) only.
 
@@ -75,8 +75,8 @@ sudo ./neosocksd --pipe -d -u nobody: --max-sessions 10000 --max-startups 60:30:
     -t 15 -l :80 -f : -r lb.lua --api 127.0.1.1:9080
 ```
 
-- `--tproxy` takes each destination from the intercepted socket, so it is always an address literal: only `ruleset.route` (IPv4) and `ruleset.route6` (IPv6) are consulted, never `ruleset.resolve`, and no credentials are passed. With no ruleset loaded, the connection goes to its original destination.
-- `-f <address>` forwards every accepted connection to one fixed destination. A bare `:` names no destination, leaving the choice to the ruleset per connection — that turns forward mode into a load balancer, so it needs `-r` (or `-c`).
+- `--tproxy` reads the destination address from the intercepted socket. It calls `ruleset.route` for IPv4 or `ruleset.route6` for IPv6, with no credentials. It does not call `ruleset.resolve`. Without a ruleset, the connection uses its original destination.
+- `-f <address>` forwards every accepted connection to a fixed destination. Use a bare `:` to let the ruleset choose a destination per connection. This enables load balancing in forward mode and requires a ruleset loaded with `-r` or `-c`.
 - `--pipe` moves payload with `splice(2)` instead of copying it through userspace, at the cost of two extra file descriptors per session.
 
 ### Proxy Chains
@@ -92,9 +92,9 @@ Forward through an upstream chain, optionally exposing a different inbound proto
 
 ### Lua Ruleset
 
-A ruleset is a Lua script that implements callbacks such as `ruleset.resolve` and `ruleset.route`, returning where each connection should go: a direct destination, a proxy chain, or a rejection. See [API.md](API.md) for the callbacks and the Lua API, and the [Lua 5.5 Manual](https://www.lua.org/manual/5.5/manual.html) for the language.
+A ruleset is a Lua script whose callbacks, such as `ruleset.resolve` and `ruleset.route`, choose a destination or proxy chain for each connection, or reject it. See [API.md](API.md) for the callbacks and Lua API, and the [Lua 5.5 Manual](https://www.lua.org/manual/5.5/manual.html) for the language.
 
-Binary releases include `neosocksd.noarch.tar.gz` with `libruleset.lua`, `agent.lua`, the `example/` scripts, and `neosocksd.lua` — a stub that declares the built-in API for editors and linters and is never loaded at runtime. Deploy `neosocksd` alongside `libruleset.lua`.
+Binary releases include `neosocksd.noarch.tar.gz`, which contains `libruleset.lua`, `agent.lua`, the `example/` scripts, and `neosocksd.lua`. The last file declares the built-in API for editors and linters; do not load it at runtime. Deploy `neosocksd` alongside `libruleset.lua`.
 
 ```sh
 # Simple rule table
@@ -163,9 +163,9 @@ See [API.md](API.md#restful-api) for every endpoint.
 
 ### Deployment Notes
 
-A single instance is the normal deployment: one core with `--pipe` relays more
-than most links carry. The notes below cover scaling and resource-constrained
-deployments.
+A single instance is sufficient for most deployments: one core with `--pipe`
+can relay more traffic than most links carry. The following options support
+scaling and deployments with limited resources.
 
 - **Scaling out.** The accept loop, both handshakes, the ruleset and outbound
   dialing run on one thread; only relayed payload is offloaded. In a build with
@@ -173,12 +173,12 @@ deployments.
   payload on `n` dedicated I/O threads. To put the control path on more cores,
   run several independent instances; on Linux 3.9+, `--reuseport` lets them
   share one listening port and the kernel spreads connections across them.
-  Instances share nothing — each has its own Lua state, limits and counters,
-  and `--api` reaches whichever one the kernel picks — so give each its own
-  `--api` address and update or scrape them individually.
+  Each instance has its own Lua state, limits, and counters. If instances share
+  an API address, the kernel chooses which one receives each connection. Give
+  each instance a separate `--api` address to update or scrape it individually.
 - **Power-Constrained Deployment.** An idle neosocksd performs no periodic work:
   an established relay carries no timer, and with no ruleset tick armed the event
-  loop blocks indefinitely. What still wakes it is configured by you: a
+  loop blocks indefinitely. Configured sources of wakeups include a
   `neosocksd.setinterval(n)` tick (every shipped example ruleset arms one at
   60 s; leave it out if your ruleset has no periodic work), `agent.lua`'s peer
   probes, and TCP keepalive on idle connections (tune `tcp_keepidle`,
@@ -204,16 +204,16 @@ Set up on each node:
 1. Start neosocksd with the API enabled.
 2. Load `libruleset.lua` and `agent.lua` (see [example/ruleset.lua](example/ruleset.lua)).
 
-The agent maintains peer state and relay paths from there. Peer discovery needs
-the API reachable between nodes, so it cannot stay on loopback: give it a VPN or
-private LAN link between the nodes (see the [security note](#restful-api)).
+The agent then maintains peer state and relay paths. Peer discovery requires
+API access between nodes, so a loopback address is insufficient. Connect the
+nodes through a VPN or private LAN (see the [security note](#restful-api)).
 
 
 ## Installation
 
 ### Runtime Dependencies
 
-**Statically linked setup**: Download a `-static` build from the [Releases](https://github.com/hexian000/neosocksd/releases) section — no additional runtime dependencies are needed. Such a build cannot be relied on to `require` a binary Lua module (a C `?.so` on `package.cpath`): on musl the static libc's `dlopen` is a stub that always fails, and on glibc it succeeds only by mapping the dynamic loader and a second `libc.so.6` into the process — restoring the very dependency a static build exists to avoid. Pure Lua modules, the ruleset and everything it hot-reloads included, are unaffected.
+**Statically linked setup**: Download a `-static` build from [Releases](https://github.com/hexian000/neosocksd/releases). No additional runtime dependencies are needed. Loading binary Lua modules (C `?.so` files on `package.cpath`) with `require` is unreliable in these builds: musl's static `dlopen` always fails, while glibc loads the dynamic loader and a second `libc.so.6`, reintroducing a runtime dependency. Pure Lua modules, including rulesets and modules loaded through live updates, are unaffected.
 
 **Dynamically linked setup**: Install the following runtime dependencies.
 
@@ -251,7 +251,7 @@ cmake -DCMAKE_BUILD_TYPE="Release" \
 cmake --build . --parallel
 ```
 
-The binary lands in `bin/neosocksd`. Lua 5.3, 5.4 and 5.5 are all supported;
+The build produces `bin/neosocksd`. Lua 5.3, 5.4, and 5.5 are supported;
 without Lua, configure with `-DENABLE_RULESET=OFF` to build a plain proxy.
 Without c-ares, name resolution falls back to a blocking resolver.
 
@@ -293,6 +293,7 @@ Run `python3 scripts/format.py .` (or `./m.sh fmt`) before committing.
 ## Credits
 
 Thanks to:
+
 - [libev](http://software.schmorp.de/pkg/libev.html)
 - [Lua](https://www.lua.org/)
 - [c-ares](https://c-ares.org/)

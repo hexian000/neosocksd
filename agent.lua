@@ -1,15 +1,15 @@
 -- neosocksd (c) 2023-2026 He Xian <hexian000@outlook.com>
 -- This code is licensed under MIT license (see LICENSE for details)
 
--- [[ agent.lua: implements peer discovery and connection relay based on RPC ]] --
+-- [[ agent.lua: RPC-based peer discovery and connection relaying ]] --
 _G.libruleset = require("libruleset")
 
 local agent = {}
 agent.running = true
 
--- a hot reload (/ruleset/update?module=agent) re-runs this chunk while
--- _G.agent still points at the previous instance: compatible fields are
--- migrated from it below, and main() stops its mainloop
+-- A hot reload (/ruleset/update?module=agent) runs this chunk while _G.agent
+-- still references the previous instance. Migrate compatible fields below;
+-- main() stops the previous instance's mainloop.
 agent.api_endpoint = table.get(_G.agent, "api_endpoint") or "127.0.0.1:9080"
 -- agent.peername = "peer0"
 agent.peername = table.get(_G.agent, "peername")
@@ -38,35 +38,35 @@ agent.INTERNAL_DOMAIN         = ".internal"
 agent.RELAY_DOMAIN            = ".relay.neosocksd.internal"
 
 agent.BOOTSTRAP_DELAY         = 10
--- adaptive probe interval: reset to MIN on any change or probe miss,
+-- Adaptive probe interval: reset to MIN on any change or probe miss,
 -- exponentially back off to MAX when the topology is quiescent
 -- (jitter +/-10% applied each round)
 agent.PROBE_INTERVAL_MIN      = 10
 agent.PROBE_INTERVAL_MAX      = 600
--- while the data plane is carrying traffic, the interval is capped at
+-- While the data plane is carrying traffic, the interval is capped at
 -- ACTIVE so that a failing conn is detected promptly instead of
 -- blackholing connections for up to MAX; an idle mesh still backs off
 agent.PROBE_INTERVAL_ACTIVE   = 60
 agent.PROBE_BACKOFF           = 1.5
 agent.PROBE_JITTER            = 0.1
 
--- treat a conn as lost only after this many consecutive failed probes, so a
+-- Treat a conn as lost only after this many consecutive failed probes, so a
 -- transient outage (e.g. a peer restarting) does not flap the route
 agent.CONN_FAILURE_LIMIT      = 2
--- windowed minimum RTT window size in seconds
+-- Windowed minimum RTT window size in seconds
 agent.RTT_WINDOW              = 600
--- only switch the chosen route when a candidate is at least this much faster
+-- Only switch the chosen route when a candidate is at least this much faster
 agent.ROUTE_HYSTERESIS        = 0.2
--- expire a peer entry when its owner's wall-clock timestamp is older than
+-- Expire a peer entry when its owner's wall-clock timestamp is older than
 -- this threshold. Requires accurate system clock (NTP).
 agent.PEERDB_EXPIRY_TIME      = 3600
--- additional tolerance for clock skew between peers (wall-clock based)
+-- Additional tolerance for clock skew between peers (wall-clock based)
 agent.PEERDB_EXPIRY_TOLERANCE = 600
 
 agent.verbose                 = table.get(_G.agent, "verbose")
 -- nil or <0 refuses to relay; 0 relays freely; >0 relays with a transit cost
 agent.relay_cost              = table.get(_G.agent, "relay_cost")
--- optional callback invoked after every maintenance round
+-- Optional callback invoked after every maintenance round
 agent.on_updated              = table.get(_G.agent, "on_updated")
 
 -- Renders a value as a quoted literal for a message. string.format's "%q"
@@ -84,12 +84,10 @@ local function oneline(err)
     return err:match("^(.-)\n") or err
 end
 
--- The fold covers the ASCII letters and nothing else: an octet in 0x41-0x5A
--- matches its counterpart in 0x61-0x7A, while every other octet -- 0xdd and
--- 0xfd among them -- matches only itself (RFC 4343). string.lower maps each
--- byte through tolower(3), which follows LC_CTYPE and is therefore a different
--- mapping under any locale whose case table is not ASCII-invariant, so the
--- range is spelled out here instead.
+-- Fold only ASCII letters: bytes in 0x41-0x5A match their counterparts in
+-- 0x61-0x7A; all other bytes, including 0xdd and 0xfd, match only themselves
+-- (RFC 4343). Define the range explicitly because string.lower uses the
+-- locale-dependent tolower(3), whose mapping can differ from ASCII.
 local ASCII_LOWER = {}
 for b = string.byte("A"), string.byte("Z") do
     ASCII_LOWER[string.char(b)] = string.char(b + 0x20)
@@ -99,7 +97,7 @@ local function asciilower(s)
     return (s:gsub("[A-Z]", ASCII_LOWER))
 end
 
--- Host names are case-insensitive and a trailing dot only spells out the
+-- Hostnames are case-insensitive and a trailing dot only spells out the
 -- implicit root label (RFC 4343, RFC 1034), so every name is folded before it
 -- is compared or used as an index -- the advertised host list as well as the
 -- incoming request, since normalizing one side alone still misses. Otherwise
@@ -116,14 +114,14 @@ local function foldname(name)
     return name
 end
 
--- windowed minimum filter (Kathleen Nichols, 2012)
+-- Windowed minimum filter (Kathleen Nichols, 2012)
 -- win: array used as a monotone deque of {rtt, expiry} pairs
 local function winmin_update(win, rtt, now)
-    -- expire entries from the front
+    -- Expire entries from the front
     while win[1] and win[1].expiry <= now do
         table.remove(win, 1)
     end
-    -- drop dominated entries from the back
+    -- Drop dominated entries from the back
     local n = #win
     while n > 0 and win[n].rtt >= rtt do
         win[n] = nil
@@ -152,9 +150,9 @@ local function dijkstra(peerdb, source)
 
     if not nodes[source] then return {} end
 
-    -- the routing metric is lexicographic (cost, rtt): a path's total relay
+    -- The routing metric is lexicographic (cost, rtt): a path's total relay
     -- cost dominates, and RTT only decides among equal-cost paths. Both are
-    -- additive and non-negative, so Dijkstra's greedy extraction still holds.
+    -- additive and nonnegative, so Dijkstra's greedy extraction still holds.
     local cost, rtt, prev, visited = {}, {}, {}, {}
     for node, _ in pairs(nodes) do
         cost[node] = math.huge
@@ -166,7 +164,7 @@ local function dijkstra(peerdb, source)
     rtt[source] = 0
 
     while true do
-        -- extract the unvisited node with the smallest (cost, rtt)
+        -- Extract the unvisited node with the smallest (cost, rtt)
         local min_cost, min_rtt, u = math.huge, math.huge, nil
         for node, _ in pairs(nodes) do
             if not visited[node] then
@@ -177,13 +175,13 @@ local function dijkstra(peerdb, source)
             end
         end
 
-        -- all nodes visited or remaining nodes unreachable
+        -- All nodes visited or remaining nodes unreachable
         if not u or min_cost == math.huge then break end
         visited[u] = true
 
-        -- update neighbor nodes' distance
+        -- Update neighbor nodes' distance
         local u_info = peerdb[u]
-        -- transit through u is governed by its relay_cost; the source is exempt
+        -- Transit through u is governed by its relay_cost; the source is exempt
         -- as it relays nothing of its own. relaying is opt-in: nil or <0 refuses
         -- (edges not relaxed, so u can still be an endpoint); >0 adds to the cost
         local rc = u_info and u_info.relay_cost
@@ -196,7 +194,7 @@ local function dijkstra(peerdb, source)
                 if not visited[v] then
                     local altcost = cost[u] + penalty
                     local altrtt = rtt[u] + weight
-                    -- lower cost always wins; equal cost is decided by RTT
+                    -- Lower cost always wins; equal cost is decided by RTT
                     if altcost < cost[v] or
                         (altcost == cost[v] and altrtt < rtt[v]) then
                         cost[v] = altcost
@@ -208,7 +206,7 @@ local function dijkstra(peerdb, source)
         end
     end
 
-    -- build relay paths
+    -- Build relay paths
     local paths = {}
     for node, _ in pairs(nodes) do
         if node ~= source and cost[node] < math.huge then
@@ -219,7 +217,7 @@ local function dijkstra(peerdb, source)
                 n = n + 1
                 curr = prev[curr]
             end
-            -- report the real RTT, not the cost-inflated routing metric
+            -- Report the real RTT, not the cost-inflated routing metric
             paths[node] = { path = path, rtt = rtt[node] }
         end
     end
@@ -235,11 +233,11 @@ local function build_index(peerdb, prev)
             hosts[foldname(host)] = peername
         end
     end
-    -- group direct conns by neighbor peername
+    -- Group direct conns by neighbor peername
     local bypeer = {}
     local selfinfo = peerdb[agent.peername] or {}
     for connid, conninfo in pairs(selfinfo.conns or {}) do
-        -- the advertised self entry may lag behind a config change: a conn
+        -- The advertised self entry may lag behind a config change: a conn
         -- that no longer exists locally cannot be dialed and must not
         -- produce a route
         local conn = agent.conns[connid]
@@ -250,14 +248,14 @@ local function build_index(peerdb, prev)
                 cands = {}
                 bypeer[name] = cands
             end
-            -- a conn with tolerated probe misses stays advertised for route
+            -- A conn with tolerated probe misses stays advertised for route
             -- stability, but local traffic prefers a healthy alternative
             local state = agent.conn_state[connid]
             local suspect = (state and state.fails) ~= nil
             cands[#cands + 1] = { conn = conn, rtt = conninfo.rtt, suspect = suspect }
         end
     end
-    -- pick the best conn per neighbor: healthy beats suspect, then lowest
+    -- Pick the best conn per neighbor: healthy beats suspect, then lowest
     -- RTT, with hysteresis toward the previous choice
     local peers = {}
     for name, cands in pairs(bypeer) do
@@ -274,7 +272,7 @@ local function build_index(peerdb, prev)
         local prevconn = prevroute and #prevroute.path == 1 and prevroute.conn
         if prevconn then
             for _, c in ipairs(cands) do
-                -- never retain a suspect conn over a healthy alternative
+                -- Never retain a suspect conn over a healthy alternative
                 if c.conn == prevconn and c.suspect == best.suspect and
                     best.rtt >= c.rtt * (1 - agent.ROUTE_HYSTERESIS) then
                     best = c -- improvement below threshold, keep the previous conn
@@ -300,7 +298,7 @@ end
 -- routes[peername] = { conn = conn, path = { peernameN, ..., peername2, peername1 }, rtt = rtt }
 local hosts, routes = build_index(_G.peerdb)
 
--- extracts subdomain from FQDN
+-- Extracts subdomain from FQDN
 local function subdomain(fqdn, domain)
     domain = foldname(domain)
     if fqdn:endswith(".") then
@@ -317,16 +315,16 @@ local function subdomain(fqdn, domain)
     return pre
 end
 
--- set to interrupt the mainloop sleep so the next round starts promptly
+-- Set to interrupt the mainloop sleep so the next round starts promptly
 local wakeup = false
 
--- the mainloop coroutine while it is parked waiting out a probe interval,
+-- The mainloop coroutine while it is parked waiting out a probe interval,
 -- and a generation counter so a timer left behind by an early wake retires
 -- quietly instead of cutting a later interval short
 local sleeping = nil
 local sleep_gen = 0
 
--- resume the parked mainloop, if any. Nothing else may resume it: the park
+-- Resume the parked mainloop, if any. Nothing else may resume it: the park
 -- is a plain coroutine.yield(), so whoever ends the interval -- its timer,
 -- agent.wake() or agent.stop() -- has to do it here.
 local function resume_sleeping()
@@ -336,7 +334,7 @@ local function resume_sleeping()
     end
     sleeping = nil
     if coroutine.status(co) ~= "suspended" then
-        -- the slot is claimed before the yield, so an interval whose timer
+        -- The slot is claimed before the yield, so an interval whose timer
         -- ended without ever suspending lands here; clearing it is enough,
         -- sleep_interval then skips the park
         return
@@ -352,7 +350,7 @@ function agent.wake()
     resume_sleeping()
 end
 
--- set when the data plane uses a mesh route; read-and-cleared each round
+-- Set when the data plane uses a mesh route; read-and-cleared each round
 local active = false
 
 local ERR_UNKNOWN_HOST = "unknown host"
@@ -362,7 +360,7 @@ local function resolve_internal(host, port)
     host = foldname(host)
     local peername = hosts[host]
     if not peername then
-        -- failed demand is evidence that the peerdb may be stale (e.g. the
+        -- Failed demand is evidence that the peerdb may be stale (e.g. the
         -- owner expired or a route was lost): wake the control loop so
         -- recovery is probed promptly instead of after a backed-off round
         agent.wake()
@@ -422,14 +420,14 @@ function agent.proxy(...)
             if i == 1 then
                 local proxyscheme, proxyaddr = proxy:match(PROXY_URI)
                 if not proxyscheme then
-                    -- the chain is built once, so name the offending URI
+                    -- The chain is built once, so name the offending URI
                     -- here instead of failing per request in the dialer
                     error(string.format("%q: invalid proxy URI", proxy))
                 end
                 local fqdn, port = splithostport(proxyaddr)
                 local sub = subdomain(fqdn, agent.INTERNAL_DOMAIN)
                 if not sub then
-                    -- only this hop is resolved by the mesh, so it has to
+                    -- Only this hop is resolved by the mesh, so it has to
                     -- name an internal host; the outer ones are dialed by
                     -- the peer and may be any address at all
                     error(string.format(
@@ -438,7 +436,7 @@ function agent.proxy(...)
                 end
                 local result, conn = resolve_internal(sub, port)
                 if not conn then
-                    -- a host this node advertises itself is resolved to
+                    -- A host this node advertises itself is resolved to
                     -- nothing at all, there being no conn to reach it over;
                     -- say so instead of formatting that nil
                     error(string.format("%s: %s", fqdn,
@@ -498,7 +496,7 @@ function agent.matcher(addr)
             return result, proxies:unpack()
         end
     end
-    -- resolve relay
+    -- Resolve relay
     if not (type(agent.relay_cost) == "number" and agent.relay_cost >= 0) then
         error(string.format("%s: relay disabled", quoted(fqdn))) -- break matching
     end
@@ -508,7 +506,7 @@ function agent.matcher(addr)
         sub = remain
         domain = agent.RELAY_DOMAIN
     else
-        -- the last label is a host name, not a peer name
+        -- The last label is a hostname, not a peer name
         sub = foldname(sub)
         peername = hosts[sub]
         domain = agent.INTERNAL_DOMAIN
@@ -516,7 +514,7 @@ function agent.matcher(addr)
     local route = routes[peername]
     if not route or #route.path ~= 1 then
         agent.wake()
-        -- a last label naming a host this mesh does not know resolves to no
+        -- A last label naming a host this mesh does not know resolves to no
         -- peer name at all; name the label instead of formatting that nil
         error(string.format("%s: %s", quoted(peername or sub),
             ERR_NOT_REACHABLE)) -- break matching
@@ -534,7 +532,7 @@ function agent.matcher(addr)
     end
 end
 
--- the chain dispatches through _G.agent so that rules which captured this
+-- The chain dispatches through _G.agent so that rules which captured this
 -- table (e.g. composite.subchain(agent, "chain")) keep routing via the
 -- newest instance after a hot reload replaces the module
 agent.chain = { { function(...)
@@ -561,12 +559,12 @@ local function apply_delta(from, delta)
     local threshold = agent.PEERDB_EXPIRY_TIME + agent.PEERDB_EXPIRY_TOLERANCE
     for peer, data in pairs(delta) do
         if peer == agent.peername then
-            -- ignore updates to self; this node owns its own entry
+            -- Ignore updates to self; this node owns its own entry
         elseif type(data) == "table" and type(data.version) == "number" then
             local old = _G.peerdb[peer]
             local is_newer
             if not old then
-                -- guard against re-adding entries that are already expired
+                -- Guard against re-adding entries that are already expired
                 local age = now - (data.timestamp or 0)
                 is_newer = age <= threshold
             else
@@ -576,12 +574,12 @@ local function apply_delta(from, delta)
                         (not old.timestamp or data.timestamp > old.timestamp))
             end
             if is_newer then
-                -- clamp timestamps from the future to the local clock so a
+                -- Clamp timestamps from the future to the local clock so a
                 -- peer with a fast clock cannot outlive its expiry window
                 if type(data.timestamp) == "number" and data.timestamp > now then
                     data.timestamp = now
                 end
-                -- version bump proves the owner is alive and has new data
+                -- Version bump proves the owner is alive and has new data
                 _G.peerdb[peer] = data
                 changed = true
                 if agent.verbose then
@@ -589,7 +587,7 @@ local function apply_delta(from, delta)
                         peer, from, data.version,
                         data.timestamp and format_timestamp(data.timestamp) or "?")
                 end
-                -- an older-or-equal entry carries no fresher timestamp, so it
+                -- An older-or-equal entry carries no fresher timestamp, so it
                 -- is ignored: only the owner's version bump (with a new
                 -- wall-clock timestamp) can extend a peer's liveness
             end
@@ -612,7 +610,7 @@ local function expire()
     end
 end
 
--- a digest carries versions and timestamps: { [peername] = { v = version, t = timestamp } }
+-- A digest carries versions and timestamps: { [peername] = { v = version, t = timestamp } }
 local function build_digest()
     local digest = {}
     for peer, data in pairs(_G.peerdb) do
@@ -621,7 +619,7 @@ local function build_digest()
     return digest
 end
 
--- entries we hold that `digest` lacks or is behind on. `strict` decides the
+-- Entries we hold that `digest` lacks or is behind on. `strict` decides the
 -- boundary at equal versions: a pull response includes them (false) so
 -- anti-entropy can repair lost content, while a push offer excludes them
 -- (true) so a converged link carries nothing
@@ -653,11 +651,11 @@ local function next_version()
     -- versions are wall-clock seeded so that entries published after a
     -- restart supersede stale copies from previous boots that may still
     -- circulate in the network; max() keeps the version monotone while
-    -- the clock is stepped backwards
+    -- the clock is stepped backward
     return math.floor(math.max(ver + 1, time.unix()))
 end
 
--- scan a digest received from a peer: merge third-party timestamps and
+-- Scan a digest received from a peer: merge third-party timestamps and
 -- report whether the sender holds entries we are missing or behind on.
 -- `from` is the sender; its own timestamp is only refreshed by direct
 -- evidence (a successful probe), never by its self-reported digest.
@@ -678,11 +676,11 @@ local function inspect_digest(digest, from)
                 end
                 if peer ~= from and type(ts) == "number" and
                     (not entry.timestamp or ts > entry.timestamp) then
-                    -- clamp future timestamps to contain peer clock skew
+                    -- Clamp future timestamps to contain peer clock skew
                     entry.timestamp = ts > now and now or ts
                 end
             elseif ver then
-                -- skip entries that are already expired
+                -- Skip entries that are already expired
                 if type(ts) ~= "number" or now - ts <= threshold then
                     has_newer = true
                 end
@@ -694,7 +692,7 @@ end
 
 local probe_interval = agent.PROBE_INTERVAL_MIN
 
--- probe: cheap liveness check and RTT measurement; returns own digest so the
+-- Probe: cheap liveness check and RTT measurement; returns own digest so the
 -- caller can decide whether an rpc.sync is worth the extra round trip. The
 -- caller's digest is merged for third-party timestamps; data reconciliation
 -- is left to the caller-driven sync below.
@@ -708,7 +706,7 @@ function rpc.probe(peername, digest)
     return agent.peername, build_digest()
 end
 
--- bidirectional anti-entropy in one round-trip: the caller pushes entries it
+-- Bidirectional anti-entropy in one round-trip: the caller pushes entries it
 -- holds that we lack (`delta`) and sends its `digest`; we ingest the push and
 -- return entries the caller is missing. This is the only data-moving path, so
 -- a peer that cannot dial out (e.g. a passive hub) still syncs both ways from
@@ -735,14 +733,14 @@ local function probe_via(conn)
     if not ok then
         error(peername) -- holds the error message on failure
     end
-    -- every successful probe proves the remote peer is alive
+    -- Every successful probe proves the remote peer is alive
     do
         local entry = _G.peerdb[peername]
         if entry then
             entry.timestamp = time.unix()
         end
     end
-    -- reconcile in one round-trip: push entries the remote lacks and pull the
+    -- Reconcile in one round-trip: push entries the remote lacks and pull the
     -- ones we lack. inspect_digest merges third-party timestamps and reports
     -- whether the remote is ahead of us; delta_for(strict) is what we can offer
     local changed = false
@@ -775,30 +773,30 @@ end
 
 agent._parallel_for = parallel_for
 
--- upstream dial-failure count sampled at the previous round; a rising
+-- Upstream dial-failure count sampled at the previous round; a rising
 -- count while mesh routes are in use means a route may be broken even
 -- though the last probe round looked healthy
 local last_rejects = nil
 
--- total upstream dial failures served by this node
+-- Total upstream dial failures served by this node
 local function count_rejects()
     local stats = neosocksd.stats()
     return (stats.num_reject_upstream or 0) + (stats.num_reject_timeout or 0)
 end
 
 function agent.maintenance()
-    -- capture data-plane activity since the previous round; usage during
+    -- Capture data-plane activity since the previous round; usage during
     -- this round is collected for the next one
     local used = active
     active = false
-    -- a rise since last round is treated like a probe miss
+    -- A rise since last round is treated like a probe miss
     local rejects = count_rejects()
     local failures = used and last_rejects ~= nil and rejects > last_rejects
     if failures and agent.verbose then
         evlogf("agent: %.0f dial failures since last round", rejects - last_rejects)
     end
     last_rejects = rejects
-    -- probe every conn: one round-trip yields liveness, an RTT sample, and a
+    -- Probe every conn: one round-trip yields liveness, an RTT sample, and a
     -- digest-pull delta that is merged into _G.peerdb
     local probe_results = {}
     parallel_for("probe", agent.conns, function(connid, conn)
@@ -806,10 +804,10 @@ function agent.maintenance()
         probe_results[connid] = { ok = ok, result = result }
     end)
     local t = time.monotonic()
-    -- fold probe results into conn_state and build the advertised conns map
+    -- Fold probe results into conn_state and build the advertised conns map
     local selfentry = agent.peername and _G.peerdb[agent.peername]
     local prev_conns = selfentry and selfentry.conns or {}
-    -- advertise the cost only when relaying (>= 0); refusal is the absence of
+    -- Advertise the cost only when relaying (>= 0); refusal is the absence of
     -- an entry, which peers already read as non-transit
     local relay_cost = (type(agent.relay_cost) == "number" and
         agent.relay_cost >= 0) and agent.relay_cost or nil
@@ -852,7 +850,7 @@ function agent.maintenance()
                 agent.conn_state[connid] = nil
                 if prev_conns[connid] then changed = true end
             else
-                -- keep the last advertised entry so routing stays stable
+                -- Keep the last advertised entry so routing stays stable
                 state.fails = fails
                 conns[connid] = prev_conns[connid]
                 any_miss = true
@@ -865,16 +863,16 @@ function agent.maintenance()
             evlogf("probe error: [%s] %s", tostring(connid), oneline(r and r.result))
         end
     end
-    -- drop state for connections that no longer exist
+    -- Drop state for connections that no longer exist
     for connid, _ in pairs(agent.conn_state) do
         if agent.conns[connid] == nil then
             agent.conn_state[connid] = nil
             if prev_conns[connid] then changed = true end
         end
     end
-    -- expire stale peer entries (wall-clock based)
+    -- Expire stale peer entries (wall-clock based)
     expire()
-    -- update self entry when changed, bumping the version
+    -- Update self entry when changed, bumping the version
     if agent.peername then
         if changed then
             _G.peerdb[agent.peername] = {
@@ -887,7 +885,7 @@ function agent.maintenance()
         end
     end
     hosts, routes = build_index(_G.peerdb, routes)
-    -- a miss also resets the interval: confirmation of a suspected conn
+    -- A miss also resets the interval: confirmation of a suspected conn
     -- loss must not wait for a backed-off round
     if changed or any_delta or any_miss or failures then
         probe_interval = agent.PROBE_INTERVAL_MIN
@@ -911,11 +909,11 @@ local function sleep_timer(gen, seconds)
     end
 end
 
--- wait out one probe interval. The opening PROBE_INTERVAL_MIN is always slept
--- uninterrupted, so that wake spam (e.g. sustained failing demand) cannot
--- collapse rounds into a probe storm; the remainder is parked on a single
--- timer that agent.wake() or agent.stop() can cut short, rather than polled in
--- slices -- a quiescent mesh would otherwise re-enter Lua every slice forever.
+-- Wait for one probe interval. Always complete the initial PROBE_INTERVAL_MIN
+-- delay so repeated wake requests, such as sustained connection failures,
+-- cannot cause a probe storm. Wait for the remainder on one timer that
+-- agent.wake() or agent.stop() can interrupt. Polling in shorter intervals
+-- would keep waking Lua even when the mesh is idle.
 local function sleep_interval(seconds)
     local floor = seconds < agent.PROBE_INTERVAL_MIN and seconds or
         agent.PROBE_INTERVAL_MIN
@@ -929,12 +927,12 @@ local function sleep_interval(seconds)
         sleeping = co
         local timer = async(sleep_timer, sleep_gen, remain)
         if not timer.co then
-            -- the timer could not start; sleep it out rather than park with
+            -- The timer could not start; sleep it out rather than park with
             -- nothing left to resume us
             sleeping = nil
             await.sleep(remain)
         elseif sleeping == co then
-            -- still parked: a resume that arrived while the timer was being
+            -- Still parked: a resume that arrived while the timer was being
             -- started has already cleared it
             coroutine.yield()
         end
@@ -992,7 +990,7 @@ end
 
 function agent.stop()
     agent.running = false
-    -- a parked mainloop would otherwise idle on until its own timer expires,
+    -- A parked mainloop would otherwise idle on until its own timer expires,
     -- up to PROBE_INTERVAL_MAX later, holding its coroutine and the peerdb and
     -- route tables it captured; a reload retires it here instead
     sleep_gen = sleep_gen + 1
@@ -1000,7 +998,7 @@ function agent.stop()
 end
 
 local function main(...)
-    -- stop the previous instance: its table is independent, so clearing its
+    -- Stop the previous instance: its table is independent, so clearing its
     -- running flag retires its mainloop and in-flight tasks for good
     local stop = table.get(_G, "agent", "stop")
     if stop then

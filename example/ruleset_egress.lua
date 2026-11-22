@@ -13,7 +13,7 @@ local API_ENDPOINT = "api.neosocksd.internal:80"
 local BIGLIST_SOURCES = {
     { "https://example.invalid/ipv4.cidr",   "ipv4.cidr"  }, -- IPv4 CIDR list
     { "https://example.invalid/ipv6.cidr",   "ipv6.cidr"  }, -- IPv6 CIDR list
-    { "https://example.invalid/domains.txt", "domains.txt"}, -- domain list
+    { "https://example.invalid/domains.txt", "domains.txt"}, -- Domain list
 }
 
 _G.redirect_name = {
@@ -33,7 +33,7 @@ _G.redirect = {
 }
 
 _G.route = {
-    -- reject non-global addresses
+    -- Reject non-global addresses
     { inet.subnet("224.0.0.0/4"),    rule.reject() },
     { inet.subnet("0.0.0.0/8"),      rule.reject() },
     { inet.subnet("127.0.0.0/8"),    rule.reject() },
@@ -176,7 +176,7 @@ end
 local function main(...)
     async(update_biglists)
     neosocksd.setinterval(60.0)
-    -- inherit undefined fields from libruleset
+    -- Inherit undefined fields from libruleset
     return setmetatable(ruleset, {
         __index = function(_, k)
             return _G.libruleset[k]

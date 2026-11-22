@@ -1,7 +1,7 @@
 -- neosocksd (c) 2023-2026 He Xian <hexian000@outlook.com>
 -- This code is licensed under MIT license (see LICENSE for details)
 
--- [[ neosocksd.lua: dummy lib for linter ]] --
+-- [[ neosocksd.lua: built-in API stubs for editors and linters ]] --
 error("dummy lib should not be loaded")
 
 local function marshal(...)

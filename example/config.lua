@@ -1,12 +1,12 @@
 -- [[ config.lua: comprehensive boot configuration example ]] --
 -- Load with: neosocksd -c config.lua
 --
--- Loaded in "config" mode; must return a Lua table.  Fields set to nil are
+-- Loaded in "config" mode; must return a Lua table. Fields set to nil are
 -- inherited from command-line arguments (or defaults).
 --
 -- To install a ruleset, set `_G.ruleset` in this script's body, or set the
--- `ruleset` field below to a table.  For a standalone ruleset file, use the
--- `-r'/`--ruleset' command-line option instead (`-c' and `-r' are mutually
+-- `ruleset` field below to a table. For a standalone ruleset file, use the
+-- `-r`/`--ruleset` command-line option instead (`-c` and `-r` are mutually
 -- exclusive).
 
 -- [[ optional: read extra arguments from the command line ]] --
@@ -38,7 +38,7 @@ return {
     -- Incompatible with forward and transparent.
     -- http_listen = "0.0.0.0:8080",
 
-    -- TCP port-forwarding target; replaces proxy behaviour with plain forward.
+    -- TCP port-forwarding target; replaces the proxy protocol with forwarding.
     -- Incompatible with http_listen and transparent.
     -- Use ":" to rely on the ruleset for the destination.
     -- forward = "127.0.0.1:8080",
@@ -52,7 +52,7 @@ return {
 
     -- Upstream proxy chain (comma-separated, evaluated left-to-right).
     -- Supported schemes: socks4a://, socks5://, http://
-    -- Overridden at runtime when a ruleset is loaded.
+    -- Ruleset decisions append to this base chain at runtime.
     -- proxy = "socks5://user:pass@gate.internal:1080",
     -- proxy = "socks4a://proxy1:1080,socks4a://proxy2:1080",
 
@@ -61,9 +61,9 @@ return {
     -- ------------------------------------------------------------------ --
 
     -- The ruleset: a table used directly as _G.ruleset
-    -- (e.g. require("libruleset")).  When active, it overrides the proxy above.
-    -- Incompatible with socks5_bind and socks5_udp.  For a standalone ruleset
-    -- file, use `-r'/`--ruleset' on the command line instead.
+    -- (e.g., require("libruleset")). Its proxy chains extend the base chain above.
+    -- Incompatible with socks5_bind and socks5_udp. For a standalone ruleset
+    -- file, use `-r`/`--ruleset` on the command line instead.
     -- ruleset = require("libruleset"),
 
     -- Print a full Lua traceback on ruleset errors (useful for debugging).

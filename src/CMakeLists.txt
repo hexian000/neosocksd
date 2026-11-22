@@ -76,10 +76,10 @@ if(HAVE_PATH_BSHELL)
 endif()
 
 target_compile_options(neosocksd PRIVATE "-include${CMAKE_CURRENT_BINARY_DIR}/config.h")
-# be strict with original sources
+# Be strict with original sources
 target_compile_options(neosocksd PRIVATE -pedantic -Wall -Wextra -Werror)
 
-# find libev
+# Find libev
 find_path(LIBEV_INCLUDE_DIR NAMES ev.h)
 if(BUILD_STATIC OR LINK_STATIC_LIBS)
     find_library(LIBEV_LIBRARY NAMES libev.a)
@@ -101,7 +101,7 @@ message(STATUS "libev ${LIBEV_VERSION}: ${LIBEV_LIBRARY}")
 target_include_directories(neosocksd SYSTEM PRIVATE ${LIBEV_INCLUDE_DIR})
 target_link_libraries(neosocksd PRIVATE ${LIBEV_LIBRARY})
 
-# find c-ares
+# Find c-ares
 find_path(LIBCARES_INCLUDE_DIR NAMES ares.h)
 if(BUILD_STATIC OR LINK_STATIC_LIBS)
     find_library(LIBCARES_LIBRARY NAMES libcares_static.a libcares.a)
@@ -125,7 +125,7 @@ if(WITH_CARES)
     target_link_libraries(neosocksd PRIVATE ${LIBCARES_LIBRARY})
 endif()
 
-# find lua
+# Find lua
 find_path(LUA_INCLUDE_DIR
     NAMES luaconf.h lua.h lualib.h lauxlib.h
     PATH_SUFFIXES

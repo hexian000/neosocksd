@@ -38,7 +38,7 @@ return function(T)
     end)
 
     T:test("regex.find on empty string", function()
-        -- empty subject exercises the len==0 position-clamp path
+        -- Empty subject exercises the len==0 position-clamp path
         local reg = regex.compile("a*")
         local s, e = reg:find("")
         assert(s == 1 and e == 0, string.format("got s=%s e=%s", tostring(s), tostring(e)))

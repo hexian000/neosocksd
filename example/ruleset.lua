@@ -1,4 +1,4 @@
--- [[ ruleset.lua: code with rule table example ]] --
+-- [[ ruleset.lua: routing tables with authentication and peer discovery ]] --
 -- Load with `neosocksd -r ruleset.lua`, or `-c ruleset.lua` to also apply the
 -- config table returned at the bottom.
 _G.libruleset = require("libruleset")
@@ -47,36 +47,36 @@ _G.redirect_name = {
     { match.exact("peer0.lan:22"),         rule.redirect("host-gateway:22"),       "ssh" },
     { match.exact("peer0.lan:80"),         rule.redirect("nginx:80"),              "web" },
     { match.exact("peer0.lan:443"),        rule.redirect("nginx:443"),             "web" },
-    -- access local sites directly
+    -- Access local sites directly
     { match.domain({ ".lan", ".local" }),  rule.direct(),                          "lan" },
     -- ".internal" assignment
     { match.exact("peer0.internal:22"),    rule.redirect("host-gateway:22"),       "ssh" },
     { composite.subchain(agent, "chain") },
-    -- global condition
+    -- Global condition
     { is_disabled,                         rule.reject(),                          "off" },
-    -- dynamically loaded big domains list, rule.proxy(proxy1, proxy2, ...)
+    -- Dynamically loaded big domains list, rule.proxy(proxy1, proxy2, ...)
     { composite.maybe(_G, "biglist_name"), rule.proxy("socks4a://proxy.lan:1080"), "biglist" },
-    -- if in _G.hosts, go to _G.route/_G.route6
+    -- If in _G.hosts, go to _G.route/_G.route6
     -- otherwise, go to _G.route_default
 }
 
 -- _G.redirect: handle IPv4 requests in "ip:port"
 _G.redirect = {
-    -- redirect TCP DNS to local cache
+    -- Redirect TCP DNS to local cache
     { match.exact("1.1.1.1:53"), rule.redirect("127.0.0.53:53") },
     { match.exact("1.0.0.1:53"), rule.redirect("127.0.0.53:53") },
-    -- global condition
+    -- Global condition
     { is_disabled,               rule.reject(),                 "off" },
-    -- go to _G.route
+    -- Go to _G.route
 }
 
 -- _G.redirect6: handle IPv6 requests in "[ipv6]:port"
 _G.redirect6 = {
-    -- redirect TCP DNS to local cache
+    -- Redirect TCP DNS to local cache
     { match.port(53), rule.redirect("127.0.0.53:53") },
-    -- global condition
+    -- Global condition
     { is_disabled,    rule.reject(),                 "off" },
-    -- go to _G.route6
+    -- Go to _G.route6
 }
 
 -- 2. _G.hosts: map unmatched hosts
@@ -92,7 +92,7 @@ local proxy_region2 = rule.proxy("socks4a://192.168.32.1:1080", "socks4a://192.1
 
 -- 3. _G.route*: Handle requests by IP address (to match subnet efficiently)
 _G.route = {
-    -- reject unspecified, multicast, loopback or local
+    -- Reject unspecified, multicast, loopback or local
     { inet.subnet("224.0.0.0/4"),     rule.reject() },
     { inet.subnet("0.0.0.0/8"),       rule.reject() },
     { inet.subnet("127.0.0.0/8"),     rule.reject() },
@@ -105,24 +105,24 @@ _G.route = {
     { inet.subnet("192.168.32.0/24"), rule.proxy("socks4a://192.168.32.1:1080"), "region1" },
     -- region2 proxy
     { inet.subnet("192.168.33.0/24"), proxy_region2,                             "region2" },
-    -- access other lan addresses directly
+    -- Access other lan addresses directly
     { inet.subnet("192.168.0.0/16"),  rule.direct(),                             "lan" },
-    -- dynamically loaded big IP ranges list
+    -- Dynamically loaded big IP ranges list
     { composite.maybe(_G, "biglist"), rule.direct(),                             "biglist" },
-    -- go to _G.route_default
+    -- Go to _G.route_default
 }
 
 _G.route6 = {
-    -- reject unspecified, multicast, loopback, local or v4-mapped
+    -- Reject unspecified, multicast, loopback, local or v4-mapped
     { inet6.subnet("::/128"),          rule.reject() },
     { inet6.subnet("::1/128"),         rule.reject() },
     { inet6.subnet("fe80::/10"),       rule.reject() },
     { inet6.subnet("fc00::/7"),        rule.reject() },
     { inet6.subnet("ff00::/8"),        rule.reject() },
     { inet6.subnet("::ffff:0:0/96"),   rule.reject() },
-    -- dynamically loaded big IP ranges list
+    -- Dynamically loaded big IP ranges list
     { composite.maybe(_G, "biglist6"), rule.direct(), "biglist" },
-    -- go to _G.route_default
+    -- Go to _G.route_default
 }
 
 -- 4. the global default applies to all unmatched requests
@@ -133,15 +133,12 @@ _G.route_default = { rule.proxy("socks5://user:pass@gateway.lan:1080"), "wan" }
 -- Uncomment to try the routing decision the tables above make, then a
 -- backup proxy, then a direct connection.
 --
--- Security: libruleset installs ruleset.route as its credential check wrapped
--- around the routing decision, and a field defined here shadows what
--- libruleset defines. An override that decides on its own -- through
--- libruleset.decide.route, say -- therefore takes that check out of the
--- request path: under `--auth-required' the server keeps demanding
--- credentials from every client, but nothing verifies them any more, so every
--- user name and password is accepted and _G.num_requests/_G.num_authorized
--- stop advancing. Calling libruleset.route keeps the check where it is. See
--- API.md, "Ruleset Callbacks".
+-- Security: libruleset.route checks credentials before making a routing
+-- decision. Defining ruleset.route here overrides that wrapper. Calling only
+-- libruleset.decide.route would bypass the check: --auth-required would still
+-- demand credentials, but every username and password would be accepted, and
+-- _G.num_requests/_G.num_authorized would stop advancing. Call libruleset.route
+-- to preserve authentication. See API.md, "Ruleset Callbacks".
 --
 -- function ruleset.route(addr, username, password)
 --     -- true: the session is relaying; nil: rejected, by policy or because
@@ -174,7 +171,7 @@ end
 
 local function main(...)
     neosocksd.setinterval(60)
-    -- inherit undefined fields from libruleset
+    -- Inherit undefined fields from libruleset
     return setmetatable(ruleset, {
         __index = function(_, k)
             return _G.libruleset[k]
