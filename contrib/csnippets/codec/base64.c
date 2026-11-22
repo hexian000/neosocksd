@@ -81,6 +81,11 @@ static const unsigned char decoding_table[] = {
 	0x80, 0x80, 0x80, 0x80,
 };
 
+static inline unsigned char decode_sextet(const unsigned int c)
+{
+	return c < sizeof(decoding_table) ? decoding_table[c] : 0x80;
+}
+
 bool base64_decode(
 	unsigned char *dst, size_t *restrict dstlen, const unsigned char *src,
 	const size_t srclen)
@@ -104,10 +109,10 @@ bool base64_decode(
 
 	size_t r = 0, w = 0;
 	while (r < mainlen) {
-		const uint_fast32_t sextet_a = decoding_table[src[r++]];
-		const uint_fast32_t sextet_b = decoding_table[src[r++]];
-		const uint_fast32_t sextet_c = decoding_table[src[r++]];
-		const uint_fast32_t sextet_d = decoding_table[src[r++]];
+		const uint_fast32_t sextet_a = decode_sextet(src[r++]);
+		const uint_fast32_t sextet_b = decode_sextet(src[r++]);
+		const uint_fast32_t sextet_c = decode_sextet(src[r++]);
+		const uint_fast32_t sextet_d = decode_sextet(src[r++]);
 		if ((sextet_a | sextet_b | sextet_c | sextet_d) & 0x80) {
 			*dstlen = 0;
 			return false;
@@ -122,12 +127,12 @@ bool base64_decode(
 
 	/* process last group with possible padding */
 	{
-		const uint_fast32_t sextet_a = decoding_table[src[r++]];
-		const uint_fast32_t sextet_b = decoding_table[src[r++]];
+		const uint_fast32_t sextet_a = decode_sextet(src[r++]);
+		const uint_fast32_t sextet_b = decode_sextet(src[r++]);
 		const uint_fast32_t sextet_c =
-			npad < 2 ? decoding_table[src[r++]] : 0;
+			npad < 2 ? decode_sextet(src[r++]) : 0;
 		const uint_fast32_t sextet_d =
-			npad < 1 ? decoding_table[src[r++]] : 0;
+			npad < 1 ? decode_sextet(src[r++]) : 0;
 		if ((sextet_a | sextet_b | sextet_c | sextet_d) & 0x80) {
 			*dstlen = 0;
 			return false;

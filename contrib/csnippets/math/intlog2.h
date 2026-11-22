@@ -49,8 +49,8 @@ static inline int log2u32(uint32_t x)
 	x |= x >> 16u;
 	/* De Bruijn constant for 32-bit BSR; pairs with
 	 * intlog2_debruijn_bsr32[]. */
-	return intlog2_debruijn_bsr32
-		[((x * UINT32_C(0x07C4ACDD)) & UINT32_C(0xFFFFFFFF)) >> 27u];
+	const uint32_t product = (uint32_t)(x * 0x07C4ACDDu);
+	return intlog2_debruijn_bsr32[product >> 27u];
 }
 
 /** @brief Count trailing zeros for uint32_t using De Bruijn sequence. */
@@ -59,9 +59,9 @@ static inline int countr_zerou32(uint32_t x)
 	assert(x > 0);
 	/* De Bruijn constant for 32-bit BSF; pairs with
 	 * intlog2_debruijn_bsf32[]. */
-	return intlog2_debruijn_bsf32
-		[(((x & -x) * UINT32_C(0x077CB531)) & UINT32_C(0xFFFFFFFF)) >>
-		 27u];
+	const uint32_t low = x & (0u - x);
+	const uint32_t product = (uint32_t)(low * 0x077CB531u);
+	return intlog2_debruijn_bsf32[product >> 27u];
 }
 
 /** @brief Count leading zeros for a 32-bit value (x=0 returns 32). */
@@ -85,10 +85,8 @@ static inline int log2u64(uint64_t x)
 	x |= x >> 32u;
 	/* De Bruijn constant for 64-bit BSR; pairs with
 	 * intlog2_debruijn_bsr64[] */
-	return intlog2_debruijn_bsr64
-		[((x * UINT64_C(0x03F79D71B4CB0A89)) &
-		  UINT64_C(0xFFFFFFFFFFFFFFFF)) >>
-		 58u];
+	const uint64_t product = (uint64_t)(x * 0x03F79D71B4CB0A89ull);
+	return intlog2_debruijn_bsr64[product >> 58u];
 }
 
 /** @brief De Bruijn lookup table for 64-bit BSF (bit scan forward). */
@@ -100,16 +98,34 @@ static inline int countr_zerou64(uint64_t x)
 	assert(x > 0);
 	/* De Bruijn constant for 64-bit BSF; pairs with
 	 * intlog2_debruijn_bsf64[] */
-	return intlog2_debruijn_bsf64
-		[(((x & -x) * UINT64_C(0x0257EDD4D0F22CE3)) &
-		  UINT64_C(0xFFFFFFFFFFFFFFFF)) >>
-		 58u];
+	const uint64_t low = x & (0u - x);
+	const uint64_t product = (uint64_t)(low * 0x0257EDD4D0F22CE3ull);
+	return intlog2_debruijn_bsf64[product >> 58u];
 }
 
 /** @brief Count leading zeros for a 64-bit value (x=0 returns 64). */
 static inline int countl_zerou64(uint64_t x)
 {
 	return x == 0 ? 64 : 63 - log2u64(x);
+}
+
+/* max is the largest value of the operand type. Its highest set bit
+ * determines the starting position even when the type has padding. */
+static inline int
+intlog2_countl_fallback(unsigned long long x, unsigned long long max)
+{
+	if (max == UINT32_MAX) {
+		return countl_zerou32((uint32_t)x);
+	}
+	if (max == UINT64_MAX) {
+		return countl_zerou64((uint64_t)x);
+	}
+	int count = 0;
+	for (unsigned long long bit = max ^ (max >> 1);
+	     bit != 0 && (x & bit) == 0; bit >>= 1) {
+		count++;
+	}
+	return count;
 }
 
 /* Layer 2: Per-type functions — stdc -> __builtin -> De Bruijn */
@@ -196,7 +212,7 @@ static inline int log2u(unsigned int x)
 {
 	assert(x > 0);
 #if defined(INTLOG2_BUILTIN_CLZ)
-	return (int)(sizeof(x) * CHAR_BIT) - 1 - __builtin_clz(x);
+	return __builtin_clz(1u) - __builtin_clz(x);
 #else
 #if UINT_MAX == 0xFFFFFFFF
 	return log2u32((uint32_t)x);
@@ -210,7 +226,7 @@ static inline int log2ul(unsigned long x)
 {
 	assert(x > 0);
 #if defined(INTLOG2_BUILTIN_CLZL)
-	return (int)(sizeof(x) * CHAR_BIT) - 1 - __builtin_clzl(x);
+	return __builtin_clzl(1u) - __builtin_clzl(x);
 #else
 #if ULONG_MAX == 0xFFFFFFFF
 	return log2u32((uint32_t)x);
@@ -224,7 +240,7 @@ static inline int log2ull(unsigned long long x)
 {
 	assert(x > 0);
 #if defined(INTLOG2_BUILTIN_CLZLL)
-	return (int)(sizeof(x) * CHAR_BIT) - 1 - __builtin_clzll(x);
+	return __builtin_clzll(1u) - __builtin_clzll(x);
 #else
 	/* unsigned long long must fit in uint64_t for the
 	 * fallback cast to be lossless. */
@@ -282,40 +298,27 @@ static inline int countr_zeroull(unsigned long long x)
 static inline int countl_zerou(unsigned int x)
 {
 #if defined(INTLOG2_BUILTIN_CLZ)
-	return x == 0 ? (int)(sizeof(x) * CHAR_BIT) : __builtin_clz(x);
+	return x == 0 ? __builtin_clz(1u) + 1 : __builtin_clz(x);
 #else
-#if UINT_MAX == 0xFFFFFFFF
-	return countl_zerou32((uint32_t)x);
-#else
-	return countl_zerou64((uint64_t)x);
-#endif
+	return intlog2_countl_fallback(x, UINT_MAX);
 #endif /* INTLOG2_BUILTIN_CLZ */
 }
 
 static inline int countl_zeroul(unsigned long x)
 {
 #if defined(INTLOG2_BUILTIN_CLZL)
-	return x == 0 ? (int)(sizeof(x) * CHAR_BIT) : __builtin_clzl(x);
+	return x == 0 ? __builtin_clzl(1u) + 1 : __builtin_clzl(x);
 #else
-#if ULONG_MAX == 0xFFFFFFFF
-	return countl_zerou32((uint32_t)x);
-#else
-	return countl_zerou64((uint64_t)x);
-#endif
+	return intlog2_countl_fallback(x, ULONG_MAX);
 #endif /* INTLOG2_BUILTIN_CLZL */
 }
 
 static inline int countl_zeroull(unsigned long long x)
 {
 #if defined(INTLOG2_BUILTIN_CLZLL)
-	return x == 0 ? (int)(sizeof(x) * CHAR_BIT) : __builtin_clzll(x);
+	return x == 0 ? __builtin_clzll(1u) + 1 : __builtin_clzll(x);
 #else
-	/* unsigned long long must fit in uint64_t for the
-	 * fallback cast to be lossless. */
-	static_assert(
-		ULLONG_MAX <= UINT64_MAX,
-		"unsigned long long exceeds uint64_t range: fallback cast would truncate");
-	return countl_zerou64((uint64_t)x);
+	return intlog2_countl_fallback(x, ULLONG_MAX);
 #endif /* INTLOG2_BUILTIN_CLZLL */
 }
 

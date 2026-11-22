@@ -8,6 +8,7 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 /* Copy up to strlen(str) bytes into the unused tail of buf and add the full
@@ -38,7 +39,7 @@
 /* Write the terminating NUL for an escape/build result: at buf[written] when
  * the whole output fit, otherwise at the last byte of the truncated buffer.
  * maxlen == 0 (the buf == NULL convention) leaves nothing to terminate. */
-static void terminate(char *buf, const size_t maxlen, const size_t written)
+static void terminate(char *buf, const size_t maxlen, const uintmax_t written)
 {
 	if (maxlen == 0) {
 		return;
@@ -46,24 +47,20 @@ static void terminate(char *buf, const size_t maxlen, const size_t written)
 	buf[written < maxlen ? written : maxlen - 1] = '\0';
 }
 
-/* Add `n` to the running output length, saturating just past INT_MAX so the
- * counter can never wrap. A total beyond INT_MAX is not representable in the
- * snprintf-style int return; result_len turns that into an error. */
-static size_t add_len(const size_t written, const size_t n)
+/* The count must cover both the buffer offsets and the int return range.
+ * Once it reaches UINTMAX_MAX, no destination can hold another byte. */
+static uintmax_t add_len(const uintmax_t written, const uintmax_t n)
 {
-	if (written > (size_t)INT_MAX || n > (size_t)INT_MAX - written) {
-		return (size_t)INT_MAX + 1;
-	}
-	return written + n;
+	return n > UINTMAX_MAX - written ? UINTMAX_MAX : written + n;
 }
 
 /* Finish a serializer: NUL-terminate the (possibly truncated) buffer, then
  * return the snprintf-style length, or -1 when the required length exceeds the
  * int return type. */
-static int result_len(char *buf, const size_t maxlen, const size_t written)
+static int result_len(char *buf, const size_t maxlen, const uintmax_t written)
 {
 	terminate(buf, maxlen, written);
-	if (written > (size_t)INT_MAX) {
+	if (written > INT_MAX) {
 		return -1;
 	}
 	return (int)written;
@@ -73,8 +70,8 @@ static int result_len(char *buf, const size_t maxlen, const size_t written)
  * (NULL, 0) when buf is absent or already full -- the sub-buffer the next
  * escape_* component is written into. */
 static void
-subbuf(char *buf, const size_t maxlen, const size_t written, char **restrict p,
-       size_t *restrict avail)
+subbuf(char *buf, const size_t maxlen, const uintmax_t written,
+       char **restrict p, size_t *restrict avail)
 {
 	if (buf != NULL && written < maxlen) {
 		*p = buf + written;
@@ -85,11 +82,11 @@ subbuf(char *buf, const size_t maxlen, const size_t written, char **restrict p,
 	}
 }
 
-static int
+static uintmax_t
 escape(char *buf, size_t maxlen, const char *str, const size_t len,
        const char *allowed_symbols, const bool space)
 {
-	size_t written = 0;
+	uintmax_t written = 0;
 	for (size_t i = 0; i < len; i++) {
 		const unsigned char ch = (unsigned char)str[i];
 		if (isalnum(ch) || strchr(allowed_symbols, ch) != NULL) {
@@ -117,7 +114,7 @@ escape(char *buf, size_t maxlen, const char *str, const size_t len,
 		}
 		written = add_len(written, 3);
 	}
-	return result_len(buf, maxlen, written);
+	return written;
 }
 
 #define S_UNRESERVED "-_.~"
@@ -128,7 +125,7 @@ escape(char *buf, size_t maxlen, const char *str, const size_t len,
 #define S_PATH_CHARS "$&+,/:;=@"
 #define S_PATH_SEGMENT_CHARS "$&+:=@"
 
-static int escape_hostport(
+static uintmax_t escape_hostport(
 	char *buf, const size_t maxlen, const char *host, const size_t len)
 {
 	/* RFC 1738, RFC 2732 */
@@ -136,7 +133,7 @@ static int escape_hostport(
 		buf, maxlen, host, len, S_UNRESERVED S_SUB_DELIMS ":[]", false);
 }
 
-static int escape_userinfo(
+static uintmax_t escape_userinfo(
 	char *buf, const size_t maxlen, const char *userinfo, const size_t len)
 {
 	/* No ':' in the allowed set: url_escape_userinfo inserts the single
@@ -148,7 +145,7 @@ static int escape_userinfo(
 		buf, maxlen, userinfo, len, S_UNRESERVED S_SUB_DELIMS, false);
 }
 
-static int escape_query(
+static uintmax_t escape_query(
 	char *buf, const size_t maxlen, const char *query, const size_t len)
 {
 	return escape(
@@ -156,19 +153,19 @@ static int escape_query(
 		true);
 }
 
-static int escape_fragment(
+static uintmax_t escape_fragment(
 	char *buf, const size_t maxlen, const char *fragment, const size_t len)
 {
 	return escape(buf, maxlen, fragment, len, S_PCHAR "/?", false);
 }
 
-static int
+static uintmax_t
 escape_path(char *buf, const size_t maxlen, const char *path, const size_t len)
 {
 	return escape(buf, maxlen, path, len, S_UNRESERVED S_PATH_CHARS, false);
 }
 
-static int escape_path_segment(
+static uintmax_t escape_path_segment(
 	char *buf, const size_t maxlen, const char *segment, const size_t len)
 {
 	return escape(
@@ -183,13 +180,8 @@ int url_escape_userinfo(
 	if (buf == NULL) {
 		maxlen = 0;
 	}
-	size_t written = 0;
-
-	int n = escape_userinfo(buf, maxlen, username, strlen(username));
-	if (n < 0) {
-		return -1;
-	}
-	written = add_len(written, (size_t)n);
+	uintmax_t written =
+		escape_userinfo(buf, maxlen, username, strlen(username));
 
 	if (password == NULL) {
 		return result_len(buf, maxlen, written);
@@ -200,11 +192,8 @@ int url_escape_userinfo(
 	char *p;
 	size_t avail;
 	subbuf(buf, maxlen, written, &p, &avail);
-	n = escape_userinfo(p, avail, password, strlen(password));
-	if (n < 0) {
-		return -1;
-	}
-	written = add_len(written, (size_t)n);
+	written = add_len(
+		written, escape_userinfo(p, avail, password, strlen(password)));
 
 	return result_len(buf, maxlen, written);
 }
@@ -214,7 +203,8 @@ int url_escape_path(char *restrict buf, size_t maxlen, const char *restrict path
 	if (buf == NULL) {
 		maxlen = 0;
 	}
-	return escape_path(buf, maxlen, path, strlen(path));
+	return result_len(
+		buf, maxlen, escape_path(buf, maxlen, path, strlen(path)));
 }
 
 int url_escape_query(
@@ -229,7 +219,7 @@ int url_escape_query(
 		}
 		return 0;
 	}
-	size_t written = 0;
+	uintmax_t written = 0;
 	for (;;) {
 		const char *next = strchr(query, '&');
 		if (next == NULL) {
@@ -238,14 +228,11 @@ int url_escape_query(
 		const char *eq = memchr(query, '=', (size_t)(next - query));
 		char *p;
 		size_t avail;
-		int n;
+		uintmax_t n;
 		if (eq != NULL) {
 			subbuf(buf, maxlen, written, &p, &avail);
 			n = escape_query(p, avail, query, (size_t)(eq - query));
-			if (n < 0) {
-				return -1;
-			}
-			written = add_len(written, (size_t)n);
+			written = add_len(written, n);
 			APPEND_CHAR('=');
 			query = eq + 1;
 			subbuf(buf, maxlen, written, &p, &avail);
@@ -257,10 +244,7 @@ int url_escape_query(
 			n = escape_query(
 				p, avail, query, (size_t)(next - query));
 		}
-		if (n < 0) {
-			return -1;
-		}
-		written = add_len(written, (size_t)n);
+		written = add_len(written, n);
 		if (*next == '\0') {
 			break;
 		}
@@ -276,7 +260,9 @@ int url_escape_path_segment(
 	if (buf == NULL) {
 		maxlen = 0;
 	}
-	return escape_path_segment(buf, maxlen, segment, strlen(segment));
+	return result_len(
+		buf, maxlen,
+		escape_path_segment(buf, maxlen, segment, strlen(segment)));
 }
 
 int url_escape_query_component(
@@ -285,7 +271,9 @@ int url_escape_query_component(
 	if (buf == NULL) {
 		maxlen = 0;
 	}
-	return escape_query(buf, maxlen, component, strlen(component));
+	return result_len(
+		buf, maxlen,
+		escape_query(buf, maxlen, component, strlen(component)));
 }
 
 int url_build(char *restrict buf, size_t maxlen, const struct url *restrict url)
@@ -293,7 +281,7 @@ int url_build(char *restrict buf, size_t maxlen, const struct url *restrict url)
 	if (buf == NULL) {
 		maxlen = 0;
 	}
-	size_t written = 0;
+	uintmax_t written = 0;
 
 	/* [scheme:][//[userinfo@]host]/path[?query][#fragment] */
 	if (url->scheme != NULL) {
@@ -315,12 +303,9 @@ int url_build(char *restrict buf, size_t maxlen, const struct url *restrict url)
 			char *p;
 			size_t avail;
 			subbuf(buf, maxlen, written, &p, &avail);
-			const int n = escape_hostport(
+			const uintmax_t n = escape_hostport(
 				p, avail, url->host, strlen(url->host));
-			if (n < 0) {
-				return -1;
-			}
-			written = add_len(written, (size_t)n);
+			written = add_len(written, n);
 		}
 		if (url->path != NULL) {
 			/* RFC 3986 3.3: with no authority, a path must not
@@ -346,12 +331,9 @@ int url_build(char *restrict buf, size_t maxlen, const struct url *restrict url)
 		char *p;
 		size_t avail;
 		subbuf(buf, maxlen, written, &p, &avail);
-		const int n = escape_fragment(
+		const uintmax_t n = escape_fragment(
 			p, avail, url->fragment, strlen(url->fragment));
-		if (n < 0) {
-			return -1;
-		}
-		written = add_len(written, (size_t)n);
+		written = add_len(written, n);
 	}
 
 	return result_len(buf, maxlen, written);

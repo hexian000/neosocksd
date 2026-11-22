@@ -92,16 +92,18 @@ int float_todecimal(double x, int ndigits, char *digits, int *dec_exp);
  * @brief Correctly-rounded decimal → binary64 (round-half-even).
  *
  * Returns the double nearest to 0.d1d2..dn * 10^dec_exp, the exact inverse of
- * float_todecimal's digit/exponent contract. A magnitude above the finite range
- * yields +inf, one below half the smallest subnormal yields +0; the caller
- * applies the sign. Digits outside '0'-'9' are undefined behavior.
+ * float_todecimal's digit/exponent contract. Magnitudes at or above
+ * DBL_MAX + 2^970 round to +inf. Values between DBL_MAX and that threshold
+ * round to DBL_MAX. Magnitudes at or below half the smallest subnormal round
+ * to +0. The caller applies the sign. Digits outside '0'-'9' are undefined
+ * behavior.
  *
  * @param[in] digits Significant decimal digits as ASCII '0'-'9', no sign/point.
  * @param ndigits Digit count; may be 0 (returns +0). Any length is accepted:
  * digits past the precision that can still affect the result contribute only
  * to the rounding decision.
- * @param dec_exp Power-of-ten exponent K as in float_todecimal. Any value is
- * accepted; magnitudes outside the finite range saturate as described above.
+ * @param dec_exp Power-of-ten exponent K as in float_todecimal. Any int value
+ * is accepted.
  * @return The rounded nonnegative double.
  */
 double float_fromdecimal(const char *digits, int ndigits, int dec_exp);

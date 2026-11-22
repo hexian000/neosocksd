@@ -10,16 +10,12 @@
 #include <threads.h>
 #endif
 
-/* A function, not a macro, so the argument is evaluated exactly once (the
- * xoshiro step below rotates s[1] * 5). uint_fast64_t may be wider than 64
- * bits, so mask to the low 64 bits for a well-defined 64-bit rotate. */
-static inline uint_fast64_t rotl64(const uint_fast64_t x, const int r)
+static inline uint64_t rotl64(const uint64_t x, const int r)
 {
-	const uint_fast64_t v = x & UINT64_MAX;
 	/* A shift by the operand width is undefined, so r == 0 must not reach
-	 * `v >> 64`. Every call here passes a non-zero literal, for which the
+	 * `x >> 64`. Every call here passes a non-zero literal, for which the
 	 * ternary folds away. */
-	return r == 0 ? v : (((v << r) | (v >> (64 - r))) & UINT64_MAX);
+	return r == 0 ? x : ((unsigned long long)x << r) | (x >> (64 - r));
 }
 
 /* Only the thread_local macro comes from <threads.h>. The storage class it
@@ -33,8 +29,8 @@ static inline uint_fast64_t rotl64(const uint_fast64_t x, const int r)
 
 /* xoshiro256** and splitmix64 (used only to expand a seed into this state)
  * are bit-exact algorithms defined for 64-bit words; uint_fast64_t is only
- * guaranteed to be *at least* 64 bits, so the state and arithmetic use the
- * exact-width type and convert to uint_fast64_t only at the public API. */
+ * guaranteed to be *at least* 64 bits, so store each word as uint64_t. Use
+ * unsigned arithmetic for operations that can overflow a promoted int. */
 static THREAD_LOCAL uint64_t xoshiro256ss[4] = {
 	UINT64_C(0x910A2DEC89025CC1),
 	UINT64_C(0xBEEB8DA1658EEC67),
@@ -46,9 +42,8 @@ uint_fast64_t rand64(void)
 {
 	uint64_t *restrict s = xoshiro256ss;
 
-	const uint64_t result =
-		(rotl64(s[1] * UINT64_C(5), 7) * UINT64_C(9)) & UINT64_MAX;
-	const uint64_t t = s[1] << 17u;
+	const uint64_t result = rotl64(s[1] * 5u, 7) * 9u;
+	const uint64_t t = (unsigned long long)s[1] << 17u;
 
 	s[2] ^= s[0];
 	s[3] ^= s[1];
@@ -62,9 +57,9 @@ uint_fast64_t rand64(void)
 
 static inline uint64_t splitmix64(uint64_t *restrict state)
 {
-	uint64_t result = (*state += UINT64_C(0x9E3779B97f4A7C15));
-	result = (result ^ (result >> 30u)) * UINT64_C(0xBF58476D1CE4E5B9);
-	result = (result ^ (result >> 27u)) * UINT64_C(0x94D049BB133111EB);
+	uint64_t result = (*state += 0x9E3779B97f4A7C15ULL);
+	result = (result ^ (result >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+	result = (result ^ (result >> 27u)) * 0x94D049BB133111EBULL;
 	return result ^ (result >> 31u);
 }
 
@@ -86,7 +81,7 @@ uint_fast64_t rand64n(const uint_fast64_t n)
 	 * first draw and quietly return from a truncated range. */
 	assert(n <= UINT64_MAX);
 
-	if ((n & (n + UINT64_C(1))) == UINT64_C(0)) {
+	if ((n & (n + 1u)) == UINT64_C(0)) {
 		return rand64() & n;
 	}
 

@@ -32,6 +32,7 @@
 
 #include <assert.h>
 #include <limits.h>
+#include <stdalign.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -269,6 +270,15 @@ struct mmcache {
 	void *slots[];
 };
 
+/* Round the end of the pointer rows up to the counts' alignment.
+ * mmcache_new bounds nslots before this addition. */
+static inline size_t mmcache_counts_offset(const size_t nslots)
+{
+	const size_t align = alignof(size_t);
+	const size_t end = sizeof(struct mmcache) + nslots * sizeof(void *);
+	return (end + (align - 1)) / align * align;
+}
+
 /**
  * @brief Locate the per-class occupancy counts within the cache allocation
  *
@@ -281,7 +291,8 @@ struct mmcache {
 static inline size_t *mmcache_counts(struct mmcache *restrict cache)
 {
 	const size_t nclass = cache->max_shift - cache->min_shift + 1;
-	return (size_t *)(cache->slots + nclass * cache->cache_size);
+	const size_t offset = mmcache_counts_offset(nclass * cache->cache_size);
+	return (size_t *)((unsigned char *)cache + offset);
 }
 
 /**
@@ -330,10 +341,11 @@ static inline struct mmcache *mmcache_new(
 		return NULL;
 	}
 	const size_t nslots = nclass * cache_size;
-	if (nslots > (SIZE_MAX - sizeof(struct mmcache)) / sizeof(void *)) {
+	const size_t limit = SIZE_MAX - (alignof(size_t) - 1);
+	if (nslots > (limit - sizeof(struct mmcache)) / sizeof(void *)) {
 		return NULL;
 	}
-	const size_t head = sizeof(struct mmcache) + sizeof(void *) * nslots;
+	const size_t head = mmcache_counts_offset(nslots);
 	if (nclass > (SIZE_MAX - head) / sizeof(size_t)) {
 		return NULL;
 	}

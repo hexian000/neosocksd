@@ -349,7 +349,7 @@ static void binint_shl(struct binint *restrict b, const int sh)
 		const uint32_t lo = (s >= 0 && s < b->len) ? b->limb[s] : 0;
 		const uint32_t hi =
 			(s - 1 >= 0 && s - 1 < b->len) ? b->limb[s - 1] : 0;
-		b->limb[j] = (uint32_t)(lo << bits) |
+		b->limb[j] = (uint32_t)((uint64_t)lo << bits) |
 			     (bits != 0 ? hi >> (32 - bits) : 0);
 	}
 	b->len = newlen;
@@ -481,16 +481,14 @@ double float_fromdecimal(
 	while (hi > lo && digits[hi - 1] == '0') {
 		hi--;
 	}
-	/* value in [10^(mag-1), 10^mag). Neither dec_exp nor the digit count is
-	 * restricted, and dec_exp - hi overflows int at the extremes, so reach
-	 * the magnitude the other way round -- it is exactly dec_exp - lo -- and
-	 * compute it wide enough that nothing can wrap. */
-	const int_fast64_t mag = (int_fast64_t)dec_exp - lo;
+	/* The value lies in [10^(mag-1), 10^mag), with mag = dec_exp - lo.
+	 * Check the lower bound first so the subtraction stays in range. */
+	if (dec_exp < lo - 323) {
+		return 0.0; /* below 2^-1075, rounds to zero */
+	}
+	const int mag = dec_exp - lo;
 	if (mag > 309) {
 		return float_frombits(UINT64_C(0x7FF) << 52); /* +inf */
-	}
-	if (mag < -323) {
-		return 0.0; /* below 2^-1075, rounds to zero */
 	}
 	/* Rounding compares against a midpoint, whose exact expansion runs one
 	 * digit past a value's; beyond that the tail only has to be known to be
@@ -507,7 +505,7 @@ double float_fromdecimal(
 	 * [-323, 309] and nd within [1, FLOAT_ROUND_DIGITS], so e10 lands
 	 * well inside int */
 	const int nd = hi - lo;
-	const int e10 = (int)(mag - nd);
+	const int e10 = mag - nd;
 	struct binint x = { .len = 0 };
 	for (int t = lo; t < hi; t++) {
 		binint_muladd(&x, 10, (uint32_t)(digits[t] - '0'));
