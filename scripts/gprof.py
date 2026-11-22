@@ -21,7 +21,6 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 ROOT = Path.cwd().resolve()
 DEFAULT_BUILD_DIR = ROOT / "build"
-DEFAULT_PROFILE_BUILD_DIR = DEFAULT_BUILD_DIR / "gprof"
 DEFAULT_MARKDOWN_OUTPUT = DEFAULT_BUILD_DIR / "gprof.md"
 # The iperf3 client connects to the proxy on PROXY_PORT; the proxy forwards to
 # the iperf3 server on SERVER_PORT. Every endpoint below must be derived from
@@ -295,7 +294,7 @@ def terminate_process(
     returning silently here presents a crashed run as a healthy one. The exit
     status after our own SIGINT is only judged for a service whose clean
     shutdown this repository owns -- a third-party helper may exit however it
-    likes once signalled.
+    likes once signaled.
     """
     if proc.poll() is not None:
         return ("%s exited with status %d during the run"
@@ -556,14 +555,6 @@ def render_markdown_report(
     binary_path_text = workspace_relative_path(binary_path)
     raw_gprof_text = workspace_relative_path(gprof_text_path)
     raw_gprof_link = relative_markdown_path(output_dir, gprof_text_path)
-    benchmark_stdout_path = profile_build_dir / "iperf3-parallel.stdout"
-    benchmark_stdout_text = workspace_relative_path(benchmark_stdout_path)
-    benchmark_stdout_link = relative_markdown_path(
-        output_dir, benchmark_stdout_path)
-    benchmark_stderr_path = profile_build_dir / "iperf3-parallel.stderr"
-    benchmark_stderr_text = workspace_relative_path(benchmark_stderr_path)
-    benchmark_stderr_link = relative_markdown_path(
-        output_dir, benchmark_stderr_path)
     benchmark_output_text = sanitize_report_text(benchmark_output).rstrip()
     # Both budgets govern the benchmark subprocess and the teardown that
     # follows it; neither applied to a run that started nothing.
@@ -591,14 +582,19 @@ def render_markdown_report(
         "| Benchmark command | %s |" % benchmark_command_text,
         "| Raw gprof output | [%s](%s) |" % (
             raw_gprof_text, raw_gprof_link),
-        "| Benchmark stdout | [%s](%s) |" % (
-            benchmark_stdout_text, benchmark_stdout_link),
-        "| Benchmark stderr | [%s](%s) |" % (
-            benchmark_stderr_text, benchmark_stderr_link),
-        "| Profile data | %s |" % (profile_links or "none"),
     ]
+    for stream in ("stdout", "stderr"):
+        path = profile_build_dir / ("iperf3-parallel." + stream)
+        value = "not available"
+        if path.is_file():
+            value = "[%s](%s)" % (
+                workspace_relative_path(path),
+                relative_markdown_path(output_dir, path),
+            )
+        lines.append("| Benchmark %s | %s |" % (stream, value))
     lines.extend(
         [
+            "| Profile data | %s |" % (profile_links or "none"),
             "",
             "## Hotspots",
             "",

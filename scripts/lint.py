@@ -103,7 +103,16 @@ def _load_db(build_dir: Path) -> list[dict]:
     db_path = build_dir / "compile_commands.json"
     if not db_path.exists():
         sys.exit(f"error: {db_path} not found — run cmake first")
-    return json.loads(db_path.read_text(encoding="utf-8"))
+    db = json.loads(db_path.read_text(encoding="utf-8"))
+    for entry in db:
+        entry["directory"] = os.path.abspath(
+            db_path.absolute().parent / entry.get("directory", "."))
+    return db
+
+
+def _entry_source(entry: dict) -> str:
+    """Resolve a source relative to its compilation working directory."""
+    return str((Path(entry.get("directory", ROOT)) / entry["file"]).resolve())
 
 
 def _root_relative(fpath: str) -> str | None:
@@ -130,7 +139,7 @@ def _build_name_map(db: list[dict], accept) -> dict[str, str]:
     mapping: dict[str, str] = {}
     ambiguous: set[str] = set()
     for entry in db:
-        fpath = entry["file"]
+        fpath = _entry_source(entry)
         if not accept(fpath):
             continue
         rel = _root_relative(fpath)
@@ -155,7 +164,7 @@ def _accepted_sources(db: list[dict], accept) -> list[str]:
     sources: list[str] = []
     seen: set[str] = set()
     for entry in db:
-        fpath = entry["file"]
+        fpath = _entry_source(entry)
         if not accept(fpath) or fpath in seen:
             continue
         seen.add(fpath)
@@ -266,14 +275,14 @@ def _prune_db(build_dir: Path, db: list[dict], sources: list[str]) -> Path:
     seen: set[tuple] = set()
     pruned: list[dict] = []
     for entry in db:
-        fpath = entry["file"]
+        fpath = _entry_source(entry)
         if fpath not in wanted:
             continue
         key = (fpath, entry.get("directory"), _analysis_args(entry))
         if key in seen:
             continue
         seen.add(key)
-        pruned.append(entry)
+        pruned.append({**entry, "file": fpath})
     out_dir = build_dir / "tmp" / "lint-db"
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "compile_commands.json").write_text(
@@ -443,6 +452,8 @@ def _parse(raw: str, name_map: dict[str, str], accept) -> list[dict]:
 # <ctype.h> names as macros over uctype_* functions. It carries the same
 # mutual-exclusion #error, so a file including it cannot also include <ctype.h>
 # — yet include-cleaner still demands <ctype.h> for every isdigit/tolower/...
+# The lexical provider scan cannot prove WITH_ICU active, so it conservatively
+# retains those findings and credits only the unconditional helpers.
 #
 # The same failure recurs for several standard/third-party headers whose symbol
 # supply clang's map misattributes or overlooks: <sys/wait.h> (wait-status
@@ -492,6 +503,7 @@ _INCLUDE_CLEANER_MISSING_RE = re.compile(
 _INCLUDE_CLEANER_UNUSED_RE = re.compile(
     r"^included header (?P<hdr>\S+) is not used directly$"
 )
+
 
 def _basename_include_re(basename: str) -> re.Pattern:
     """Compile a regex matching an `#include` of any path ending in `basename`.
@@ -818,7 +830,7 @@ _INCLUDE_CODE_RE = re.compile(
 )
 
 
-def _unconditional_source(src: str) -> str:
+def _unconditional_source(src: str, *, header_guard: bool = False) -> str:
     """Blank conditional regions whose activity this lexical pass cannot prove.
 
     The compile database may contain multiple configurations for one source.
@@ -827,6 +839,13 @@ def _unconditional_source(src: str) -> str:
     even for seemingly simple conditions whose macros may be build-dependent.
     Comments/literals must already be blanked and escaped newlines spliced.
     """
+    if header_guard:
+        guard = re.fullmatch(
+            r"\s*#[ \t]*ifndef[ \t]+([A-Za-z_]\w*)[ \t]*\n"
+            r"\s*#[ \t]*define[ \t]+\1[ \t]*\n"
+            r"(.*)\n[ \t]*#[ \t]*endif[ \t]*\s*", src, re.DOTALL)
+        if guard is not None:
+            src = guard.group(2)
     depth = 0
     out = []
     for line in src.split("\n"):
@@ -845,7 +864,7 @@ def _unconditional_source(src: str) -> str:
     return "" if depth else "\n".join(out)
 
 
-def _include_source(src: str) -> str:
+def _include_source(src: str, *, header_guard: bool = False) -> str:
     """Keep literal include directives while blanking comments and literals.
 
     Splice escaped newlines first, as C does before recognizing comments, so
@@ -862,7 +881,8 @@ def _include_source(src: str) -> str:
     src = re.sub(r"\\\r?\n", "", src)
     return _unconditional_source(_INCLUDE_CODE_RE.sub(
         lambda m: m.group(0) if m.group(0).lstrip().startswith("#")
-        else re.sub(r"[^\n]", " ", m.group(0)), src))
+        else re.sub(r"[^\n]", " ", m.group(0)), src),
+        header_guard=header_guard)
 
 
 def _strip_noncode(src: str) -> str:
@@ -882,6 +902,9 @@ def _header_provided_names(root: Path, spelling: str) -> set[str]:
     """Names the header at `spelling` provides (macros and inline functions).
 
     Parsed from the header itself so the set stays correct as the header evolves.
+    Ignore conditional definitions: without preprocessing the relevant build,
+    they cannot prove a finding false. A conventional outer include guard is
+    removed before this scan; nested feature conditions still supply no evidence.
     The header is looked up under each known include root (src/ for csnippets,
     contrib/csnippets/ for the downstream projects that vendor it). Returns an
     empty set if it cannot be read under any root — that header's rule then
@@ -896,6 +919,7 @@ def _header_provided_names(root: Path, spelling: str) -> set[str]:
         break
     if text is None:
         return set()
+    text = _include_source(text, header_guard=True)
     names: set[str] = set()
     names.update(re.findall(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", text,
                             re.MULTILINE))
@@ -1195,7 +1219,7 @@ def _report(
         out += _suppressed_section(suppressed)
         return "\n".join(out)
 
-    # Organise by file; within a file the findings are sorted by line so the
+    # Organize by file; within a file the findings are sorted by line so the
     # report reads top-to-bottom like the source, each row naming its check.
     by_file: dict[str, list[tuple[int, str, str]]] = defaultdict(list)
     for w in warnings:

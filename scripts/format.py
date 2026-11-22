@@ -395,7 +395,8 @@ class CompileDB:
         aggregate = []
         seen = set()
         for entry in data:
-            directory = entry.get("directory", str(db_path.parent))
+            directory = os.path.abspath(
+                db_path.absolute().parent / entry.get("directory", "."))
             if "arguments" in entry:
                 tokens = list(entry["arguments"])
             else:

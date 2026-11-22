@@ -51,6 +51,7 @@ ROOT = Path.cwd().resolve()
 DEFAULT_BUILD_DIR = ROOT / "build"
 DEFAULT_ANALYSIS_BUILD_DIR = DEFAULT_BUILD_DIR / "codesize"
 DEFAULT_OUTPUT = DEFAULT_BUILD_DIR / "codesize.md"
+BUILD_MARKER = ".codesize-build"
 MAP_NAME = "codesize.map"
 # Every executable links through the same map path (set once via
 # CMAKE_EXE_LINKER_FLAGS), so this stamp beside it records which target the
@@ -272,7 +273,8 @@ def build_object_index(db: list[dict]) -> ObjectIndex:
         if obj is None:
             continue
         try:
-            src_rel = str(Path(entry["file"]).resolve().relative_to(ROOT))
+            src_rel = str((Path(entry["directory"]) / entry["file"])
+                          .resolve().relative_to(ROOT))
         except (KeyError, ValueError):
             continue
         by_abspath[str(obj.resolve())] = src_rel
@@ -362,7 +364,8 @@ def classify_targets(build_dir: Path) -> dict[str, Target]:
             continue
         launcher = Path(argv[0]).name
         output = _find_output(argv) or ""
-        if launcher == "ar" or launcher.endswith("-ar") or output.endswith(".a"):
+        if (re.fullmatch(r"(?:.*-)?ar(?:-\d+(?:\.\d+)*)?", launcher)
+                or output.endswith(".a")):
             kind = "lib"
         elif output.endswith(".so") or ".so." in output:
             kind = "lib"
@@ -403,9 +406,17 @@ def configure(
 ) -> None:
     """Configure a fresh analysis build with map generation enabled."""
     if build_dir.exists():
-        log(f"Removing existing build directory {_display_path(build_dir)} ...")
-        shutil.rmtree(build_dir)
-    build_dir.mkdir(parents=True)
+        marker = build_dir / BUILD_MARKER
+        if not marker.is_file() and any(build_dir.iterdir()):
+            sys.exit(
+                f"error: refusing to replace non-analysis directory "
+                f"{_display_path(build_dir)}; choose a new --build directory")
+        if marker.is_file():
+            log(f"Removing owned analysis build {_display_path(build_dir)} ...")
+            shutil.rmtree(build_dir)
+    build_dir.mkdir(parents=True, exist_ok=True)
+    (build_dir / BUILD_MARKER).write_text(
+        "codesize analysis build\n", encoding="utf-8")
     # Quote the path inside the flag: CMake strips surrounding single
     # quotes from cache values before the generated link command parses them.
     map_flag = f"-Wl,-Map={shlex.quote(str(map_path))}"
@@ -649,6 +660,9 @@ def _load_compile_db(build_dir: Path) -> list[dict]:
         sys.exit(
             f"error: invalid compile database: {_display_path(db_path)} "
             "(expected a JSON array of command objects)")
+    for entry in data:
+        entry["directory"] = os.path.abspath(
+            db_path.absolute().parent / entry.get("directory", "."))
     return data
 
 
@@ -803,7 +817,8 @@ def main() -> int:
         help="output Markdown file (default: %(default)s)")
     ap.add_argument(
         "--build", metavar="DIR", default=str(DEFAULT_ANALYSIS_BUILD_DIR),
-        help="analysis build directory (default: %(default)s)")
+        help="dedicated analysis build directory; must be new, empty, or owned "
+             "by this tool; owned trees are replaced (default: %(default)s)")
     ap.add_argument(
         "--config", metavar="TYPE", default="Release",
         help="cmake build type (default: %(default)s)")

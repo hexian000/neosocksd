@@ -231,7 +231,7 @@ def terminate_process(
     returning silently here presents a crashed run as a healthy one. The exit
     status after our own SIGINT is only judged for a service whose clean
     shutdown this repository owns -- a third-party helper may exit however it
-    likes once signalled.
+    likes once signaled.
     """
     if proc.poll() is not None:
         return ("%s exited with status %d during the run"
@@ -520,14 +520,6 @@ def compute_stddev(values: Sequence[float]) -> float:
     mean = sum(values) / len(values)
     variance = sum((v - mean) ** 2 for v in values) / (len(values) - 1)
     return math.sqrt(variance)
-
-
-def compute_combined_stddev(
-        reports: Sequence[Dict[str, object]],
-) -> float:
-    """Compute stddev of per-interval throughput across all reports."""
-    all_intervals = collect_interval_throughputs(reports)
-    return compute_stddev(all_intervals)
 
 
 def collect_interval_throughputs(
@@ -883,7 +875,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ]
             total, sent, received, seconds = combine_throughput(
                 reports, scenario)
-            stddev = compute_combined_stddev(reports)
             intervals = collect_interval_throughputs(reports)
             results.append(
                 ScenarioResult(
@@ -895,7 +886,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     total_bits_per_second=total,
                     sent_bits_per_second=sent,
                     received_bits_per_second=received,
-                    stddev_bits_per_second=stddev,
+                    stddev_bits_per_second=compute_stddev(intervals),
                     interval_throughputs=intervals,
                     duration_seconds=seconds,
                 )
