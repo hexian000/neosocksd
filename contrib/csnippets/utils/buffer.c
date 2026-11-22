@@ -7,10 +7,107 @@
 #include "strings/string.h"
 
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+static size_t
+maximal_suffix(const char *pattern, size_t len, bool reverse, size_t *period)
+{
+	/* Keep the suffix's start instead of the index just before it, so the
+	 * initial candidate needs no negative index. */
+	size_t split = 0, candidate = 0, offset = 1;
+	*period = 1;
+	while (offset < len - candidate) {
+		const int cmp =
+			memcmp(pattern + candidate + offset,
+			       pattern + split + offset - 1, 1);
+		if (cmp == 0) {
+			if (offset == *period) {
+				candidate += *period;
+				offset = 1;
+			} else {
+				offset++;
+			}
+		} else if ((cmp < 0) != reverse) {
+			candidate += offset;
+			offset = 1;
+			*period = candidate + 1 - split;
+		} else {
+			split = candidate + 1;
+			candidate = split;
+			offset = *period = 1;
+		}
+	}
+	return split;
+}
+
+struct buf_search buf_search_init(const char *pattern, size_t len)
+{
+	struct buf_search search = { .pattern = pattern, .len = len };
+	size_t period;
+	search.split = maximal_suffix(pattern, len, false, &search.period);
+	const size_t other = maximal_suffix(pattern, len, true, &period);
+	if (other > search.split) {
+		search.split = other;
+		search.period = period;
+	}
+	if (memcmp(pattern, pattern + search.period, search.split) == 0) {
+		search.memory = len - search.period;
+	} else {
+		const size_t left = search.split;
+		const size_t right = len - search.split + 1;
+		search.period = left > right ? left : right;
+	}
+	return search;
+}
+
+size_t
+buf_search_find(const struct buf_search *search, const char *data, size_t len)
+{
+	if (search->len > len) {
+		return SIZE_MAX;
+	}
+	size_t pos = 0, memory = 0;
+	while (pos <= len - search->len) {
+		size_t i = search->split > memory ? search->split : memory;
+		while (i < search->len &&
+		       memcmp(search->pattern + i, data + pos + i, 1) == 0) {
+			i++;
+		}
+		if (i < search->len) {
+			pos += i - search->split + 1;
+			memory = 0;
+			continue;
+		}
+		i = search->split;
+		while (i > memory && memcmp(search->pattern + i - 1,
+					    data + pos + i - 1, 1) == 0) {
+			i--;
+		}
+		if (i <= memory) {
+			return pos;
+		}
+		pos += search->period;
+		memory = search->memory;
+	}
+	return SIZE_MAX;
+}
+
+size_t
+buf_find(const void *data, size_t len, const void *needle, size_t needle_len)
+{
+	if (needle_len == 0) {
+		return 0;
+	}
+	if (needle_len > len) {
+		return SIZE_MAX;
+	}
+	const struct buf_search search = buf_search_init(needle, needle_len);
+	return buf_search_find(&search, data, len);
+}
 
 /* u8vsnprintf reports the required byte count, which advances len directly
  * when the output fits. On truncation the engine drops whole codepoints

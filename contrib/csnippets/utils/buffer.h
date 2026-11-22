@@ -81,6 +81,24 @@ struct buffer {
 
 /* These internal functions should NOT be called directly, use macros instead */
 
+/* Two-way search: critical factorization separates a right-half scan from
+ * the left-half check. Reuse the known prefix after a periodic shift, keeping
+ * both preprocessing and searching linear without allocating a prefix table. */
+struct buf_search {
+	const char *pattern;
+	size_t len;
+	size_t split;
+	size_t period;
+	size_t memory;
+};
+
+/* Internal prepared search for repeated queries with a nonempty pattern. */
+struct buf_search buf_search_init(const char *pattern, size_t len);
+size_t
+buf_search_find(const struct buf_search *search, const char *data, size_t len);
+size_t
+buf_find(const void *data, size_t len, const void *needle, size_t needle_len);
+
 /**
  * @internal
  * Append up to n bytes into a fixed buffer, given as its members: the
@@ -390,6 +408,17 @@ int vbuf_appendf(
 	(BUF_ASSERT_SANITY(a), BUF_ASSERT_SANITY(b),                           \
 	 ((a).len == (b).len && memcmp((a).data, (b).data, (a).len) == 0))
 
+/**
+ * @brief Find the first occurrence of a byte sequence in the buffer payload.
+ * @param buf Fixed buffer to search.
+ * @param needle Sequence to find. May be NULL if needle_len is zero.
+ * @param needle_len Length of the sequence in bytes.
+ * @return Byte offset of the match, 0 for an empty needle, or SIZE_MAX if absent.
+ */
+#define BUF_FIND(buf, needle, needle_len)                                      \
+	(BUF_ASSERT_SANITY(buf),                                               \
+	 buf_find((buf).data, (buf).len, (needle), (needle_len)))
+
 /** @} BUF */
 
 /**
@@ -654,6 +683,17 @@ int vbuf_appendf(
 	(VBUF_ASSERT_SANITY(a), VBUF_ASSERT_SANITY(b),                         \
 	 ((a)->len == (b)->len &&                                              \
 	  memcmp((a)->data, (b)->data, (a)->len) == 0))
+
+/**
+ * @brief Find the first occurrence of a byte sequence in the buffer payload.
+ * @param vbuf Non-NULL growable buffer to search.
+ * @param needle Sequence to find. May be NULL if needle_len is zero.
+ * @param needle_len Length of the sequence in bytes.
+ * @return Byte offset of the match, 0 for an empty needle, or SIZE_MAX if absent.
+ */
+#define VBUF_FIND(vbuf, needle, needle_len)                                    \
+	(VBUF_ASSERT_SANITY(vbuf),                                             \
+	 buf_find((vbuf)->data, (vbuf)->len, (needle), (needle_len)))
 
 /** @} VBUF */
 
