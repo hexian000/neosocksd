@@ -3,29 +3,7 @@
 
 -- [[ test_codec.lua: tests for marshal/unmarshal and zlib ]] --
 
--- deepequal compares values structurally. marshal does not guarantee a stable
--- key order for the hash part of a table (lua_next iteration order is
--- unspecified and varies across Lua versions), so the round-trip must be
--- checked semantically rather than by comparing re-marshaled bytes.
-local function deepequal(a, b)
-    if type(a) ~= type(b) then
-        return false
-    end
-    if type(a) ~= "table" then
-        return a == b or (a ~= a and b ~= b) -- treat NaN as equal to NaN
-    end
-    for k, v in pairs(a) do
-        if not deepequal(v, b[k]) then
-            return false
-        end
-    end
-    for k in pairs(b) do
-        if a[k] == nil then
-            return false
-        end
-    end
-    return true
-end
+local deepequal = require("tests.testlib").deepequal
 
 return function(T)
     T:test("marshal/unmarshal round-trip", function()

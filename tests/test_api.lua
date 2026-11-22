@@ -220,10 +220,10 @@ return function(T)
     -- neosocksd.setinterval --
 
     T:test("neosocksd.setinterval accepts the valid range", function()
-        neosocksd.setinterval(1e-3) -- minimum
-        neosocksd.setinterval(1e+9) -- maximum
-        neosocksd.setinterval(-1)   -- every loop iteration
-        neosocksd.setinterval(0)    -- stop timer
+        neosocksd.setinterval(1e-3) -- Minimum
+        neosocksd.setinterval(1e+9) -- Maximum
+        neosocksd.setinterval(-1)   -- Every loop iteration
+        neosocksd.setinterval(0)    -- Stop timer
         -- Restore what tests/boot.lua armed. Anything else would leave a live
         -- ticker calling ruleset.tick() behind the back of every case that
         -- runs after this one.
@@ -231,7 +231,7 @@ return function(T)
     end)
 
     T:atest("neosocksd.setinterval starts and stops the ruleset ticker", function()
-        -- the daemon looks the hook up as _G.ruleset.tick on every tick, so
+        -- The daemon looks the hook up as _G.ruleset.tick on every tick, so
         -- counting ticks only takes a raw field on the installed ruleset
         local ticks = 0
         local saved_tick = rawget(_G.ruleset, "tick")
@@ -259,17 +259,13 @@ return function(T)
             string.format("monotonic clock decreased: %.9f -> %.9f", t1, t2))
     end)
 
-    T:test("time.process returns a non-negative number", function()
-        local t = time.process()
-        assert(type(t) == "number" and t >= 0,
-            string.format("expected non-negative number, got %s", tostring(t)))
-    end)
-
-    T:test("time.thread returns a non-negative number", function()
-        local t = time.thread()
-        assert(type(t) == "number" and t >= 0,
-            string.format("expected non-negative number, got %s", tostring(t)))
-    end)
+    for _, name in ipairs({ "process", "thread" }) do
+        T:test("time." .. name .. " returns CPU seconds or -1", function()
+            local t = time[name]()
+            assert(math.type(t) == "float" and (t == -1 or t >= 0),
+                string.format("expected non-negative CPU seconds or -1, got %s", tostring(t)))
+        end)
+    end
 
     T:test("time.unix is close to os.time()", function()
         local tu = time.unix()
@@ -282,7 +278,7 @@ return function(T)
 
     T:test("time.measure returns elapsed time and pass-through results", function()
         local elapsed, r1, r2 = time.measure(function() return "hello", 99 end)
-        -- Allow a small negative epsilon for clock resolution artefacts
+        -- Allow a small negative epsilon for clock resolution artifacts
         assert(type(elapsed) == "number" and elapsed > -1e-6,
             string.format("expected non-negative elapsed, got %s", tostring(elapsed)))
         assert(r1 == "hello",

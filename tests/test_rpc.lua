@@ -7,7 +7,8 @@
 -- so they are available before the event loop starts processing connections.
 -- The module returns a test runner function that accepts (T, api_target).
 
-local rpc_target  -- set by the test runner before any RPC test runs
+local deepequal = require("tests.testlib").deepequal
+local rpc_target  -- Set by the test runner before any RPC test runs
 
 function rpc.test_relay(...)
     local ok, r1, r2 = await.rpcall(rpc_target, "echo", ...)
@@ -36,7 +37,7 @@ return function(T, api_target)
         local payload = string.rep(" ", 32)
         local ok, r1, r2 = await.rpcall(rpc_target, "echo", obj, payload)
         assert(ok, "rpcall failed: " .. tostring(r1))
-        assert(marshal(r1) == marshal(obj),
+        assert(deepequal(r1, obj),
             string.format("obj mismatch: %s vs %s", marshal(obj), marshal(r1)))
         assert(r2 == payload, "payload mismatch")
     end)
@@ -46,7 +47,7 @@ return function(T, api_target)
         local payload = string.rep(" ", 32)
         local ok, r1, r2 = await.rpcall(rpc_target, "test_relay", obj, payload)
         assert(ok, "test_relay failed: " .. tostring(r1))
-        assert(marshal(r1) == marshal(obj),
+        assert(deepequal(r1, obj),
             string.format("obj mismatch: %s vs %s", marshal(obj), marshal(r1)))
         assert(r2 == payload, "payload mismatch")
     end)
@@ -63,20 +64,19 @@ return function(T, api_target)
             string.format("expected non-empty error, got %q", tostring(err)))
     end)
 
-    T:atest("neosocksd.sendmsg does not execute code spliced via a malicious function name", function()
-        -- sendmsg's generated code has no `return` prefix, so a bare
-        -- `X and Y()` (valid after await.rpcall's `return`) is a syntax
-        -- error here regardless of the fix; this payload instead nests the
-        -- injected call as nop's own argument, which pre-fix runs cleanly
-        -- (no error at all) before the trailing `--` comments out the real
-        -- marshaled argument.
-        local evil_ran = false
-        _G.rpc_test_evil_marker = function() evil_ran = true end
-        local func = "nop((function() rpc_test_evil_marker() end)()) --"
-        neosocksd.sendmsg(rpc_target, func, "ping")
-        await.sleep(0)
-        _G.rpc_test_evil_marker = nil
-        assert(not evil_ran, "injected code executed")
+    T:test("neosocksd.sendmsg quotes the handler name", function()
+        local name = [[test "quoted" handler]]
+        local submitted
+        local invoke = neosocksd.invoke
+        neosocksd.invoke = function(code) submitted = code end
+        local ok, err = pcall(neosocksd.sendmsg, rpc_target, name, "ping")
+        neosocksd.invoke = invoke
+        assert(ok, err)
+
+        local received
+        local handlers = { [name] = function(data) received = data end }
+        assert(load(submitted, "=(sendmsg)", "t", { msgh = handlers }))()
+        assert(received == "ping", "submitted message did not reach the named handler")
     end)
 
     T:atest("rpc.test_error propagates error to caller", function()
@@ -92,7 +92,7 @@ return function(T, api_target)
             string.format("expected address string, got %q", tostring(addr)))
     end)
 
-    -- Throughput benchmarks: queued by the framework and only run after all tests pass.
+    -- The framework runs the benchmarks selected by TESTING_BENCH after the cases.
 
     T:bench("neosocksd.sendmsg", 200 * 100, function()
         local m, n    = 200, 100
@@ -104,6 +104,11 @@ return function(T, api_target)
             for _ = 1, n do
                 neosocksd.sendmsg(rpc_target, "count", "data")
             end
+            await.sleep(0)
+        end
+        -- An idle turn between batches can leave messages in flight.
+        local deadline = time.monotonic() + 5
+        while msgcount < m * n and time.monotonic() < deadline do
             await.sleep(0)
         end
         assert(msgcount == m * n, string.format(

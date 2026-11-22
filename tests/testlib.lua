@@ -19,6 +19,31 @@
 local M = {}
 local M_mt = { __index = M }
 
+-- deepequal compares values structurally. marshal does not guarantee a stable
+-- key order for the hash part of a table (lua_next iteration order is
+-- unspecified and varies across Lua versions), so the round-trip must be
+-- checked semantically rather than by comparing re-marshaled bytes.
+local function deepequal(a, b)
+    if type(a) ~= type(b) then
+        return false
+    end
+    if type(a) ~= "table" then
+        return a == b or (a ~= a and b ~= b) -- treat NaN as equal to NaN
+    end
+    for k, v in pairs(a) do
+        if not deepequal(v, b[k]) then
+            return false
+        end
+    end
+    for k in pairs(b) do
+        if a[k] == nil then
+            return false
+        end
+    end
+    return true
+end
+M.deepequal = deepequal
+
 -- tick_interval is the ruleset tick interval tests/boot.lua arms the suite
 -- with. The suite runs with the ticker stopped, so no ruleset.tick() fires
 -- behind a case's back and pushes into the shared _G.stat_requests ring. A
@@ -51,7 +76,7 @@ local function benchselected(name)
     return benchfilter ~= nil and benchfilter:find(name) ~= nil
 end
 
--- record tallies an outcome on the counter-owning context `t` and prints it.
+-- Record tallies an outcome on the counter-owning context `t` and prints it.
 local function record(t, name, ok, err)
     if ok then
         t.passed = t.passed + 1

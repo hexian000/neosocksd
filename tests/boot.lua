@@ -96,8 +96,10 @@ async(function()
     if not ok then
         printf("[FATAL] test driver aborted: %s", tostring(err))
     end
-    local passed = T:report()
-    if ok and passed then
+    local reported, passed = xpcall(T.report, neosocksd.traceback, T)
+    if not reported then
+        printf("[FATAL] test report aborted: %s", tostring(passed))
+    elseif ok and passed then
         print("all tests passed")
         os.exit(0)
     end
@@ -118,19 +120,19 @@ _G.route_default = { lb.roundrobin({
     rule.redirect(HOST .. ":30002"),
 }) }
 
--- an address on this run's own host that nothing binds: connecting is refused
+-- An address on this run's own host that nothing binds: connecting is refused
 local REFUSED = HOST .. ":1"
 
 -- failover demo for tests/test_forward.lua: try an unreachable proxy, then
 -- fall back to a direct connection to the API endpoint
 local FAILOVER_NAME = "failover.test:80"
--- a failed forward followed by giving up (return nil): the request is
+-- A failed forward followed by giving up (return nil): the request is
 -- rejected by policy (a ruleset reject), never an upstream failure.
 local POLICYREJECT_NAME = "policyreject.test:80"
 function ruleset.resolve(addr, username, password)
     if addr == FAILOVER_NAME then
         return libruleset.failover(RESTAPI, {
-            { "socks5://" .. REFUSED }, -- connection refused: this fails
+            { "socks5://" .. REFUSED }, -- Connection refused: this fails
             {},                         -- direct to the API: this succeeds
         })
     end
