@@ -1062,38 +1062,31 @@ static void emit_str(
 	if (str == NULL) {
 		str = "(null)";
 	}
-	/* precision and width count codepoints, not bytes */
-	size_t units = 0, bytes = 0;
-	for (const char *p = str;;) {
-		/* the precision is spent first: with one specified vsnprintf(3)
-		 * lets the argument stop right here without a terminator, so
-		 * *p must not be read once the allowance is used up */
-		if (sp->has_prec && units == (size_t)sp->prec) {
-			break;
+	/* Precision and width count codepoints. Check the limit before
+	 * reading *p since a counted argument may omit its terminator. */
+	const size_t limit = sp->has_prec ? (size_t)sp->prec : SIZE_MAX;
+	const size_t width = (size_t)sp->width;
+	const bool leading =
+		!sp->minus && width > 0 && !s->frozen && s->fill < s->cap;
+	if (leading) {
+		/* Only leading spaces require a lookahead. Once width units
+		 * are present, the rest cannot affect the padding. */
+		const char *p = str;
+		size_t units = 0;
+		while (units < width && units < limit && *p != '\0') {
+			p += unit_len(p);
+			units++;
 		}
-		if (*p == '\0') {
-			break;
-		}
-		const size_t n = unit_len(p);
-		units++;
-		bytes += n;
-		p += n;
+		sink_fill(s, ' ', width - units);
 	}
-	size_t padn = 0;
-	if (sp->width > 0 && (size_t)sp->width > units) {
-		padn = (size_t)sp->width - units;
-	}
-	if (!sp->minus) {
-		sink_fill(s, ' ', padn);
-	}
-	for (const char *p = str; bytes > 0;) {
+	size_t units = 0;
+	for (const char *p = str; units < limit && *p != '\0'; units++) {
 		const size_t n = unit_len(p);
 		sink_put(s, p, n);
 		p += n;
-		bytes -= n;
 	}
-	if (sp->minus) {
-		sink_fill(s, ' ', padn);
+	if (!leading && units < width) {
+		sink_fill(s, ' ', width - units);
 	}
 }
 
