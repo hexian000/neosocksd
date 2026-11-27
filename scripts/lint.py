@@ -58,6 +58,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from collections import defaultdict, namedtuple
 from concurrent.futures import ThreadPoolExecutor
@@ -264,7 +265,7 @@ def _analysis_args(entry: dict) -> tuple[str, ...]:
     return tuple(kept)
 
 
-def _prune_db(build_dir: Path, db: list[dict], sources: list[str]) -> Path:
+def _prune_db(out_dir: Path, db: list[dict], sources: list[str]) -> None:
     """Write one command per distinct analysis configuration of each source.
 
     Repeated target commands that differ only in their output object are
@@ -283,11 +284,8 @@ def _prune_db(build_dir: Path, db: list[dict], sources: list[str]) -> Path:
             continue
         seen.add(key)
         pruned.append({**entry, "file": fpath})
-    out_dir = build_dir / "tmp" / "lint-db"
-    out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "compile_commands.json").write_text(
         json.dumps(pruned, indent=1), encoding="utf-8")
-    return out_dir
 
 
 # ---------------------------------------------------------------------------
@@ -1355,11 +1353,15 @@ def main() -> int:
                 "without --tests, contrib/, generated code) cannot be "
                 "selected back in")
 
-    lint_db = _prune_db(build_dir, db, sources)
-    print(f"Linting [{check_label}] ...", file=sys.stderr, flush=True)
-    t0 = time.monotonic()
-    raw = _run(lint_db, args.check, args.jobs, sources)
-    elapsed = time.monotonic() - t0
+    tmp_dir = build_dir / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="lint-db-", dir=tmp_dir) as tmp:
+        lint_db = Path(tmp)
+        _prune_db(lint_db, db, sources)
+        print(f"Linting [{check_label}] ...", file=sys.stderr, flush=True)
+        t0 = time.monotonic()
+        raw = _run(lint_db, args.check, args.jobs, sources)
+        elapsed = time.monotonic() - t0
 
     warnings = _parse(raw, name_map, accept)
     if args.no_denoise:

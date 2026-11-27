@@ -323,31 +323,11 @@ def remove_stale_profile_data(profile_build_dir: Path) -> int:
         for path in sorted(profile_build_dir.glob(pattern)):
             path.unlink()
             removed += 1
-    for pattern in ("gmon.out", "gmon.out.*"):
-        for path in sorted(ROOT.glob(pattern)):
-            path.unlink()
-            removed += 1
     return removed
 
 
-def relocate_root_profile_data(profile_build_dir: Path) -> List[Path]:
-    """Move any gmon.out(.*) a -pg binary dropped at the repo root (its
-    default write location when run with cwd=ROOT) under profile_build_dir,
-    so profiling output always ends up under build/ instead of littering
-    the working tree."""
-    relocated: List[Path] = []
-    for pattern in ("gmon.out", "gmon.out.*"):
-        for path in sorted(ROOT.glob(pattern)):
-            if not path.is_file():
-                continue
-            destination = profile_build_dir / path.name
-            path.rename(destination)
-            relocated.append(destination)
-    return relocated
-
-
 def collect_profile_files(profile_build_dir: Path) -> List[Path]:
-    paths: List[Path] = list(relocate_root_profile_data(profile_build_dir))
+    paths: List[Path] = []
     for pattern in ("proxy-gmon.*", "gmon.out", "gmon.out.*"):
         for path in sorted(profile_build_dir.glob(pattern)):
             if path.is_file():

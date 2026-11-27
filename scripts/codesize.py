@@ -12,7 +12,7 @@ The report breaks the *linked* executable down along four dimensions:
 
 Unlike a per-object-file report, this reflects what actually ships: the
 release build compiles with ``-ffunction-sections -fdata-sections`` and links
-with ``--gc-sections``, so a linker map file (``-Wl,-Map``) lists exactly the
+with ``--gc-sections``, so a linker map file (``-Map``) lists exactly the
 input sections that survived, each with its size and origin object. Dead code
 the linker discarded never appears.
 
@@ -417,9 +417,8 @@ def configure(
     build_dir.mkdir(parents=True, exist_ok=True)
     (build_dir / BUILD_MARKER).write_text(
         "codesize analysis build\n", encoding="utf-8")
-    # Quote the path inside the flag: CMake strips surrounding single
-    # quotes from cache values before the generated link command parses them.
-    map_flag = f"-Wl,-Map={shlex.quote(str(map_path))}"
+    # Forward one linker argument so commas in the quoted path stay literal.
+    map_flag = f"-Xlinker -Map={shlex.quote(str(map_path))}"
     command = [
         cmake,
         "-S", str(ROOT),
