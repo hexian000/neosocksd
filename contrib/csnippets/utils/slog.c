@@ -162,11 +162,10 @@ slog_timestamp(char *restrict s, const size_t maxsize, const unsigned int flags)
 			return (n > 0 && (size_t)n < maxsize) ? (size_t)n : 0;
 		}
 	}
-	time_t now;
-	/* time() reports failure by returning (time_t)-1 and also stores it
-	 * through the pointer, so the return carries nothing the argument does
-	 * not; an unrepresentable time is caught by format_rfc3339 below. */
-	(void)time(&now);
+	const time_t now = time(NULL);
+	if (now == (time_t)-1) {
+		return 0;
+	}
 	const int tzoff = (flags & SLOG_FLAG_UTC) ? 0 : slog_tzoff(now);
 	const int n = format_rfc3339(s, maxsize, now, tzoff);
 	return (n > 0 && (size_t)n < maxsize) ? (size_t)n : 0;

@@ -89,8 +89,11 @@ static inline bool clock_process(struct timespec *restrict tp)
 }
 
 /**
- * @brief Get current boot time.
- * @param[out] tp The timestamp, if successful.
+ * @brief Get a sample from the boot-time clock.
+ * @details Reads CLOCK_BOOTTIME when available. On Linux, the sample is
+ * elapsed time since system boot, including time spent suspended, plus any
+ * offset from the calling process's time namespace.
+ * @param[out] tp The clock sample, if successful.
  * @return true if successful.
  */
 static inline bool clock_boot(struct timespec *restrict tp)
@@ -128,6 +131,18 @@ static inline bool clock_boot(struct timespec *restrict tp)
 	(((int_fast64_t)(ts0).tv_sec - (int_fast64_t)(ts1).tv_sec) *           \
 		 INT64_C(1000000000) +                                         \
 	 ((int_fast64_t)(ts0).tv_nsec - (int_fast64_t)(ts1).tv_nsec))
+
+/* Elapsed nanoseconds between clock_monotonic_ns() samples, or -1 for a
+ * failed read, a backward step, or an unrepresentable interval. */
+static inline int_fast64_t
+clock_elapsed_ns(int_fast64_t start, int_fast64_t end)
+{
+	const uintmax_t span = (uintmax_t)end - (uintmax_t)start;
+	if (start == -1 || end == -1 || end < start || span > INT_FAST64_MAX) {
+		return -1;
+	}
+	return (int_fast64_t)span;
+}
 
 #ifdef _WIN32
 
@@ -187,10 +202,34 @@ static inline int_fast64_t clock_monotonic_ns(void)
 
 #else /* _WIN32 */
 
+/* Convert a normalized clock sample, or return -1 if it is out of range. */
+static inline int_fast64_t clock_timespec_ns(struct timespec ts)
+{
+	const int_fast64_t billion = 1000000000;
+	if (ts.tv_sec > 0) {
+		const uintmax_t sec = (uintmax_t)ts.tv_sec;
+		const uintmax_t max_sec = INT_FAST64_MAX / billion;
+		if (sec > max_sec ||
+		    (sec == max_sec && ts.tv_nsec > INT_FAST64_MAX % billion)) {
+			return -1;
+		}
+	} else {
+		/* Normalize the negative remainder to a nonnegative tv_nsec. */
+		const intmax_t sec = (intmax_t)ts.tv_sec;
+		const intmax_t min_sec = INT_FAST64_MIN / billion - 1;
+		if (sec < min_sec ||
+		    (sec == min_sec &&
+		     ts.tv_nsec < billion + INT_FAST64_MIN % billion)) {
+			return -1;
+		}
+	}
+	return TIMESPEC_NANO(ts);
+}
+
 /**
  * @brief Get current Unix timestamp.
- * @return Timestamp in nanoseconds, or -1 on failure. Note the sentinel is
- * in-band: -1 is also a representable timestamp (1ns before the epoch).
+ * @return Timestamp in nanoseconds, or -1 if unavailable or out of range.
+ * The sentinel is also a representable timestamp (1 ns before the epoch).
  */
 static inline int_fast64_t clock_unix_ns(void)
 {
@@ -198,14 +237,14 @@ static inline int_fast64_t clock_unix_ns(void)
 	if (!clock_unix(&ts)) {
 		return -1;
 	}
-	return TIMESPEC_NANO(ts);
+	return clock_timespec_ns(ts);
 }
 
 /**
  * @brief Get current timestamp, preferring a monotonic clock.
  * @details Uses clock_monotonic() and inherits its TIME_UTC wall-clock
  * fallback, whose timestamps may jump on clock adjustment.
- * @return Timestamp in nanoseconds, or -1 on failure.
+ * @return Timestamp in nanoseconds, or -1 if unavailable or out of range.
  */
 static inline int_fast64_t clock_monotonic_ns(void)
 {
@@ -213,7 +252,7 @@ static inline int_fast64_t clock_monotonic_ns(void)
 	if (!clock_monotonic(&ts)) {
 		return -1;
 	}
-	return TIMESPEC_NANO(ts);
+	return clock_timespec_ns(ts);
 }
 
 #endif /* _WIN32 */

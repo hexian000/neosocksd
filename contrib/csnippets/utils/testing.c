@@ -91,45 +91,42 @@ static void filter_free(struct filter *f)
  * clock lives here so benchmark files need not include it.
  * ---------------------------------------------------------------------- */
 
-static int_fast64_t bench_clock(struct testing_bench *b)
+static void bench_sample(struct testing_bench *b)
 {
 	const int_fast64_t now = clock_monotonic_ns();
-	if (now == -1) {
+	const int_fast64_t elapsed = clock_elapsed_ns(b->last_sample, now);
+	if (elapsed < 0) {
 		b->clock_failed = true;
+	} else if (b->pause_at == -1) {
+		if (elapsed > INT_FAST64_MAX - b->active_ns) {
+			b->clock_failed = true;
+		} else {
+			b->active_ns += elapsed;
+		}
 	}
-	return now;
+	b->last_sample = now;
 }
 
 void testing_bench_stop_timer(struct testing_bench *b)
 {
-	if (b->pause_at < 0) { /* currently running */
-		b->pause_at = bench_clock(b);
+	if (b->pause_at == -1) {
+		bench_sample(b);
+		b->pause_at = b->last_sample;
 	}
 }
 
 void testing_bench_start_timer(struct testing_bench *b)
 {
-	if (b->pause_at >= 0) { /* currently stopped */
-		const int_fast64_t now = bench_clock(b);
-		if (b->clock_failed) {
-			return;
-		}
-		b->paused_ns += now - b->pause_at;
+	if (b->pause_at != -1) {
+		bench_sample(b);
 		b->pause_at = -1;
 	}
 }
 
 void testing_bench_reset_timer(struct testing_bench *b)
 {
-	const int_fast64_t now = bench_clock(b);
-	if (b->clock_failed) {
-		return;
-	}
-	b->round_start = now;
-	b->paused_ns = 0;
-	if (b->pause_at >= 0) { /* keep a stopped timer stopped, from now */
-		b->pause_at = now;
-	}
+	bench_sample(b);
+	b->active_ns = 0;
 }
 
 /* Run the benchmark body once at the current b->N and return the active
@@ -137,24 +134,17 @@ void testing_bench_reset_timer(struct testing_bench *b)
 static int_fast64_t
 bench_once(void (*bench)(struct testing_bench *), struct testing_bench *b)
 {
+	const int_fast64_t start = clock_monotonic_ns();
+	if (start == -1 || (b->last_sample != -1 && start < b->last_sample)) {
+		return -1;
+	}
+	b->last_sample = start;
 	b->clock_failed = false;
-	b->round_start = bench_clock(b);
-	if (b->clock_failed) {
-		return -1;
-	}
-	b->paused_ns = 0;
-	b->pause_at = -1; /* running */
+	b->active_ns = 0;
+	b->pause_at = -1;
 	bench(b);
-	const int_fast64_t end = bench_clock(b);
-	if (b->clock_failed) {
-		return -1;
-	}
-	if (b->pause_at >= 0) { /* ended while stopped */
-		b->paused_ns += end - b->pause_at;
-		b->pause_at = -1;
-	}
-	const int_fast64_t active = (end - b->round_start) - b->paused_ns;
-	return active > 0 ? active : 0;
+	bench_sample(b);
+	return b->clock_failed ? -1 : b->active_ns;
 }
 
 /* Run a single benchmark and report ns/op with B/op, allocs/op and optional
@@ -182,7 +172,7 @@ void testing_bench_run(
 	uint_fast64_t set_bytes = 0;
 
 	for (int rep = 0; rep < reps; rep++) {
-		struct testing_bench b = { 0 };
+		struct testing_bench b = { .last_sample = -1 };
 		int_fast64_t elapsed;
 		uint_fast64_t iters;
 		if (fixed_n != 0) {
@@ -201,7 +191,9 @@ void testing_bench_run(
 			for (;;) {
 				b.N = n;
 				elapsed = bench_once(bench, &b);
-				if (elapsed == -1) {
+				if (elapsed == -1 ||
+				    elapsed > INT_FAST64_MAX - active) {
+					elapsed = -1;
 					break;
 				}
 				active += elapsed;
@@ -234,7 +226,8 @@ void testing_bench_run(
 		}
 		if (elapsed == -1) {
 			(void)fprintf(
-				t->out, "--- FAIL  %s\tclock read failed\n",
+				t->out,
+				"--- FAIL  %s\tclock interval unavailable\n",
 				name);
 			(void)fflush(t->out);
 			t->failed++;

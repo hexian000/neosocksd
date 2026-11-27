@@ -270,8 +270,8 @@ struct testing_bench {
 	 * Internal timer state for T_BENCH_RESET_TIMER / STOP / START.  Managed by
 	 * the runner and those helpers; benchmark bodies must not touch it.
 	 */
-	int_fast64_t round_start; /* monotonic ns at round start or last reset */
-	int_fast64_t paused_ns; /* time excluded while the timer was stopped */
+	int_fast64_t last_sample; /* most recent clock reading */
+	int_fast64_t active_ns; /* time accumulated while the timer was running */
 	int_fast64_t pause_at; /* monotonic ns when stopped, -1 while running */
 	bool clock_failed; /* latched until the next round */
 };

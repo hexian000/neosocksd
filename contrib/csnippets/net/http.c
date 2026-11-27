@@ -6,6 +6,7 @@
 #include "meta/arraysize.h"
 #include "utils/ctype_ascii.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -336,7 +337,15 @@ size_t http_date(char *restrict buf, const size_t buf_size)
 	static const char mon[12][4] = { "Jan", "Feb", "Mar", "Apr",
 					 "May", "Jun", "Jul", "Aug",
 					 "Sep", "Oct", "Nov", "Dec" };
+	/* On systems with pre-epoch time, -1 is also a valid second. */
+	const int saved_errno = errno;
+	errno = 0;
 	const time_t now = time(NULL);
+	const bool failed = now == (time_t)-1 && errno != 0;
+	errno = saved_errno;
+	if (failed) {
+		return 0;
+	}
 	/* gmtime_r returns NULL when the time_t is not representable */
 	const struct tm *restrict gmt = GMTIME(&now);
 	if (gmt == NULL) {

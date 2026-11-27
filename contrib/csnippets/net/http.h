@@ -133,11 +133,11 @@ const char *http_status(uint_fast16_t code);
  * @param[out] buf string buffer
  * @param buf_size size of string buffer, at least 30 bytes
  * @return Length of the generated string (always 29), or 0 on failure,
- * leaving the buffer unspecified. Failure means either @p buf_size is too
- * small, or the current time has no IMF-fixdate rendering -- the platform
- * cannot convert it to broken-down UTC, or the year falls outside the 4 digits
- * RFC 9110 Section 5.6.7 admits. A larger buffer therefore does not always
- * help; a caller that must emit Date has to be prepared to omit it.
+ * leaving the buffer unspecified. Failure means @p buf_size is too small,
+ * the clock read failed, or the current time cannot be rendered as IMF-fixdate.
+ * Rendering fails if the platform cannot convert the time to broken-down UTC
+ * or the year falls outside the four digits RFC 9110 Section 5.6.7 admits.
+ * A caller that must emit Date has to be prepared to omit it.
  * @see http_error
  */
 size_t http_date(char *restrict buf, size_t buf_size);
