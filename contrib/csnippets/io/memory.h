@@ -20,11 +20,15 @@
  *   `io_stream_write`'s contract the caller must still treat as an error.
  * - `io_heapwriter` grows until the allocator refuses, so exhaustion *is* a
  *   failure: it returns `ENOMEM`.
- * The sibling writers elsewhere follow the second shape -- `fd_write` and
- * `file_write` return the errno of the failed call -- so `io_memwriter` is the
- * one whose short write arrives with a success code. A buffered writer turns
- * such a short write into `ENOSPC`, as `io_stream_copy` does. Every error code
- * in this module is 0 or a positive `errno` value, as in `stream.h`.
+ * - `io_filewriter` returns an error for a short `fwrite`.
+ * - `io_fdwriter` retries positive short writes. If `write` returns zero,
+ *   the stream returns 0 with the count transferred so far.
+ * - `io_bufwriter` retries or buffers the remainder after a positive short
+ *   direct write. A direct write that makes no progress, or a short write
+ *   while flushing buffered bytes, returns `ENOSPC` if the base reported
+ *   no error.
+ * `io_stream_copy` also reports `ENOSPC` for a short write with no error.
+ * Every error code in this module is 0 or a positive `errno` value.
  * @{
  */
 

@@ -20,7 +20,9 @@
 
 /** Maximum size for HTTP entity headers */
 #define HTTP_MAX_ENTITY 8192
-/** Maximum combined length of repeated Connection field lines */
+/** Storage size for repeated Connection fields, including the trailing NUL.
+ * Combined values, including inserted commas, can occupy at most 511 bytes;
+ * a single field is referenced in place instead of using this storage. */
 #define HTTP_MAX_CONNECTION 512
 /** Maximum size for HTTP content body */
 #define HTTP_MAX_CONTENT 4194304
@@ -153,7 +155,9 @@ void http_conn_init(
  * later-message data. Chunked bodies and close-delimited response bodies remain
  * unconsumed, as described for http_conn_recv().
  *
- * @return 0 on completion, 1 if more data needed, -1 on error
+ * @return 0 when parsing reaches STATE_PARSE_OK or STATE_PARSE_ERROR; inspect
+ *     @c state to distinguish a parsed message from a protocol rejection.
+ *     Returns 1 if more input is needed, or -1 on a processing failure.
  */
 int http_conn_parse(struct http_conn *restrict p);
 
@@ -176,7 +180,9 @@ int http_conn_parse(struct http_conn *restrict p);
  * close-delimited 2xx rpcall response. Check `hdr.transfer.encoding` and
  * `hdr.content.has_length` before relying on `cbuf`.
  *
- * @return 0 on completion, 1 if more data needed, -1 on error
+ * @return 0 when parsing reaches STATE_PARSE_OK or STATE_PARSE_ERROR; inspect
+ *     @c state to distinguish a parsed message from a protocol rejection.
+ *     Returns 1 if more input is needed, or -1 on an I/O or processing failure.
  */
 int http_conn_recv(struct http_conn *restrict p);
 
@@ -186,7 +192,8 @@ int http_conn_recv(struct http_conn *restrict p);
  * @param fd Socket file descriptor
  * @param[out] err Set to the socket_send() error code when -1 is returned
  * (0 otherwise); lets callers branch on the failure without reading errno.
- * @return 0 on completion, 1 if more data needed, -1 on error
+ * @return 0 when all buffered output has been sent, 1 while output remains
+ *     pending (resume sending when writable), or -1 on an I/O failure
  */
 int http_conn_send(
 	struct http_conn *restrict p, const int fd, int *restrict err);

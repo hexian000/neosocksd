@@ -51,10 +51,11 @@ int local_tzoff(time_t t);
 
 /**
  * @brief Parse an RFC 3339 timestamp into a time_t.
- * @details The stamp's own offset ('Z' or '±HH[:MM]') is applied and any
- * fractional seconds are dropped; the result is independent of the local
- * timezone. As with mktime, (time_t)-1 is both the error value and the valid
- * instant one second before the epoch -- use parse_rfc3339nano to disambiguate.
+ * @details Applies the same offsets as parse_rfc3339nano and drops fractional
+ * seconds. The result is independent of the local timezone. As with mktime,
+ * (time_t)-1 is both the error value and the valid instant one second before
+ * the epoch. Use parse_rfc3339nano to disambiguate.
+ * Second 60 is accepted in any minute and maps to second 0 of the next minute.
  * @return The absolute time, or (time_t)-1 if tstamp is not a valid stamp.
  */
 time_t parse_rfc3339(const char *restrict tstamp);
@@ -65,9 +66,14 @@ time_t parse_rfc3339(const char *restrict tstamp);
  * applied; the result is independent of the local timezone. Fractional digits
  * beyond nanosecond precision are ignored.
  * @details The 'T' and 'Z' separators are accepted in either case, as RFC 3339
- * section 5.6 permits. A stamp of 64 bytes or more is rejected outright: the
- * grammar puts no bound on time-secfrac, but an unbounded parse over untrusted
- * input is not worth the digits past nanoseconds, which are discarded anyway.
+ * section 5.6 permits. Numeric offsets use the RFC form ±HH:MM or the library
+ * extensions ±HHMM and ±HH. The hour-only form implies zero offset minutes.
+ * A stamp of 64 bytes or more is rejected outright: the grammar puts no bound
+ * on time-secfrac, but an unbounded parse over untrusted input is not worth
+ * the digits past nanoseconds, which are discarded anyway.
+ * RFC 3339 section 5.7 permits second 60 only at an inserted leap second.
+ * This parser accepts it in any minute and maps it to second 0 of the next
+ * minute, preserving the fractional part to nanosecond precision.
  * @return 0 on success, -1 if tstamp is not a valid stamp.
  */
 int parse_rfc3339nano(struct timespec *restrict tp, const char *restrict tstamp);

@@ -217,9 +217,15 @@ int aux_traceback(lua_State *restrict L);
  * entirely, so run the dispatch protected and fall back to a metamethod-free
  * description of the object.
  *
+ * String input leaves the stack unchanged; keep that original string on the
+ * stack while using the message. Successful protected rendering pushes one
+ * string; keep that result on the stack while using the message. If rendering
+ * cannot produce a string, the stack is unchanged and the message is a static
+ * literal. Do not unconditionally pop a result.
+ *
  * @param L Lua state
  * @param idx Stack index of the error object
- * @return The message, never NULL, valid until the pushed result is popped
+ * @return The message, never NULL, with lifetime as described above
  */
 const char *aux_errmsg(lua_State *restrict L, int idx);
 

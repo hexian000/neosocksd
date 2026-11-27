@@ -422,7 +422,8 @@ static int protected_describe(lua_State *restrict L)
 const char *aux_errmsg(lua_State *restrict L, const int idx)
 {
 	const int arg = lua_absindex(L, idx);
-	/* The common case, and the only one that needs no allocation */
+	/* Return the original string without pushing a result; its stack value
+	 * anchors the returned pointer. */
 	if (lua_type(L, arg) == LUA_TSTRING) {
 		return lua_tostring(L, arg);
 	}
@@ -441,6 +442,7 @@ const char *aux_errmsg(lua_State *restrict L, const int idx)
 			lua_pop(L, 1);
 		}
 	}
+	/* The stack is unchanged; this fallback has static storage. */
 	return "(unprintable error object)";
 }
 

@@ -281,7 +281,7 @@ static int parse_header(struct http_conn *restrict p)
 /* Send a short message directly to the socket, bypassing the buffers;
  * loops on a short send (retrying immediately, not via the event loop)
  * since the caller has no mechanism to resume this later, and gives up
- * only on a hard error or persistent backpressure */
+ * on the first send error, including temporary backpressure */
 static bool reply_short(struct http_conn *restrict p, const char *s)
 {
 	const size_t n = strlen(s);
