@@ -6,10 +6,9 @@
 #include "api_client.h"
 #include "base.h"
 #include "conf.h"
-#include "proto/domain.h"
+#include "dialer.h"
 #include "resolver.h"
 #include "server.h"
-#include "util.h"
 
 #include "binary/serialize.h"
 #include "net/addr.h"
@@ -171,8 +170,7 @@ static int api_splithostport(lua_State *restrict L)
 	if (memchr(s, '\0', len) != NULL) {
 		return luaL_error(L, "string contains an embedded NUL byte");
 	}
-	/* FQDN + ':' + port */
-	if (len > FQDN_MAX_LENGTH + CONSTSTRLEN(":65535")) {
+	if (len > DIALADDR_STRLEN) {
 		/* Format len with the standard %zu into a buffer, then pass it as
 		 * %s: lua_pushfstring implements its own limited formatter that
 		 * rejects %z, and its only integer form (%I) is lua_Integer, which

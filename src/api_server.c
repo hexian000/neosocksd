@@ -721,7 +721,7 @@ static void cancel_ruleset(struct ev_loop *loop, struct api_ctx *restrict ctx)
 	/* ruleset_cancel() cannot reach a completed call: state_complete() has
 	 * already fed w_finish and handed the result over. */
 	ev_clear_pending(loop, &ctx->rpcreturn.w_finish);
-	free((void *)ctx->rpcreturn.rpcall.result);
+	free(ctx->rpcreturn.rpcall.result);
 	ctx->rpcreturn.rpcall.result = NULL;
 	ctx->rpcreturn.rpcall.resultlen = 0;
 }
@@ -1582,7 +1582,7 @@ rpcall_cb(struct ev_loop *loop, ev_watcher *watcher, const int revents)
 	/* rpcall_finish() hands off a malloc()'d copy via state_complete();
 	 * take ownership immediately so ctx->rpcreturn.rpcall.result is never
 	 * left pointing at memory this function is about to free. */
-	char *const result = (char *)ctx->rpcreturn.rpcall.result;
+	char *const result = ctx->rpcreturn.rpcall.result;
 	const size_t resultlen = ctx->rpcreturn.rpcall.resultlen;
 	ctx->rpcreturn.rpcall.result = NULL;
 	if (result == NULL) {

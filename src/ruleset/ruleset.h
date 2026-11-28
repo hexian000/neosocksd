@@ -163,7 +163,7 @@ struct ruleset_callback {
 		struct {
 			/* malloc'd marshaled result; the consumer (api_server.c)
 			 * takes ownership and must free() it. NULL on failure. */
-			const char *result;
+			char *result;
 			size_t resultlen;
 		} rpcall;
 	};
