@@ -36,7 +36,7 @@ struct ruleset_vmstats {
 	size_t num_thread_peak;
 
 	/* Number of completed events */
-	size_t num_events;
+	uint_least64_t num_events;
 	/* A circular buffer of recent per-event elapsed times (ns) */
 	int_least64_t event_ns[1024];
 };

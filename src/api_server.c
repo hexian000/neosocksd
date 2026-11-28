@@ -120,16 +120,12 @@ struct percentiles {
 };
 
 static struct percentiles calc_percentiles(
-	const size_t num_stats, const size_t num_samples,
+	const size_t num_stats, const uint_least64_t num_samples,
 	const int_least64_t *stats)
 {
-	const size_t n = MIN(num_stats, num_samples);
+	const size_t n = (size_t)MIN((uint_least64_t)num_stats, num_samples);
 	int_least64_t samples[n];
-	for (size_t i = 0; i < n; i++) {
-		const size_t idx =
-			(num_samples + num_stats - i - 1) % num_stats;
-		samples[i] = stats[idx];
-	}
+	(void)memcpy(samples, stats, n * sizeof(samples[0]));
 	qsort(samples, n, sizeof(int_least64_t), comp_intleast64);
 	const size_t i50 = (size_t)floor((double)n * 0.50);
 	const size_t i90 = (size_t)floor((double)n * 0.90);
@@ -174,12 +170,9 @@ static double process_load(void)
  * resamples without reporting: every stateful request consumes the window, so
  * one that skips the report must still advance the baselines with it. */
 static void server_stats_stateful(
-	struct io_stream *restrict w, const struct server *restrict s,
+	struct io_stream *restrict w, const struct server_stats *restrict agg,
 	const double dt)
 {
-	struct server_stats agg;
-	server_stats(s, &agg);
-
 	/* Static counters for rate calculation between calls */
 	static struct {
 		uint_least64_t xfer_up, xfer_down;
@@ -192,35 +185,46 @@ static void server_stats_stateful(
 		uint_least64_t num_reject_upstream;
 	} last = { 0 };
 
-	FORMAT_BYTES(xfer_rate_up, (double)(agg.byt_up - last.xfer_up) / dt);
-	FORMAT_BYTES(
-		xfer_rate_down, (double)(agg.byt_down - last.xfer_down) / dt);
-
-	const uint_fast64_t num_reject = agg.num_accept - agg.num_serve;
-	const double accept_rate =
-		(double)(agg.num_accept - last.num_accept) / dt;
-	const double reject_rate = (double)(num_reject - last.num_reject) / dt;
-	const double request_rate =
-		(double)(agg.num_request - last.num_request) / dt;
-	const double api_request_rate =
-		(double)(agg.num_api_request - last.num_api_request) / dt;
-	const double reject_ruleset_rate =
-		(double)(agg.num_reject_ruleset - last.num_reject_ruleset) / dt;
-	const double reject_timeout_rate =
-		(double)(agg.num_reject_timeout - last.num_reject_timeout) / dt;
-	const double reject_upstream_rate =
-		(double)(agg.num_reject_upstream - last.num_reject_upstream) /
-		dt;
-
-	char load_str[16] = "(unknown)";
 	const double load = process_load();
-	if (load >= 0) {
-		(void)snprintf(
-			load_str, sizeof(load_str), "%.03f%%", load * 100);
-	}
-	FORMAT_DURATION(dt_str, make_duration(dt));
-
+	const uint_fast64_t num_reject = agg->num_accept - agg->num_serve;
 	if (w != NULL) {
+		FORMAT_BYTES(
+			xfer_rate_up,
+			(double)(agg->byt_up - last.xfer_up) / dt);
+		FORMAT_BYTES(
+			xfer_rate_down,
+			(double)(agg->byt_down - last.xfer_down) / dt);
+
+		const double accept_rate =
+			(double)(agg->num_accept - last.num_accept) / dt;
+		const double reject_rate =
+			(double)(num_reject - last.num_reject) / dt;
+		const double request_rate =
+			(double)(agg->num_request - last.num_request) / dt;
+		const double api_request_rate =
+			(double)(agg->num_api_request - last.num_api_request) /
+			dt;
+		const double reject_ruleset_rate =
+			(double)(agg->num_reject_ruleset -
+				 last.num_reject_ruleset) /
+			dt;
+		const double reject_timeout_rate =
+			(double)(agg->num_reject_timeout -
+				 last.num_reject_timeout) /
+			dt;
+		const double reject_upstream_rate =
+			(double)(agg->num_reject_upstream -
+				 last.num_reject_upstream) /
+			dt;
+
+		char load_str[16] = "(unknown)";
+		if (load >= 0) {
+			(void)snprintf(
+				load_str, sizeof(load_str), "%.03f%%",
+				load * 100);
+		}
+		FORMAT_DURATION(dt_str, make_duration(dt));
+
 		(void)io_bufprintf(
 			w,
 			"Accept Rate         : %.1f/s (%+.1f/s)\n"
@@ -234,15 +238,15 @@ static void server_stats_stateful(
 			xfer_rate_down, load_str, dt_str);
 	}
 
-	last.xfer_up = agg.byt_up;
-	last.xfer_down = agg.byt_down;
-	last.num_accept = agg.num_accept;
+	last.xfer_up = agg->byt_up;
+	last.xfer_down = agg->byt_down;
+	last.num_accept = agg->num_accept;
 	last.num_reject = num_reject;
-	last.num_request = agg.num_request;
-	last.num_api_request = agg.num_api_request;
-	last.num_reject_ruleset = agg.num_reject_ruleset;
-	last.num_reject_timeout = agg.num_reject_timeout;
-	last.num_reject_upstream = agg.num_reject_upstream;
+	last.num_request = agg->num_request;
+	last.num_api_request = agg->num_api_request;
+	last.num_reject_ruleset = agg->num_reject_ruleset;
+	last.num_reject_timeout = agg->num_reject_timeout;
+	last.num_reject_upstream = agg->num_reject_upstream;
 }
 
 #if WITH_RULESET
@@ -293,10 +297,9 @@ static void append_vmstats(
 
 static void append_server_stats(
 	struct io_stream *restrict w, const struct server *restrict s,
-	const int_fast64_t uptime, const bool runtime)
+	const struct server_stats *restrict agg, const int_fast64_t uptime,
+	const bool runtime)
 {
-	struct server_stats agg;
-	server_stats(s, &agg);
 	const struct resolver_stats *restrict resolv_stats =
 		resolver_stats(s->resolver);
 
@@ -308,16 +311,16 @@ static void append_server_stats(
 			local_tzoff(server_time));
 	}
 	FORMAT_DURATION(str_uptime, make_duration_nanos(uptime));
-	FORMAT_BYTES(xfer_up, (double)agg.byt_up);
-	FORMAT_BYTES(xfer_down, (double)agg.byt_down);
+	FORMAT_BYTES(xfer_up, (double)agg->byt_up);
+	FORMAT_BYTES(xfer_down, (double)agg->byt_down);
 	/* The setup counters are split by socket, not by phase: the "hs_"
 	 * (handshake) naming they used to carry no longer describes them */
-	FORMAT_BYTES(client_rx, (double)agg.byt_client_recv);
-	FORMAT_BYTES(client_tx, (double)agg.byt_client_send);
-	FORMAT_BYTES(upstream_rx, (double)agg.byt_dial_recv);
-	FORMAT_BYTES(upstream_tx, (double)agg.byt_dial_send);
-	FORMAT_BYTES(api_recv, (double)agg.api_byt_recv);
-	FORMAT_BYTES(api_send, (double)agg.api_byt_send);
+	FORMAT_BYTES(client_rx, (double)agg->byt_client_recv);
+	FORMAT_BYTES(client_tx, (double)agg->byt_client_send);
+	FORMAT_BYTES(upstream_rx, (double)agg->byt_dial_recv);
+	FORMAT_BYTES(upstream_tx, (double)agg->byt_dial_send);
+	FORMAT_BYTES(api_recv, (double)agg->api_byt_recv);
+	FORMAT_BYTES(api_send, (double)agg->api_byt_send);
 
 	(void)io_bufprintf(
 		w,
@@ -337,21 +340,21 @@ static void append_server_stats(
 		/* Server Time, Uptime */
 		timestamp, str_uptime,
 		/* Num Sessions */
-		agg.num_sessions, agg.num_halfopen, agg.num_sessions_peak,
+		agg->num_sessions, agg->num_halfopen, agg->num_sessions_peak,
 		/* Num Rejected */
-		agg.num_reject_ruleset, agg.num_reject_timeout,
-		agg.num_reject_upstream,
+		agg->num_reject_ruleset, agg->num_reject_timeout,
+		agg->num_reject_upstream,
 		/* Conn Accepts */
-		agg.num_serve, agg.num_accept - agg.num_serve,
+		agg->num_serve, agg->num_accept - agg->num_serve,
 		/* Name Resolves */
 		resolv_stats->num_success,
 		resolv_stats->num_query - resolv_stats->num_success,
 		/* Requests */
-		agg.num_success, agg.num_request - agg.num_success, client_rx,
-		client_tx,
+		agg->num_success, agg->num_request - agg->num_success,
+		client_rx, client_tx,
 		/* API Requests */
-		agg.num_api_success, agg.num_api_request - agg.num_api_success,
-		api_recv, api_send,
+		agg->num_api_success,
+		agg->num_api_request - agg->num_api_success, api_recv, api_send,
 		/* Upstream Setup */
 		upstream_rx, upstream_tx,
 		/* Traffic */
@@ -359,13 +362,13 @@ static void append_server_stats(
 
 #if WITH_RULESET
 	{
-		FORMAT_BYTES(cli_recv, (double)agg.api_client_byt_recv);
-		FORMAT_BYTES(cli_send, (double)agg.api_client_byt_send);
+		FORMAT_BYTES(cli_recv, (double)agg->api_client_byt_recv);
+		FORMAT_BYTES(cli_send, (double)agg->api_client_byt_send);
 		(void)io_bufprintf(
 			w,
 			"API Client          : %" PRIuLEAST64
 			" reqs, Rx %s, Tx %s\n",
-			agg.num_api_client_request, cli_recv, cli_send);
+			agg->num_api_client_request, cli_recv, cli_send);
 	}
 #endif /* WITH_RULESET */
 
@@ -384,10 +387,10 @@ static void append_server_stats(
 	(void)runtime;
 #endif /* WITH_RULESET */
 
-	if (agg.num_connects > 0) {
+	if (agg->num_connects > 0) {
 		const struct percentiles p = calc_percentiles(
-			ARRAY_SIZE(agg.connect_ns), agg.num_connects,
-			agg.connect_ns);
+			ARRAY_SIZE(agg->connect_ns), agg->num_connects,
+			agg->connect_ns);
 		FORMAT_DURATION(p50_str, make_duration_nanos(p.p50));
 		FORMAT_DURATION(p90_str, make_duration_nanos(p.p90));
 		FORMAT_DURATION(p99_str, make_duration_nanos(p.p99));
@@ -558,14 +561,18 @@ http_handle_stats(struct ev_loop *loop, struct api_ctx *restrict ctx)
 		last.is_set = true;
 		last.tstamp = now;
 	}
-	if (opt.server) {
-		append_server_stats(w, ctx->s, uptime, opt.runtime);
-	}
-	/* The window is shared with ruleset.stats' dt below and every stateful
-	 * request consumes it, so resample the baselines even for a request
-	 * that reports no rates */
-	if (dt > 0) {
-		server_stats_stateful(opt.server ? w : NULL, ctx->s, dt);
+	if (opt.server || dt > 0) {
+		struct server_stats agg;
+		server_stats(ctx->s, &agg);
+		if (opt.server) {
+			append_server_stats(
+				w, ctx->s, &agg, uptime, opt.runtime);
+		}
+		/* Every stateful request consumes the window shared with
+		 * ruleset.stats, including requests that omit the server report. */
+		if (dt > 0) {
+			server_stats_stateful(opt.server ? w : NULL, &agg, dt);
+		}
 	}
 
 #if WITH_RULESET
@@ -1204,7 +1211,7 @@ http_handle_metrics(struct ev_loop *loop, struct api_ctx *restrict ctx)
 			format_sample(
 				sample, sizeof(sample), (double)p.p99 * 1e-9));
 		APPEND_METRIC(
-			"connect_latency_seconds_count", "%zu",
+			"connect_latency_seconds_count", "%" PRIuLEAST64,
 			agg.num_connects);
 	}
 

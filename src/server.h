@@ -48,7 +48,7 @@ struct server_stats {
 	/* Bytes relayed toward the client, including SOCKS5 UDP reply headers */
 	uint_least64_t byt_down;
 	/* Successful connection count (histogram index) */
-	size_t num_connects;
+	uint_least64_t num_connects;
 	/* Connection latency ring buffer (ns) */
 	int_least64_t connect_ns[256];
 

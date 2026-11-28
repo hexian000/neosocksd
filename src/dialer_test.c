@@ -1704,7 +1704,7 @@ T_DECLARE_CASE(dialer_latency_samples_wrap_and_exclude_unsuccessful_dials)
 	for (size_t i = 0; i < capacity; i++) {
 		server.stats.connect_ns[i] = -1;
 	}
-	server.stats.num_connects = capacity - 1;
+	server.stats.num_connects = UINT32_MAX;
 	dialer_init(
 		&d,
 		&(struct dialer_cb){ .func = dialer_finish_cb,
@@ -1723,7 +1723,8 @@ T_DECLARE_CASE(dialer_latency_samples_wrap_and_exclude_unsuccessful_dials)
 		const size_t slot = (capacity - 1 + i) % capacity;
 		const int_least64_t sample = server.stats.connect_ns[slot];
 		sampled[i] = result.fd >= 0 && d.err == DIALER_OK &&
-			     server.stats.num_connects == capacity + i &&
+			     server.stats.num_connects ==
+				     (uint_least64_t)UINT32_MAX + 1 + i &&
 			     sample >= after - d.start_ns &&
 			     sample <= finished - d.start_ns;
 		int accepted_fd =

@@ -1146,7 +1146,7 @@ T_DECLARE_CASE(base_ruleset_pcall_event_samples_wrap)
 	lua_State *const L = new_ruleset_lua(_t_, &r);
 	r.L = L;
 	const size_t n = ARRAY_SIZE(r.vmstats.event_ns);
-	r.vmstats.num_events = n - 1;
+	r.vmstats.num_events = UINT32_MAX;
 	for (size_t i = 0; i < n; i++) {
 		r.vmstats.event_ns[i] = -1;
 	}
@@ -1161,7 +1161,7 @@ T_DECLARE_CASE(base_ruleset_pcall_event_samples_wrap)
 	T_CALL_SUBCASE(check_event_clock, (size_t)2);
 	T_EXPECT(ok);
 	T_EXPECT_EQ(lua_tointeger(L, -1), (lua_Integer)7);
-	T_EXPECT_EQ(r.vmstats.num_events, n);
+	T_EXPECT_EQ(r.vmstats.num_events, UINT64_C(4294967296));
 	for (size_t i = 0; i < n; i++) {
 		T_EXPECT_EQ(
 			r.vmstats.event_ns[i],
@@ -1177,7 +1177,7 @@ T_DECLARE_CASE(base_ruleset_pcall_event_samples_wrap)
 	const bool failed = ruleset_pcall(&r, pcall_raise_error, 0, 0);
 	T_CALL_SUBCASE(check_event_clock, (size_t)2);
 	T_EXPECT(!failed);
-	T_EXPECT_EQ(r.vmstats.num_events, n + 1);
+	T_EXPECT_EQ(r.vmstats.num_events, UINT64_C(4294967297));
 	for (size_t i = 0; i < n; i++) {
 		int_least64_t expected = -1;
 		if (i == 0) {

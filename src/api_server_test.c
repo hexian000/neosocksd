@@ -228,9 +228,12 @@ const struct resolver_stats *resolver_stats(const struct resolver *restrict r)
 	return &resolver_stub_stats;
 }
 
+static size_t server_stats_calls;
+
 void server_stats(
 	const struct server *restrict s, struct server_stats *restrict out)
 {
+	server_stats_calls++;
 	*out = s->stats;
 	out->num_accept = 0;
 	out->num_serve = 0;
@@ -1937,12 +1940,14 @@ T_DECLARE_CASE(stats_post_without_server_advances_rate_baselines)
 
 	/* The window statics outlive each case, so this request only takes this
 	 * case's own baselines */
+	server_stats_calls = 0;
 	T_CHECK(send_request(
 		peer_fd, "POST /stats?nobanner=1 HTTP/1.1\r\nHost: test\r\n"
 			 "Content-Length: 0\r\n\r\n"));
 	{
 		const ssize_t n =
 			recv_response(loop, peer_fd, rsp, sizeof(rsp));
+		T_EXPECT_EQ(server_stats_calls, 1);
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 	}
@@ -1950,6 +1955,7 @@ T_DECLARE_CASE(stats_post_without_server_advances_rate_baselines)
 	/* Traffic that belongs to the window the next request closes */
 	api->listeners[0].stats.num_accept += 100;
 	api->listeners[0].stats.num_serve += 100;
+	server_stats_calls = 0;
 	T_CHECK(send_request(
 		peer_fd,
 		"POST /stats?nobanner=1&server=0 HTTP/1.1\r\nHost: test\r\n"
@@ -1957,18 +1963,21 @@ T_DECLARE_CASE(stats_post_without_server_advances_rate_baselines)
 	{
 		const ssize_t n =
 			recv_response(loop, peer_fd, rsp, sizeof(rsp));
+		T_EXPECT_EQ(server_stats_calls, 1);
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT(!find_bytes(rsp, (size_t)n, "Accept Rate"));
 	}
 
 	/* No counter moved since, so every rate over this window is zero */
+	server_stats_calls = 0;
 	T_CHECK(send_request(
 		peer_fd, "POST /stats?nobanner=1 HTTP/1.1\r\nHost: test\r\n"
 			 "Content-Length: 0\r\n\r\n"));
 	{
 		const ssize_t n =
 			recv_response(loop, peer_fd, rsp, sizeof(rsp));
+		T_EXPECT_EQ(server_stats_calls, 1);
 		T_EXPECT(n > 0);
 		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
 		T_EXPECT(find_bytes(
@@ -2266,13 +2275,17 @@ T_DECLARE_CASE(stats_connect_latency_shows_percentiles)
 	struct api_fixture *fixture = fixture_new(_t_);
 	static const struct {
 		bool wrapped;
+		uint_least64_t lifetime;
 		const char *percentiles;
 		double p50, p90, p99;
 	} cases[] = {
-		{ false, "P50=11.00ms P90=19.00ms P99=20.00ms MAX=20.00ms",
+		{ false, 20, "P50=11.00ms P90=19.00ms P99=20.00ms MAX=20.00ms",
 		  0.011, 0.019, 0.020 },
-		{ true, "P50=129.0ms P90=231.0ms P99=254.0ms MAX=256.0ms",
+		{ true, 273, "P50=129.0ms P90=231.0ms P99=254.0ms MAX=256.0ms",
 		  0.129, 0.231, 0.254 },
+		{ true, UINT64_C(4294967297),
+		  "P50=129.0ms P90=231.0ms P99=254.0ms MAX=256.0ms", 0.129,
+		  0.231, 0.254 },
 	};
 	for (size_t c = 0; c < ARRAY_SIZE(cases); c++) {
 		struct ev_loop *loop = fixture_start(fixture);
@@ -2286,7 +2299,7 @@ T_DECLARE_CASE(stats_connect_latency_shows_percentiles)
 			api->stats.connect_ns[i] = 9000000000;
 		}
 		const size_t n = cases[c].wrapped ? cap : 20;
-		const size_t count = cases[c].wrapped ? cap + 17 : n;
+		const uint_least64_t count = cases[c].lifetime;
 		/* Reproduce ring writes: only the last capacity samples survive.
 		 * Multiplication by an odd number permutes a power-of-two ring. */
 		for (size_t i = 0; i < n; i++) {
@@ -2434,18 +2447,32 @@ T_DECLARE_CASE(stats_ruleset_event_percentile_values)
 		RS.vmstats_before.event_ns[i] =
 			(int_least64_t)((i * 7) % 20 + 1) * 1000000;
 	}
+	RS.vmstats_after.num_events = UINT32_MAX;
+	for (size_t i = 1; i < ARRAY_SIZE(RS.vmstats_after.event_ns); i++) {
+		RS.vmstats_after.event_ns[i] = 20000000;
+	}
 	start_api(fixture, &peer_fd);
-	T_CHECK(send_request(
-		peer_fd,
-		"GET /stats?runtime=1 HTTP/1.1\r\nHost: test\r\n\r\n"));
-	const ssize_t n = recv_response(loop, peer_fd, rsp, sizeof(rsp));
-	T_CHECK(n > 0);
-	T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
+	/* Read the partial window, then a full window at 2^32 and 2^32+1. */
+	static const char full[] =
+		"Ruleset Events      : P50=20.00ms P90=20.00ms P99=20.00ms MAX=20.00ms";
+	static const char *const expected[] = {
+		"Ruleset Events      : P50=11.00ms P90=19.00ms P99=20.00ms MAX=20.00ms",
+		full,
+		full,
+	};
+	for (size_t i = 0; i < ARRAY_SIZE(expected); i++) {
+		T_CHECK(send_request(
+			peer_fd,
+			"GET /stats?runtime=1 HTTP/1.1\r\nHost: test\r\n\r\n"));
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
+		T_CHECK(n > 0);
+		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
+		T_EXPECT(find_bytes(rsp, (size_t)n, expected[i]));
+		RS.vmstats_after.num_events++;
+	}
 	fixture_finish(fixture);
-	T_EXPECT(find_bytes(
-		rsp, (size_t)n,
-		"Ruleset Events      : P50=11.00ms P90=19.00ms P99=20.00ms MAX=20.00ms"));
-	T_EXPECT_EQ(RS.vmstats_count, (size_t)1);
+	T_EXPECT_EQ(RS.vmstats_count, (size_t)3);
 }
 
 T_DECLARE_CASE(stats_post_with_ruleset_q)
