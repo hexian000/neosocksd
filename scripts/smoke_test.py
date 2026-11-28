@@ -34,6 +34,7 @@ import threading
 import time
 import weakref
 import zlib
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
@@ -76,16 +77,26 @@ def ensure_project_root(root: Path) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def free_port() -> int:
-    """Return a currently-unused TCP port on the loopback interface.
+def free_ports(count: int) -> Tuple[int, ...]:
+    """Select distinct loopback TCP ports while holding every probe bound.
 
-    There is an inherent race between closing the probe socket and the daemon
-    binding the port, but in practice neosocksd binds immediately on startup and
-    nothing else competes for loopback ephemeral ports during the test.
+    The sockets close together before the daemon binds. Another process can
+    still claim a port during that handoff, but the fixture cannot select the
+    same endpoint twice before starting its listeners.
     """
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind((HOST, 0))
-        return s.getsockname()[1]
+    with ExitStack() as probes:
+        ports = []
+        for _ in range(count):
+            sock = probes.enter_context(
+                socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            )
+            sock.bind((HOST, 0))
+            ports.append(sock.getsockname()[1])
+        return tuple(ports)
+
+
+def free_port() -> int:
+    return free_ports(1)[0]
 
 
 def recv_exact(sock: socket.socket, count: int) -> bytes:
@@ -914,12 +925,12 @@ def t_cli_ruleset_proxy_notice(ctx: Context) -> None:
     notice must say so exactly once. It once claimed the chain would be
     "overwritten by ruleset", and main() validated the config twice on the -r
     path, so it was also logged twice."""
-    listen = free_port()
+    listen, proxy = free_ports(2)
     ruleset = write_ruleset(ctx.tmpdir, "direct.lua", direct_ruleset())
     with Daemon(
         ctx.binary,
         ["-l", "%s:%d" % (HOST, listen),
-         "-x", "socks5://%s:%d" % (HOST, free_port()),
+         "-x", "socks5://%s:%d" % (HOST, proxy),
          "-r", str(ruleset)],
         listen_port=listen,
         loglevel=6,
@@ -938,11 +949,11 @@ def t_cli_ruleset_proxy_notice(ctx: Context) -> None:
 @test("cli/no-ruleset-no-proxy-notice")
 def t_cli_no_ruleset_no_proxy_notice(ctx: Context) -> None:
     """-x without a ruleset has nothing to extend it, so nothing is said."""
-    listen = free_port()
+    listen, proxy = free_ports(2)
     with Daemon(
         ctx.binary,
         ["-l", "%s:%d" % (HOST, listen),
-         "-x", "socks5://%s:%d" % (HOST, free_port())],
+         "-x", "socks5://%s:%d" % (HOST, proxy)],
         listen_port=listen,
         loglevel=6,
     ) as d:
@@ -1083,8 +1094,7 @@ def t_cli_startup_failure_cleanup(ctx: Context) -> None:
 
 
 def _socks_daemon(ctx: Context) -> Tuple[Daemon, int, int]:
-    listen = free_port()
-    api = free_port()
+    listen, api = free_ports(2)
     d = Daemon(
         ctx.binary,
         ["-l", "%s:%d" % (HOST, listen)],
@@ -1163,10 +1173,14 @@ def t_socks5_udp(ctx: Context) -> None:
                     HOST, ctx.udp_echo_port
                 )
                 usock.sendto(header + payload, (relay_host, relay_port))
-                data, _ = usock.recvfrom(4096)
-            # The reply is SOCKS5-UDP-header-prefixed; the echoed payload trails
-            assert data.endswith(payload), (
-                "UDP relay returned %r, expected trailing %r" % (data, payload)
+                data, peer = usock.recvfrom(4096)
+            assert peer == (relay_host, relay_port), (
+                "UDP reply came from %r, expected relay %r"
+                % (peer, (relay_host, relay_port))
+            )
+            assert data == header + payload, (
+                "UDP relay returned %r, expected %r"
+                % (data, header + payload)
             )
 
 
@@ -1211,17 +1225,22 @@ def t_socks5_bind(ctx: Context) -> None:
 
 @test("socks5/refused")
 def t_socks5_refused(ctx: Context) -> None:
-    d, listen, _ = _socks_daemon(ctx)
-    dead = free_port()  # nothing listening here
-    with d:
-        try:
-            socks5_connect(HOST, listen, HOST, dead).close()
-        except SocksError as e:
-            assert e.stage == "connect", (
-                "expected a CONNECT-stage failure, got stage=%r" % e.stage
-            )
-            return
-        raise AssertionError("expected SOCKS5 failure for closed target port")
+    # Keep the destination bound but not listening throughout the attempt.
+    # Selecting the daemon's ports while it is bound keeps them distinct too.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as target:
+        target.bind((HOST, 0))
+        dead = target.getsockname()[1]
+        d, listen, _ = _socks_daemon(ctx)
+        with d:
+            try:
+                socks5_connect(HOST, listen, HOST, dead).close()
+            except SocksError as e:
+                assert e.stage == "connect" and e.code == 0x05, (
+                    "expected connection refused (REP=0x05), got stage=%r code=%r"
+                    % (e.stage, e.code)
+                )
+                return
+            raise AssertionError("expected SOCKS5 failure for closed target port")
 
 
 @test("socks4/ipv4")
@@ -1390,8 +1409,7 @@ def t_ruleset_credentials(ctx: Context) -> None:
 
 def _http_daemon(ctx: Context, extra: Tuple[str, ...] = ()) -> Tuple[Daemon, int]:
     """Start a daemon with a SOCKS listener and an HTTP proxy port."""
-    listen = free_port()
-    http_port = free_port()
+    listen, http_port = free_ports(2)
     args = [
         "-l", "%s:%d" % (HOST, listen),
         "--http", "%s:%d" % (HOST, http_port),
@@ -1437,8 +1455,7 @@ def t_forward_tcp(ctx: Context) -> None:
 
 @test("chain/socks5-over-socks5")
 def t_chain(ctx: Context) -> None:
-    upstream = free_port()
-    front = free_port()
+    upstream, front = free_ports(2)
     up = Daemon(
         ctx.binary,
         ["-l", "%s:%d" % (HOST, upstream)],
@@ -1468,9 +1485,7 @@ def t_chain(ctx: Context) -> None:
 @test("chain/socks5-over-http")
 def t_chain_over_http(ctx: Context) -> None:
     """Chain a client's SOCKS5 request out through an http:// upstream dialer."""
-    up_socks = free_port()
-    up_http = free_port()
-    front = free_port()
+    up_socks, up_http, front = free_ports(3)
     up = Daemon(
         ctx.binary,
         [
@@ -1501,8 +1516,7 @@ def t_chain_over_http(ctx: Context) -> None:
 @test("chain/socks5-over-socks4a")
 def t_chain_over_socks4a(ctx: Context) -> None:
     """Chain a client's SOCKS5 request out through a socks4a:// upstream."""
-    upstream = free_port()
-    front = free_port()
+    upstream, front = free_ports(2)
     up = Daemon(
         ctx.binary,
         ["-l", "%s:%d" % (HOST, upstream)],
@@ -1559,8 +1573,7 @@ def t_pipe(ctx: Context) -> None:
 
 @test("ruleset/redirect")
 def t_ruleset_redirect(ctx: Context) -> None:
-    listen = free_port()
-    api = free_port()
+    listen, api = free_ports(2)
     ruleset = write_ruleset(
         ctx.tmpdir, "redirect.lua", redirect_ruleset(
             "smoke.test:80", ctx.echo_addr)
@@ -1579,8 +1592,7 @@ def t_ruleset_redirect(ctx: Context) -> None:
 
 @test("ruleset/reject")
 def t_ruleset_reject(ctx: Context) -> None:
-    listen = free_port()
-    api = free_port()
+    listen, api = free_ports(2)
     ruleset = write_ruleset(
         ctx.tmpdir, "redirect.lua", redirect_ruleset(
             "smoke.test:80", ctx.echo_addr)
@@ -1643,8 +1655,7 @@ def t_api_metrics(ctx: Context) -> None:
 
 @test("api/invoke")
 def t_api_invoke(ctx: Context) -> None:
-    listen = free_port()
-    api = free_port()
+    listen, api = free_ports(2)
     ruleset = write_ruleset(ctx.tmpdir, "direct.lua", direct_ruleset())
     with Daemon(
         ctx.binary,
@@ -1669,8 +1680,7 @@ def _lua_string(data: bytes) -> str:
 
 @test("api/lua-string-literal")
 def t_api_lua_string_literal(ctx: Context) -> None:
-    listen = free_port()
-    api = free_port()
+    listen, api = free_ports(2)
     ruleset = write_ruleset(ctx.tmpdir, "literal.lua", direct_ruleset())
     with Daemon(
         ctx.binary,
@@ -1710,8 +1720,7 @@ def t_api_rpcall(ctx: Context) -> None:
     """/ruleset/rpcall is the only endpoint with a content-type contract on both
     directions, the only one that negotiates a deflated response, and the only
     one whose body is a marshaled Lua chunk. Drive all three."""
-    listen = free_port()
-    api = free_port()
+    listen, api = free_ports(2)
     ruleset = write_ruleset(ctx.tmpdir, "direct.lua", direct_ruleset())
     with Daemon(
         ctx.binary,
@@ -1833,8 +1842,7 @@ def t_api_rpcall_invoke(ctx: Context) -> None:
     /ruleset/rpcall, so request building, response decode and the result
     hand-back cross a real socket instead of a mocked collaborator."""
     ruleset = write_ruleset(ctx.tmpdir, "direct.lua", direct_ruleset())
-    remote_listen = free_port()
-    remote_api = free_port()
+    remote_listen, remote_api = free_ports(2)
     remote = Daemon(
         ctx.binary,
         ["-l", "%s:%d" % (HOST, remote_listen), "-r", str(ruleset)],
@@ -1843,8 +1851,7 @@ def t_api_rpcall_invoke(ctx: Context) -> None:
         name="rpc-remote",
     )
     with remote:
-        listen = free_port()
-        api = free_port()
+        listen, api = free_ports(2)
         with Daemon(
             ctx.binary,
             ["-l", "%s:%d" % (HOST, listen), "-r", str(ruleset)],
@@ -1899,8 +1906,7 @@ def t_api_rpcall_invoke(ctx: Context) -> None:
 
 @test("api/ruleset-update")
 def t_api_ruleset_update(ctx: Context) -> None:
-    listen = free_port()
-    api = free_port()
+    listen, api = free_ports(2)
     initial = write_ruleset(
         ctx.tmpdir, "ru0.lua", redirect_ruleset("smoke.test:80", ctx.echo_addr)
     )
@@ -1956,8 +1962,7 @@ def t_api_ruleset_update(ctx: Context) -> None:
 
 @test("api/gc")
 def t_api_gc(ctx: Context) -> None:
-    listen = free_port()
-    api = free_port()
+    listen, api = free_ports(2)
     ruleset = write_ruleset(ctx.tmpdir, "direct.lua", direct_ruleset())
     with Daemon(
         ctx.binary,
@@ -1976,8 +1981,7 @@ def t_api_gc(ctx: Context) -> None:
 
 @test("config/boot")
 def t_config_boot(ctx: Context) -> None:
-    listen = free_port()
-    api = free_port()
+    listen, api = free_ports(2)
     config = (
         "local ruleset = {}\n"
         "function ruleset.resolve(addr) return addr end\n"
@@ -2008,7 +2012,7 @@ def t_config_boot_proxy_notice(ctx: Context) -> None:
     """The proxy-chain notice must fire for a ruleset installed from a boot
     config too. It once tested the -r filename, which a boot config never sets,
     so this configuration was silently never told."""
-    listen = free_port()
+    listen, proxy = free_ports(2)
     config = (
         "local ruleset = {}\n"
         "function ruleset.resolve(addr) return addr end\n"
@@ -2022,7 +2026,7 @@ def t_config_boot_proxy_notice(ctx: Context) -> None:
         "}\n"
     ) % (
         "%s:%d" % (HOST, listen),
-        "socks5://%s:%d" % (HOST, free_port()),
+        "socks5://%s:%d" % (HOST, proxy),
     )
     cfg = write_ruleset(ctx.tmpdir, "boot_proxy.lua", config)
     with Daemon(
