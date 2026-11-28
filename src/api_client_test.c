@@ -88,6 +88,7 @@ struct stub_state {
 	struct resolver *dial_resolver;
 	struct server *dial_server;
 	struct ev_loop *dial_loop;
+	struct dialer *dialer_ptr;
 	int_least32_t dialer_do_calls;
 	int_least32_t dialer_cancel_calls;
 	int_least32_t dialreq_free_calls;
@@ -124,6 +125,7 @@ static void reset_stub_state(void)
 	S.dial_resolver = NULL;
 	S.dial_server = NULL;
 	S.dial_loop = NULL;
+	S.dialer_ptr = NULL;
 	S.dialer_do_calls = 0;
 	S.dialer_cancel_calls = 0;
 	S.dialreq_free_calls = 0;
@@ -526,6 +528,7 @@ void dialer_do(
 	S.dial_resolver = resolver;
 	S.dial_server = server;
 	S.dial_loop = loop;
+	S.dialer_ptr = d;
 	S.dialer_do_calls++;
 	d->err = S.dialer_err;
 	d->syserr = S.dialer_syserr;
@@ -539,8 +542,8 @@ void dialer_do(
 
 void dialer_cancel(struct dialer *restrict d, struct ev_loop *restrict loop)
 {
-	(void)d;
-	(void)loop;
+	T_CHECK(d == S.dialer_ptr);
+	T_CHECK(loop == S.dial_loop);
 	S.dialer_cancel_calls++;
 }
 
@@ -2047,8 +2050,7 @@ T_DECLARE_SUBCASE(cancel_after_response, const char *restrict resp)
 
 	api_client_cancel(f->ctx);
 	f->ctx = NULL;
-	T_EXPECT(!test_wait_until(
-		loop, cb_called_predicate, &f->out, TEST_WAIT_SHORT_SEC));
+	T_EXPECT_EQ(ev_run(loop, EVRUN_NOWAIT), 0);
 	T_EXPECT(!f->out.called);
 
 	T_CHECK(fixture_close_peer(f) == 0);

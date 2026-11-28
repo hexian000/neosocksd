@@ -662,6 +662,7 @@ static struct {
 	enum stub_dialer_mode dialer_mode;
 	uint_least64_t *dialer_byt_sent, *dialer_byt_recv;
 	struct ev_loop *dialer_loop;
+	struct dialer *dialer_ptr;
 	const struct config *dialer_conf;
 	struct resolver *dialer_resolver;
 	struct server *dialer_server;
@@ -736,6 +737,7 @@ static void stub_reset(void)
 	STUB.dialer_byt_sent = NULL;
 	STUB.dialer_byt_recv = NULL;
 	STUB.dialer_loop = NULL;
+	STUB.dialer_ptr = NULL;
 	STUB.dialer_conf = NULL;
 	STUB.dialer_resolver = NULL;
 	STUB.dialer_server = NULL;
@@ -911,6 +913,7 @@ void dialer_do(
 	STUB.dialer_request = stub_dialreq_copy(req, 0);
 	T_CHECK(STUB.dialer_request != NULL);
 	STUB.dialer_loop = loop;
+	STUB.dialer_ptr = d;
 	STUB.dialer_conf = conf;
 	STUB.dialer_resolver = resolver;
 	STUB.dialer_server = server;
@@ -948,8 +951,8 @@ void dialer_do(
 
 void dialer_cancel(struct dialer *restrict d, struct ev_loop *restrict loop)
 {
-	(void)d;
-	(void)loop;
+	T_CHECK(d == STUB.dialer_ptr);
+	T_CHECK(loop == STUB.dialer_loop);
 	STUB.dialer_cancel_count++;
 }
 

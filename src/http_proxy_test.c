@@ -204,6 +204,7 @@ struct stub_state {
 	int dialer_result_fd;
 	uint_least64_t *dialer_byt_sent, *dialer_byt_recv;
 	struct ev_loop *dialer_loop;
+	struct dialer *dialer_ptr;
 	const struct config *dialer_conf;
 	struct resolver *dialer_resolver;
 	struct server *dialer_server;
@@ -326,6 +327,7 @@ static void reset_stub_state(void)
 	S.dialer_byt_sent = NULL;
 	S.dialer_byt_recv = NULL;
 	S.dialer_loop = NULL;
+	S.dialer_ptr = NULL;
 	S.dialer_conf = NULL;
 	S.dialer_resolver = NULL;
 	S.dialer_server = NULL;
@@ -504,6 +506,7 @@ void dialer_do(
 	S.dialed_request = req;
 	S.dialer_do_calls++;
 	S.dialer_loop = loop;
+	S.dialer_ptr = d;
 	S.dialer_conf = conf;
 	S.dialer_resolver = resolver;
 	S.dialer_server = server;
@@ -518,8 +521,8 @@ void dialer_do(
 
 void dialer_cancel(struct dialer *restrict d, struct ev_loop *restrict loop)
 {
-	(void)d;
-	(void)loop;
+	T_CHECK(d == S.dialer_ptr);
+	T_CHECK(loop == S.dialer_loop);
 	S.dialer_cancel_calls++;
 }
 

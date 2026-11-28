@@ -75,6 +75,12 @@ static struct {
 	} transparent_calls[SERVER_LISTENERS_MAX];
 	size_t num_transparent_calls;
 	int dialreq_free_calls;
+	size_t serve_calls;
+	serve_fn handler;
+	struct server *served_server;
+	struct ev_loop *served_loop;
+	union sockaddr_max served_peer;
+	bool served_connected;
 #if WITH_RULESET
 	bool ruleset_new_ok;
 	bool ruleset_load_ok;
@@ -348,44 +354,48 @@ void dialreq_free(struct dialreq *req)
 	}
 }
 
+static void observe_serve(
+	serve_fn handler, struct server *s, struct ev_loop *loop, int fd,
+	const struct sockaddr *peer)
+{
+	CONTROL.serve_calls++;
+	CONTROL.handler = handler;
+	CONTROL.served_server = s;
+	CONTROL.served_loop = loop;
+	sa_copy(&CONTROL.served_peer.sa, peer);
+	union sockaddr_max actual;
+	socklen_t len = sizeof(actual);
+	CONTROL.served_connected = getpeername(fd, &actual.sa, &len) == 0 &&
+				   sa_equals(&actual.sa, peer);
+	(void)close(fd);
+}
+
 void api_serve(
 	struct server *s, struct ev_loop *loop, int accepted_fd,
 	const struct sockaddr *accepted_sa)
 {
-	(void)s;
-	(void)loop;
-	(void)accepted_sa;
-	(void)close(accepted_fd);
+	observe_serve(api_serve, s, loop, accepted_fd, accepted_sa);
 }
 
 void forward_serve(
 	struct server *s, struct ev_loop *loop, int accepted_fd,
 	const struct sockaddr *accepted_sa)
 {
-	(void)s;
-	(void)loop;
-	(void)accepted_sa;
-	(void)close(accepted_fd);
+	observe_serve(forward_serve, s, loop, accepted_fd, accepted_sa);
 }
 
 void http_proxy_serve(
 	struct server *s, struct ev_loop *loop, int accepted_fd,
 	const struct sockaddr *accepted_sa)
 {
-	(void)s;
-	(void)loop;
-	(void)accepted_sa;
-	(void)close(accepted_fd);
+	observe_serve(http_proxy_serve, s, loop, accepted_fd, accepted_sa);
 }
 
 void socks_serve(
 	struct server *s, struct ev_loop *loop, int accepted_fd,
 	const struct sockaddr *accepted_sa)
 {
-	(void)s;
-	(void)loop;
-	(void)accepted_sa;
-	(void)close(accepted_fd);
+	observe_serve(socks_serve, s, loop, accepted_fd, accepted_sa);
 }
 
 #if WITH_TPROXY
@@ -393,10 +403,7 @@ void tproxy_serve(
 	struct server *s, struct ev_loop *loop, int accepted_fd,
 	const struct sockaddr *accepted_sa)
 {
-	(void)s;
-	(void)loop;
-	(void)accepted_sa;
-	(void)close(accepted_fd);
+	observe_serve(tproxy_serve, s, loop, accepted_fd, accepted_sa);
 }
 #endif /* WITH_TPROXY */
 
@@ -678,6 +685,21 @@ T_DECLARE_CASE(server_fixture_intentional_failure)
 	T_EXPECT(false);
 }
 
+T_DECLARE_SUBCASE(
+	expect_handler, struct server *s, struct ev_loop *loop,
+	const int client_fd, serve_fn handler, const size_t calls)
+{
+	union sockaddr_max client;
+	socklen_t len = sizeof(client);
+	T_CHECK(getsockname(client_fd, &client.sa, &len) == 0);
+	T_EXPECT_EQ(CONTROL.serve_calls, calls);
+	T_EXPECT(CONTROL.handler == handler);
+	T_EXPECT_EQ(CONTROL.served_server, s);
+	T_EXPECT_EQ(CONTROL.served_loop, loop);
+	T_EXPECT(CONTROL.served_connected);
+	T_EXPECT(sa_equals(&CONTROL.served_peer.sa, &client.sa));
+}
+
 T_DECLARE_CASE(server_start_accept_and_stop)
 {
 	struct server_fixture *fixture = fixture_new(_t_);
@@ -696,6 +718,8 @@ T_DECLARE_CASE(server_start_accept_and_stop)
 	T_EXPECT(test_wait_until(loop, served_once, s, 0.5));
 	T_EXPECT_EQ(s->listeners[0].stats.num_accept, 1);
 	T_EXPECT_EQ(s->listeners[0].stats.num_serve, 1);
+	T_CALL_SUBCASE(
+		expect_handler, s, loop, client_fd, socks_serve, (size_t)1);
 	T_EXPECT(s->stats.started != -1);
 
 	fixture_close(fixture, client_fd);
@@ -1304,6 +1328,8 @@ T_DECLARE_CASE(server_dual_listener_independent_accepts)
 	T_EXPECT(test_wait_until(loop, served_once, s, 0.5));
 	T_EXPECT_EQ(s->listeners[0].stats.num_serve, 1);
 	T_EXPECT_EQ(s->listeners[1].stats.num_serve, 0);
+	T_CALL_SUBCASE(
+		expect_handler, s, loop, client_fd, socks_serve, (size_t)1);
 	fixture_close(fixture, client_fd);
 
 	/* Connect to the second listener. */
@@ -1322,6 +1348,9 @@ T_DECLARE_CASE(server_dual_listener_independent_accepts)
 		T_EXPECT_EQ(s->listeners[0].stats.num_serve, num_serve);
 		T_EXPECT_EQ(s->listeners[1].stats.num_serve, 1);
 	}
+	T_CALL_SUBCASE(
+		expect_handler, s, loop, client_fd, http_proxy_serve,
+		(size_t)2);
 	fixture_close(fixture, client_fd);
 
 	server_stop(s);

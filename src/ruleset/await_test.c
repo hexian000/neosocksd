@@ -251,6 +251,8 @@ static struct {
 	struct proxyreq dial_proxy[2];
 	bool dial_pending;
 	bool dial_canceled;
+	struct ev_loop *forward_loop;
+	struct ruleset_callback *forward_cb;
 } STUB = {
 	.loop = NULL,
 	.resolve_start_ok = true,
@@ -310,6 +312,8 @@ static void reset_stub_state(void)
 	STUB.dial_num_proxy = 0;
 	STUB.dial_pending = false;
 	STUB.dial_canceled = false;
+	STUB.forward_loop = NULL;
+	STUB.forward_cb = NULL;
 }
 
 static void
@@ -942,8 +946,8 @@ static void mock_forward_commit(
 	struct ev_loop *loop, struct ruleset_callback *restrict cb,
 	const int fd)
 {
-	(void)loop;
-	(void)cb;
+	STUB.forward_loop = loop;
+	STUB.forward_cb = cb;
 	g_committed_fd = fd;
 }
 
@@ -1726,6 +1730,8 @@ T_DECLARE_CASE(await_forward_commits_on_success)
 	T_CHECK(fd >= 0);
 	trigger_dial_success(fd);
 
+	T_EXPECT_EQ(STUB.forward_loop, loop);
+	T_EXPECT_EQ(STUB.forward_cb, &mock_cb);
 	T_EXPECT_EQ(g_committed_fd, fd);
 	T_EXPECT_EQ(mock_state.cb, NULL); /* await.forward() cleared it */
 	lua_getglobal(L, "fwd_ok");

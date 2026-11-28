@@ -297,7 +297,8 @@ T_DECLARE_CASE(time_monotonic_seconds_from_clock_readings)
 		T_EXPECT_EQ(lua_gettop(L), 1);
 		T_EXPECT(lua_isnumber(L, 1));
 		T_EXPECT(lua_isinteger(L, 1) == 0);
-		T_EXPECT(fabs(lua_tonumber(L, 1) - cases[i].seconds) < 1e-12);
+		const lua_Number seconds = (lua_Number)cases[i].seconds;
+		T_EXPECT(fabs(lua_tonumber(L, 1) - seconds) < 1e-12);
 	}
 }
 

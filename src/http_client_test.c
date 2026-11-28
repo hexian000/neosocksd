@@ -56,6 +56,7 @@ static struct {
 	struct resolver *dial_resolver;
 	struct server *dial_server;
 	struct ev_loop *dial_loop;
+	struct dialer *dialer_ptr;
 	int_least32_t dialer_do_calls;
 	int_least32_t dialer_cancel_calls;
 	int_least32_t dialreq_free_calls;
@@ -80,6 +81,7 @@ static void stub_reset(void)
 	S.dial_resolver = NULL;
 	S.dial_server = NULL;
 	S.dial_loop = NULL;
+	S.dialer_ptr = NULL;
 	S.dialer_do_calls = 0;
 	S.dialer_cancel_calls = 0;
 	S.dialreq_free_calls = 0;
@@ -114,6 +116,7 @@ void dialer_do(
 	S.dial_resolver = resolver;
 	S.dial_server = server;
 	S.dial_loop = loop;
+	S.dialer_ptr = d;
 	S.dialer_do_calls++;
 	if (S.dialer_pending) {
 		/* Stay in-flight: the client remains in STATE_CLIENT_CONNECT */
@@ -130,8 +133,8 @@ void dialer_do(
 
 void dialer_cancel(struct dialer *restrict d, struct ev_loop *restrict loop)
 {
-	(void)d;
-	(void)loop;
+	T_CHECK(d == S.dialer_ptr);
+	T_CHECK(loop == S.dial_loop);
 	S.dialer_cancel_calls++;
 }
 
