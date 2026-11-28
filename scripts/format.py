@@ -59,7 +59,8 @@ Usage:
 ROOT is the repository to format when omitted (or ``.``), or a scope filter
 (one source-root subdirectory or a single tracked .c/.h file).  The C formatter
 only visits tracked, non-generated files in the build source roots; the
-normalization pass visits every tracked text file outside contrib/.
+normalization pass visits tracked regular text files outside contrib/. Both
+passes skip symbolic links.
 """
 
 from __future__ import annotations
@@ -85,76 +86,51 @@ _SOURCE_ROOTS = frozenset(("src", "examples", "tools"))
 _C_SUFFIXES = frozenset((".c", ".h"))
 
 
-def _is_within(path: Path, scope: Path) -> bool:
-    """True if *path* is *scope* itself or lies under *scope* (a directory).
-
-    Both are compared resolved, so a subdirectory or single-file *scope* acts
-    as a filter over an absolute path.
-    """
-    path = path.resolve()
-    scope = scope.resolve()
-    return path == scope or scope in path.parents
-
-
-def iter_c_files(repo_root: Path, scope: Path | None = None):
-    """Yield .c/.h files to format, excluding *.gen.[ch].
-
-    The source roots are the build-included ``src/``, ``examples/`` and
-    ``tools/`` trees.  The tracked-file list is the source oracle: filesystem
-    globbing would include ignored generated output (and any other untracked
-    source) that the formatter must leave alone.  *scope*, when given, narrows
-    the roots to a subdirectory or a single tracked source file.
-    """
-    out = subprocess.run(
-        ["git", "ls-files", "-z"],
-        capture_output=True, check=True, cwd=str(repo_root),
-    ).stdout
-    scope_resolved = scope.resolve() if scope is not None else None
-    for raw in out.split(b"\x00"):
-        if not raw:
-            continue
-        rel = os.fsdecode(raw)
-        path = repo_root / rel
-        in_source_root = rel.split("/", 1)[0] in _SOURCE_ROOTS
-        explicitly_selected = (
-            scope_resolved is not None and path.resolve() == scope_resolved)
-        if (path.suffix not in _C_SUFFIXES
-                or path.name.endswith((".gen.c", ".gen.h"))
-                or (not in_source_root and not explicitly_selected)
-                or not path.is_file()):
-            continue
-        if scope_resolved is not None and not _is_within(path, scope_resolved):
-            continue
-        yield path
+def _resolve_scope(scope: Path) -> Path | None:
+    """Resolve a scope after checking its named components for in-tree links."""
+    scope = scope.absolute()
+    # Check before resolving or collapsing "..", which can hide a link.
+    for part in reversed((scope, *scope.parents)):
+        if part.is_symlink() and _find_repo_root(part.parent) is not None:
+            return None
+    return scope.resolve()
 
 
 def iter_text_files(repo_root: Path, scope: Path | None = None):
-    """Yield git-tracked files under repo_root, excluding contrib/ (third-party).
-
-    *scope* narrows the run to a subdirectory or a single file.
-    """
-    # -z emits NUL-separated, verbatim paths; without it git C-quotes any path
-    # with non-ASCII bytes (core.quotePath=true), so a quoted string would never
-    # match an on-disk file and such files -- exactly the ones the Unicode pass
-    # exists for -- would be silently skipped.  Listing from the repo root (not
-    # cwd=scope) keeps the contrib/ prefix test meaningful under a subtree scope
-    # and lets *scope* be a file, which is not a valid git cwd.
+    """Yield tracked regular files outside contrib/ within the requested scope."""
+    repo_root = repo_root.resolve()
+    scope = _resolve_scope(scope) if scope is not None else repo_root
+    if scope is None:
+        return
+    # The index mode excludes tracked links even on checkouts that store their
+    # targets as plain text. -z preserves arbitrary pathnames.
     out = subprocess.run(
-        ["git", "ls-files", "-z"],
+        ["git", "ls-files", "--stage", "-z"],
         capture_output=True, check=True, cwd=str(repo_root),
     ).stdout
-    for raw in out.split(b"\x00"):
-        if not raw:
+    for record in out.split(b"\0"):
+        if not record.startswith((b"100644 ", b"100755 ")):
             continue
-        line = os.fsdecode(raw)
-        if line.startswith("contrib/"):
+        rel = os.fsdecode(record.split(b"\t", 1)[1])
+        if rel.startswith("contrib/"):
             continue
-        p = repo_root / line
-        if not p.is_file():
+        path = repo_root / rel
+        if path != scope and scope not in path.parents:
             continue
-        if scope is not None and not _is_within(p, scope):
-            continue
-        yield p
+        # A regular index entry or its parent may be a symlink on disk.
+        if path.is_file() and path.resolve() == path:
+            yield path
+
+
+def iter_c_files(repo_root: Path, scope: Path | None = None):
+    """Yield tracked, non-generated C files in build roots or selected by name."""
+    repo_root = repo_root.resolve()
+    for path in iter_text_files(repo_root, scope):
+        if (path.suffix in _C_SUFFIXES
+                and not path.name.endswith((".gen.c", ".gen.h"))
+                and (path.relative_to(repo_root).parts[0] in _SOURCE_ROOTS
+                     or (scope is not None and path == scope.resolve()))):
+            yield path
 
 
 def _warn(message: str) -> None:
@@ -1166,7 +1142,10 @@ def main() -> None:
              f"(default: {_CLANG_FORMAT_VERSION})",
     )
     args = parser.parse_args()
-    root = args.root.resolve()
+    root = _resolve_scope(args.root)
+    if root is None:
+        _warn(f"no files matched {args.root.absolute()}")
+        return
     form = "NFKC" if args.nfkc else "NFC"
 
     # Resolve the repository root independently of the argument and treat the
