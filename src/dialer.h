@@ -48,6 +48,8 @@ enum dialaddr_type {
 struct dialaddr {
 	enum dialaddr_type type;
 	uint_least16_t port;
+	/* Interface scope for ATYP_INET6; zero for unscoped IPv6 addresses. */
+	uint32_t scope_id;
 	union {
 		struct in_addr in;
 		struct in6_addr in6;

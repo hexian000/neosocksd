@@ -586,6 +586,7 @@ static int socks5_req(struct socks_ctx *restrict ctx)
 	} break;
 	case SOCKS5ADDR_IPV6: {
 		ctx->addr.type = ATYP_INET6;
+		ctx->addr.scope_id = 0;
 		memcpy(&ctx->addr.in6, rawaddr, sizeof(ctx->addr.in6));
 		rawaddr += sizeof(struct in6_addr);
 		ctx->addr.port = read_uint16(rawaddr);

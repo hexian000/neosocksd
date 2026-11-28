@@ -85,6 +85,7 @@ static bool dialaddr_sethostport(
 	addr->port = port;
 	if (inet_pton(AF_INET6, host, &addr->in6) == 1) {
 		addr->type = ATYP_INET6;
+		addr->scope_id = 0;
 		return true;
 	}
 	if (bracketed) {
@@ -236,6 +237,8 @@ bool dialaddr_set(
 		}
 		addr->type = ATYP_INET6;
 		addr->in6 = ((const struct sockaddr_in6 *)sa)->sin6_addr;
+		addr->scope_id =
+			((const struct sockaddr_in6 *)sa)->sin6_scope_id;
 		addr->port =
 			ntohs(((const struct sockaddr_in6 *)sa)->sin6_port);
 		return true;
@@ -255,6 +258,7 @@ void dialaddr_copy(
 		break;
 	case ATYP_INET6:
 		dst->in6 = src->in6;
+		dst->scope_id = src->scope_id;
 		break;
 	case ATYP_DOMAIN: {
 		const uint_fast8_t len = (uint_fast8_t)src->domain.len;
@@ -2016,6 +2020,7 @@ static void dialer_start(struct dialer *restrict d, struct ev_loop *loop)
 		d->addr[0].in6 = (struct sockaddr_in6){
 			.sin6_family = AF_INET6,
 			.sin6_addr = addr->in6,
+			.sin6_scope_id = addr->scope_id,
 			.sin6_port = htons(addr->port),
 		};
 		d->num_addr = 1;

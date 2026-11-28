@@ -199,6 +199,8 @@ static int g_sync_connect_ret = -2; /* sentinel: sync connect not attempted */
  * network, so a test can observe "passed the egress check and reached connect"
  * for an address that has no reachable listener (e.g. CGNAT space). */
 static bool g_force_connect_fail = false;
+static union sockaddr_max g_failed_connect_addr;
+static socklen_t g_failed_connect_addrlen;
 
 int test_connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 {
@@ -206,7 +208,10 @@ int test_connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 		g_expired_socket = fd;
 	}
 	if (g_force_connect_fail) {
-		(void)fd, (void)addr, (void)addrlen;
+		(void)fd;
+		g_failed_connect_addrlen = addrlen;
+		g_failed_connect_addr = (union sockaddr_max){ 0 };
+		memcpy(&g_failed_connect_addr, addr, addrlen);
 		errno = ECONNREFUSED;
 		return -1;
 	}
@@ -5601,6 +5606,73 @@ T_DECLARE_CASE(dialer_cancel_withdraws_a_fed_finish)
 		expect_cancel_withdraws_the_fed_finish, &test_conf, f->req);
 }
 
+/* Observe the native address at the socket boundary, including after request
+ * copying and after reusing its storage for an unscoped textual address. */
+T_DECLARE_SUBCASE(
+	expect_native_ipv6_scope, const uint32_t scope_id, const bool copy,
+	const bool parse)
+{
+	struct async_fixture *const f = async_fixture_new();
+	T_CLEANUP(async_fixture_cleanup, f);
+	f->loop = ev_loop_new(0);
+	T_CHECK(f->loop != NULL);
+	f->req = dialreq_new(NULL, 0);
+	T_CHECK(f->req != NULL);
+	struct sockaddr_in6 native = {
+		.sin6_family = AF_INET6,
+		.sin6_port = htons(UINT16_C(8443)),
+		.sin6_scope_id = scope_id,
+	};
+	T_CHECK(inet_pton(AF_INET6, "fe80::1234", &native.sin6_addr) == 1);
+	T_CHECK(dialaddr_set(
+		&f->req->addr, (const struct sockaddr *)&native,
+		sizeof(native)));
+	if (copy) {
+		struct dialreq *const copied = dialreq_new(f->req, 0);
+		T_CHECK(copied != NULL);
+		dialreq_free(f->req);
+		f->req = copied;
+	}
+	if (parse) {
+		static const char text[] = "[fe80::1234]:8443";
+		T_CHECK(dialaddr_parse(&f->req->addr, text, sizeof(text) - 1));
+	}
+	struct dialer_result result = { .fd = -1 };
+	struct dialer d;
+	dialer_init(
+		&d,
+		&(struct dialer_cb){ .func = dialer_rejection_cb,
+				     .data = &result },
+		NULL, NULL);
+	g_failed_connect_addrlen = 0;
+	g_force_connect_fail = true;
+	dialer_do(&d, f->loop, f->req, &test_conf, NULL, NULL);
+	g_force_connect_fail = false;
+	(void)ev_run(f->loop, EVRUN_NOWAIT);
+	const enum dialer_error err = d.err;
+	dialer_cancel(&d, f->loop);
+
+	T_EXPECT(result.called);
+	T_EXPECT_EQ(err, DIALER_ERR_CONNECT);
+	T_EXPECT_EQ(g_failed_connect_addrlen, sizeof(native));
+	T_EXPECT_EQ(g_failed_connect_addr.in6.sin6_family, AF_INET6);
+	T_EXPECT_EQ(g_failed_connect_addr.in6.sin6_port, native.sin6_port);
+	T_EXPECT_MEMEQ(
+		&g_failed_connect_addr.in6.sin6_addr, &native.sin6_addr,
+		sizeof(native.sin6_addr));
+	T_EXPECT_EQ(
+		g_failed_connect_addr.in6.sin6_scope_id,
+		parse ? UINT32_C(0) : scope_id);
+}
+
+T_DECLARE_CASE(native_ipv6_scope_reaches_connect)
+{
+	T_CALL_SUBCASE(expect_native_ipv6_scope, UINT32_C(17), false, false);
+	T_CALL_SUBCASE(expect_native_ipv6_scope, UINT32_C(17), true, false);
+	T_CALL_SUBCASE(expect_native_ipv6_scope, UINT32_C(17), false, true);
+	T_CALL_SUBCASE(expect_native_ipv6_scope, UINT32_C(0), false, false);
+}
+
 T_DECLARE_CASE(direct_connect_ipv6_reports_success)
 {
 	uint_fast16_t port = 0;
@@ -6847,6 +6919,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(dialer_watchdog_expiry_cleans_pending_socket),
 	T_CASE(dialer_latency_samples_wrap_and_exclude_unsuccessful_dials),
 	T_CASE(direct_connect_ipv6_reports_success),
+	T_CASE(native_ipv6_scope_reaches_connect),
 	T_CASE(local_address_blocked_by_egress_policy),
 	T_CASE(v4_mapped_local_address_blocked_by_egress_policy),
 	T_CASE(v4_mapped_loopback_address_blocked_by_egress_policy),
