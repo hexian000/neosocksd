@@ -6,6 +6,7 @@
 #include "base.h"
 #include "conf.h"
 #include "dialer.h"
+#include "resolver.h"
 #include "ruleset.h"
 
 #include "io/stream.h"
@@ -346,6 +347,16 @@ static int loadconfig(lua_State *restrict L, struct dialreq **basereq)
 	} else {
 		lua_pop(L, 1);
 	}
+	/* Apply a changed upstream before publishing its configuration. An
+	 * unchanged value must not fail a reload on older busy c-ares channels. */
+	if (reload && staged.nameserver != NULL &&
+	    (r->conf->nameserver == NULL ||
+	     strcmp(staged.nameserver, r->conf->nameserver) != 0) &&
+	    !resolver_setnameserver(r->resolver, &staged)) {
+		dialreq_free(replacement);
+		free(staged.strings);
+		return luaL_error(L, "config: unable to change nameserver");
+	}
 	free(r->conf->strings);
 	*r->conf = staged;
 	if (reload) {
@@ -363,7 +374,7 @@ int cfunc_loadconfig(lua_State *restrict L)
 }
 
 /* reloadconfig(stream, basereq) */
-int cfunc_reloadconfig(lua_State *restrict L)
+static int reloadconfig(lua_State *restrict L)
 {
 	ASSERT(lua_gettop(L) == 2);
 	struct dialreq **const basereq =
@@ -371,6 +382,28 @@ int cfunc_reloadconfig(lua_State *restrict L)
 	ASSERT(basereq != NULL);
 	lua_pop(L, 1);
 	return loadconfig(L, basereq);
+}
+
+/* A boot script may assign _G.ruleset itself before returning its config.
+ * Protect the whole reload so every rejection restores the original binding. */
+int cfunc_reloadconfig(lua_State *restrict L)
+{
+	ASSERT(lua_gettop(L) == 2);
+	lua_pushglobaltable(L);
+	lua_pushliteral(L, "ruleset");
+	lua_pushvalue(L, 4);
+	lua_rawget(L, 3);
+	/* stack: stream, basereq, globals, key, old value */
+	lua_pushcfunction(L, reloadconfig);
+	lua_pushvalue(L, 1);
+	lua_pushvalue(L, 2);
+	if (lua_pcall(L, 2, 0, 0) != LUA_OK) {
+		lua_pushvalue(L, 4);
+		lua_pushvalue(L, 5);
+		lua_rawset(L, 3);
+		return lua_error(L);
+	}
+	return 0;
 }
 
 /* invoke(codestream) */

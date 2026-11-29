@@ -1765,10 +1765,8 @@ T_DECLARE_CASE(server_signal_reload_boot_basereq)
 	T_EXPECT(s->basereq != original);
 	T_EXPECT(CONTROL.reloadconfig_basereq == &s->basereq);
 	T_EXPECT_EQ(CONTROL.dialreq_free_calls, 1);
-	/* A boot config may change the nameserver, so it is re-applied too */
-	T_EXPECT_EQ(CONTROL.resolver_setnameserver_calls, 1);
-	T_EXPECT_EQ(CONTROL.nameserver_resolver, resolver);
-	T_EXPECT_EQ(CONTROL.nameserver_conf, &conf);
+	/* Nameserver acceptance belongs to the boot loader's transaction. */
+	T_EXPECT_EQ(CONTROL.resolver_setnameserver_calls, 0);
 
 	server_stop(s);
 	fixture_finish(fixture);

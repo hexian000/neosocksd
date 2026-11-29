@@ -341,11 +341,8 @@ static void signal_cb(
 		if (s->conf->boot != NULL || s->conf->ruleset != NULL) {
 			if (server_reload_ruleset(s)) {
 				if (s->conf->boot != NULL) {
-					/* A boot config may change loglevel and
-					 * nameserver; reapply them as startup does */
+					/* The boot loader already committed the nameserver. */
 					slog_setlevel(s->conf->loglevel);
-					resolver_setnameserver(
-						s->resolver, s->conf);
 				}
 				LOGN("reload: config successfully reloaded");
 			}

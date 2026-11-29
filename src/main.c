@@ -149,7 +149,7 @@ int main(int argc, char *argv[])
 #if WITH_LUA
 	if (conf->boot != NULL) {
 		slog_setlevel(conf->loglevel);
-		resolver_setnameserver(resolver, conf);
+		(void)resolver_setnameserver(resolver, conf);
 	}
 #endif /* WITH_LUA */
 

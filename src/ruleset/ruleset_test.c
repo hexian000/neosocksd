@@ -25,6 +25,7 @@
 #include "conf.h"
 #include "dialer.h"
 #include "proto/codec.h"
+#include "resolver.h"
 #include "server.h"
 
 #include "io/stream.h"
@@ -69,6 +70,21 @@ static struct {
 	lua_Alloc alloc;
 	bool fail_vm_alloc;
 } CONSTRUCTOR;
+
+static bool reject_nameserver;
+static size_t nameserver_calls;
+static struct resolver *nameserver_resolver;
+static char last_nameserver[64];
+
+bool resolver_setnameserver(struct resolver *r, const struct config *conf)
+{
+	nameserver_resolver = r;
+	(void)snprintf(
+		last_nameserver, sizeof(last_nameserver), "%s",
+		conf->nameserver);
+	nameserver_calls++;
+	return !reject_nameserver;
+}
 
 static bool config_capture;
 static void *config_staged;
@@ -2057,6 +2073,7 @@ T_DECLARE_CASE(cfunc_guard_oom_retry_finalizes_orphan)
 
 static void reset_fixture_state(void)
 {
+	reject_nameserver = false;
 	g_alloc.failing = false;
 	g_fail_rpcall_copy = false;
 	guard_field_oom = false;
@@ -3965,6 +3982,75 @@ T_DECLARE_CASE(cfunc_reloadconfig_refuses_before_commit)
 	free_ruleset(loop, r);
 }
 
+T_DECLARE_CASE(reloadconfig_restores_script_ruleset_on_failure)
+{
+	static struct config conf;
+	conf = make_conf();
+	struct ev_loop *loop = NULL;
+	struct ruleset *r = new_ruleset(_t_, &loop, &conf);
+	struct dialreq *basereq = NULL;
+	T_EXPECT(load_config_chunk(
+		r, "_G.ruleset = { tag = 1 }; return {}", &basereq));
+	lua_getglobal(r->L, "ruleset");
+	const void *original = lua_topointer(r->L, -1);
+	lua_pop(r->L, 1);
+	static const char *const refused[] = {
+		"_G.ruleset = { tag = 2 }; return { listen = '127.0.0.1:1081' }",
+		"_G.ruleset = nil; error('rejected')",
+		"_G.ruleset = { tag = 3 }; return 42",
+		"_G.ruleset = { tag = 4 }; return { proxy = 'invalid' }",
+	};
+	for (size_t i = 0; i < ARRAY_SIZE(refused); i++) {
+		T_EXPECT(!load_config_chunk(r, refused[i], &basereq));
+		lua_getglobal(r->L, "ruleset");
+		T_EXPECT_EQ(lua_topointer(r->L, -1), original);
+		lua_pop(r->L, 1);
+		T_EXPECT_STREQ(conf.listen, "127.0.0.1:1080");
+	}
+	T_EXPECT(load_config_chunk(
+		r, "_G.ruleset = { tag = 5 }; return {}", &basereq));
+	T_EXPECT_EQ(ruleset_tag(r->L), 5);
+	free_ruleset(loop, r);
+}
+
+T_DECLARE_CASE(reloadconfig_nameserver_failure_keeps_live_state)
+{
+	static struct config conf;
+	conf = make_conf();
+	struct ev_loop *loop = NULL;
+	struct ruleset *r = new_ruleset(_t_, &loop, &conf);
+	struct dialreq *basereq = NULL;
+	static int resolver_tag;
+	r->resolver = (struct resolver *)&resolver_tag;
+	reject_nameserver = false;
+	T_EXPECT(load_config_chunk(
+		r,
+		"return { nameserver = '127.0.0.1:5353', ruleset = { tag = 1 } }",
+		&basereq));
+	char *const strings = conf.strings;
+	struct dialreq *const route = basereq;
+	reject_nameserver = true;
+	const bool ok = load_config_chunk(
+		r,
+		"_G.ruleset = { tag = 2 }; return { nameserver = '127.0.0.1:5354', max_sessions = 91, ruleset = { tag = 3 } }",
+		&basereq);
+	reject_nameserver = false;
+	T_EXPECT(!ok);
+	T_EXPECT_EQ(nameserver_resolver, r->resolver);
+	T_EXPECT_STREQ(last_nameserver, "127.0.0.1:5354");
+	T_EXPECT_STREQ(conf.nameserver, "127.0.0.1:5353");
+	T_EXPECT_EQ(conf.strings, strings);
+	T_EXPECT_EQ(basereq, route);
+	T_EXPECT_EQ(ruleset_tag(r->L), 1);
+	T_EXPECT(conf.max_sessions != 91);
+	const size_t calls = nameserver_calls;
+	T_EXPECT(
+		load_config_chunk(r, "return { max_sessions = 17 }", &basereq));
+	T_EXPECT_EQ(nameserver_calls, calls);
+	T_EXPECT_EQ(conf.max_sessions, 17);
+	free_ruleset(loop, r);
+}
+
 T_DECLARE_CASE(ruleset_reloadconfig_replaces_route_atomically)
 {
 	static struct config conf;
@@ -4429,6 +4515,8 @@ static const struct testing_suite suite[] = {
 	T_CASE(cfunc_request_malformed_dial_spec_is_rejected),
 	T_CASE(cfunc_loadconfig_extracts_ruleset_and_settings),
 	T_CASE(cfunc_reloadconfig_refuses_before_commit),
+	T_CASE(reloadconfig_restores_script_ruleset_on_failure),
+	T_CASE(reloadconfig_nameserver_failure_keeps_live_state),
 	T_CASE(ruleset_reloadconfig_replaces_route_atomically),
 	T_CASE(cfunc_loadconfig_rejects_non_table),
 	T_CASE(cfunc_loadconfig_traceback_reaches_the_chunk),
