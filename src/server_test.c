@@ -433,12 +433,13 @@ void ruleset_setserver(struct ruleset *restrict r, struct server *restrict s)
 	CONTROL.ruleset_setserver_calls++;
 }
 
-void resolver_setnameserver(
+bool resolver_setnameserver(
 	struct resolver *restrict r, const struct config *restrict conf)
 {
 	CONTROL.nameserver_resolver = r;
 	CONTROL.nameserver_conf = conf;
 	CONTROL.resolver_setnameserver_calls++;
+	return true;
 }
 
 void ruleset_free(struct ruleset *restrict r)

@@ -46,6 +46,7 @@ struct resolver {
 	struct resolve_query *pending;
 #if WITH_CARES
 	bool async_enabled;
+	size_t active_queries;
 	ares_channel channel;
 	ev_timer w_timeout;
 	size_t num_socket;
@@ -118,7 +119,7 @@ finish_cb(struct ev_loop *restrict loop, ev_watcher *watcher, const int revents)
 	finish_unlink(q);
 	if (q->num_addr == 0) {
 		RESOLVE_LOG(DEBUG, q, "failed");
-	} else {
+	} else if (LOGLEVEL(DEBUG)) {
 		char addr[64];
 		sa_format(addr, sizeof(addr), &q->addr[0].sa);
 		if (q->num_addr > 1) {
@@ -430,6 +431,7 @@ static void addrinfo_cb(
 {
 	(void)timeouts;
 	struct resolve_query *restrict q = arg;
+	q->resolver->active_queries--;
 
 	switch (status) {
 	case ARES_SUCCESS:
@@ -481,18 +483,19 @@ void resolver_cleanup(void)
 #if WITH_CARES
 /* (Re)configure the c-ares channel's upstream servers from a CSV nameserver
  * string; a NULL string leaves the current (system-default) servers in place. */
-static void
-apply_nameserver(struct resolver *restrict r, const char *restrict nameserver)
+static bool
+apply_nameserver(ares_channel channel, const char *restrict nameserver)
 {
 	if (nameserver == NULL) {
-		return;
+		return true;
 	}
-	const int ret = ares_set_servers_ports_csv(r->channel, nameserver);
+	const int ret = ares_set_servers_ports_csv(channel, nameserver);
 	if (ret != ARES_SUCCESS) {
 		LOGE_F("c-ares: failed to set nameserver `%s': (%d) %s",
 		       nameserver, ret, ares_strerror(ret));
-		/* Continue with default nameservers */
+		return false;
 	}
+	return true;
 }
 
 /* Ceiling on the cached lifetime of a reply, matching the c-ares default; a
@@ -528,7 +531,7 @@ async_init(struct resolver *restrict r, const struct config *restrict conf)
 	ev_timer_init(&r->w_timeout, timeout_cb, 0.0, 0.0);
 	r->w_timeout.data = r;
 
-	apply_nameserver(r, conf->nameserver);
+	(void)apply_nameserver(r->channel, conf->nameserver);
 	return true;
 }
 #endif /* WITH_CARES */
@@ -558,17 +561,39 @@ resolver_new(struct ev_loop *restrict loop, const struct config *restrict conf)
 	return r;
 }
 
-void resolver_setnameserver(
+bool resolver_setnameserver(
 	struct resolver *restrict r, const struct config *restrict conf)
 {
 #if WITH_CARES
-	if (!r->async_enabled) {
-		return;
+	if (!r->async_enabled || conf->nameserver == NULL) {
+		return true;
 	}
-	apply_nameserver(r, conf->nameserver);
+	if (r->active_queries != 0) {
+		LOGW("c-ares: cannot change nameserver while queries are active");
+		return false;
+	}
+	/* Some c-ares setters can mutate the channel before returning an
+	 * allocation error. Stage the change on an idle copy, retaining the live
+	 * channel until every fallible operation has succeeded. */
+	ares_channel replacement;
+	const int ret = ares_dup(&replacement, r->channel);
+	if (ret != ARES_SUCCESS) {
+		LOGE_F("c-ares: unable to copy resolver: (%d) %s", ret,
+		       ares_strerror(ret));
+		return false;
+	}
+	if (!apply_nameserver(replacement, conf->nameserver)) {
+		ares_destroy(replacement);
+		return false;
+	}
+	ares_destroy(r->channel);
+	r->channel = replacement;
+	ev_timer_stop(r->loop, &r->w_timeout);
+	return true;
 #else /* WITH_CARES */
 	(void)r;
 	(void)conf;
+	return true;
 #endif /* WITH_CARES */
 }
 
@@ -680,6 +705,7 @@ resolve_start(struct resolver *restrict r, struct resolve_query *restrict q)
 			.ai_protocol = IPPROTO_TCP,
 			.ai_flags = ARES_AI_ADDRCONFIG,
 		};
+		r->active_queries++;
 		ares_getaddrinfo(
 			r->channel, q->name, q->service, &hints, addrinfo_cb,
 			q);

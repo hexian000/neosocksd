@@ -461,10 +461,12 @@ add_unit_test(resolver_test
     MOCK_SRCS resolver.c
     MOCK_DEFINITIONS
         malloc=test_resolver_malloc
+        sa_format=test_resolver_sa_format
         free=test_resolver_free
         ares_init_options=test_ares_init_options
         ares_destroy=test_ares_destroy
         ares_set_servers_ports_csv=test_ares_set_servers_ports_csv
+        ares_dup=test_ares_dup
         ares_timeout=test_ares_timeout
         ev_timer_again=test_ev_timer_again
     WITH_CARES)

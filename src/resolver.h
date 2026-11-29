@@ -14,6 +14,7 @@
 
 #include "os/socket.h"
 
+#include <stdbool.h>
 #include <stdint.h>
 
 struct ev_loop;
@@ -55,11 +56,15 @@ resolver_new(struct ev_loop *restrict loop, const struct config *restrict conf);
  * only in the boot config still takes effect. No-op without c-ares, when async
  * resolution is unavailable, or when no nameserver is configured.
  *
+ * Changes are staged on a copy and rejected while queries are active, so a
+ * failure preserves the live channel and its queries.
+ *
  * @param r Resolver instance
  * @param conf Configuration carrying the (possibly boot-updated) nameserver
  *             (must not be NULL)
+ * @return false if queries are active or staging fails; true on success or a no-op
  */
-void resolver_setnameserver(
+bool resolver_setnameserver(
 	struct resolver *restrict r, const struct config *restrict conf);
 
 /**

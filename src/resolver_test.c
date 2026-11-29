@@ -48,6 +48,16 @@
  * mock - deadline control and shared test fixtures.
  * ---------------------------------------------------------------------- */
 
+static size_t address_format_calls;
+
+int test_resolver_sa_format(
+	char *restrict s, const size_t maxlen,
+	const struct sockaddr *restrict sa)
+{
+	address_format_calls++;
+	return sa_format(s, maxlen, sa);
+}
+
 static bool g_fail_malloc;
 static bool g_fail_wait;
 static size_t g_resolver_allocations;
@@ -232,6 +242,8 @@ static bool g_fail_ares_init;
 static size_t g_ares_init_calls;
 static size_t g_ares_destroy_calls;
 static size_t g_ares_set_servers_calls;
+static bool g_fail_ares_dup;
+static bool g_fail_servers_after_change;
 static int g_last_dns_fd = -1;
 
 int test_ares_init_options(
@@ -255,7 +267,29 @@ void test_ares_destroy(ares_channel channel)
 int test_ares_set_servers_ports_csv(ares_channel channel, const char *servers)
 {
 	g_ares_set_servers_calls++;
-	return ares_set_servers_ports_csv(channel, servers);
+	const int ret = ares_set_servers_ports_csv(channel, servers);
+	if (g_fail_servers_after_change) {
+		g_fail_servers_after_change = false;
+		T_CHECK(ret == ARES_SUCCESS);
+		return ARES_ENOMEM;
+	}
+	return ret;
+}
+
+int test_ares_dup(
+	ares_channel *dest,
+#if ARES_VERSION >= 0x011d00
+	const ares_channel_t *source
+#else
+	ares_channel source
+#endif
+)
+{
+	if (g_fail_ares_dup) {
+		g_fail_ares_dup = false;
+		return ARES_ENOMEM;
+	}
+	return ares_dup(dest, source);
 }
 
 static struct {
@@ -399,7 +433,7 @@ T_DECLARE_CASE(resolver_channel_failure_uses_synchronous_fallback)
 	T_EXPECT(!g_fail_ares_init);
 	T_EXPECT_EQ(g_ares_init_calls, init_before + 1);
 	T_EXPECT_EQ(g_resolver_allocations, before + 1);
-	resolver_setnameserver(fixture->resolver, &conf);
+	T_EXPECT(resolver_setnameserver(fixture->resolver, &conf));
 	T_EXPECT_EQ(g_ares_set_servers_calls, servers_before);
 
 	struct resolve_result result = { 0 };
@@ -427,6 +461,32 @@ T_DECLARE_CASE(resolver_channel_failure_uses_synchronous_fallback)
 	T_EXPECT_EQ(ev_run(fixture->loop, EVRUN_NOWAIT), 0);
 }
 #endif /* WITH_CARES */
+
+T_DECLARE_SUBCASE(expect_resolve_formatting, const int level)
+{
+	struct resolver_fixture *fixture = new_test_resolver(_t_);
+	struct resolve_result result = { 0 };
+	logcap_start(level);
+	address_format_calls = 0;
+	T_CHECK(resolve_do(
+			fixture->resolver,
+			(struct resolve_cb){ .func = resolve_capture_cb,
+					     .data = &result },
+			"127.0.0.1", "443", AF_INET) != NULL);
+	T_EXPECT(wait_for_result(fixture->loop, &result));
+	T_EXPECT(result.ok);
+	T_EXPECT_EQ(address_format_calls, level == LOG_LEVEL_DEBUG ? 1 : 0);
+	logcap_stop();
+	T_EXPECT(
+		(strstr(g_logcap.buf, "127.0.0.1:443") != NULL) ==
+		(level == LOG_LEVEL_DEBUG));
+}
+
+T_DECLARE_CASE(resolve_formats_only_enabled_diagnostics)
+{
+	T_CALL_SUBCASE(expect_resolve_formatting, LOG_LEVEL_WARNING);
+	T_CALL_SUBCASE(expect_resolve_formatting, LOG_LEVEL_DEBUG);
+}
 
 T_DECLARE_CASE(resolve_success_ipv4)
 {
@@ -1296,7 +1356,15 @@ T_DECLARE_CASE(resolver_setnameserver_applies_after_new)
 	struct resolver *resolver = fixture->resolver;
 	/* The nameserver becomes known only now, e.g. from a boot config */
 	struct config conf = { .nameserver = fixture->nameserver };
-	resolver_setnameserver(resolver, &conf);
+	T_EXPECT(resolver_setnameserver(resolver, &conf));
+	struct config invalid = { .nameserver = "not-a-server" };
+	T_EXPECT(!resolver_setnameserver(resolver, &invalid));
+	struct config replacement = { .nameserver = "127.0.0.1:9" };
+	g_fail_servers_after_change = true;
+	T_EXPECT(!resolver_setnameserver(resolver, &replacement));
+	T_EXPECT(!g_fail_servers_after_change);
+	struct config unchanged = { 0 };
+	T_EXPECT(resolver_setnameserver(resolver, &unchanged));
 
 	struct fake_dns dns = make_fake_dns();
 	ev_io *w_dns = fixture_dns_watcher(fixture, &dns);
@@ -1319,8 +1387,38 @@ T_DECLARE_CASE(resolver_setnameserver_applies_after_new)
 	T_EXPECT_EQ(stats->num_query, 1);
 	T_EXPECT_EQ(stats->num_success, 1);
 
+	g_fail_ares_dup = true;
+	T_EXPECT(!resolver_setnameserver(resolver, &replacement));
+	T_EXPECT(!g_fail_ares_dup);
+
 	ev_io_stop(loop, w_dns);
 }
+
+T_DECLARE_CASE(resolver_setnameserver_keeps_inflight_query)
+{
+	struct resolver_fixture *fixture = new_dns_resolver(_t_, true);
+	struct ev_loop *loop = fixture->loop;
+	struct resolver *resolver = fixture->resolver;
+	struct resolve_result result = { 0 };
+	T_CHECK(resolve_do(
+			resolver,
+			(struct resolve_cb){ .func = resolve_capture_cb,
+					     .data = &result },
+			"test.invalid", "443", AF_INET) != NULL);
+	const size_t calls = g_ares_set_servers_calls;
+	struct config replacement = { .nameserver = "127.0.0.1:9" };
+	T_EXPECT(!resolver_setnameserver(resolver, &replacement));
+	T_EXPECT_EQ(g_ares_set_servers_calls, calls);
+	struct fake_dns dns = make_fake_dns();
+	ev_io *watcher = fixture_dns_watcher(fixture, &dns);
+	ev_io_start(loop, watcher);
+	T_EXPECT(wait_for_result(loop, &result));
+	T_EXPECT(result.ok);
+	T_EXPECT_EQ(result.port, 443);
+	T_EXPECT(resolver_setnameserver(resolver, &replacement));
+	ev_io_stop(loop, watcher);
+}
+
 #endif /* WITH_CARES */
 
 /* Fail an existing result expectation while its query is still owned by the
@@ -1422,6 +1520,7 @@ static const struct testing_suite suite[] = {
 #if WITH_CARES
 	T_CASE(resolver_channel_failure_uses_synchronous_fallback),
 #endif
+	T_CASE(resolve_formats_only_enabled_diagnostics),
 	T_CASE(resolve_success_ipv4),
 	T_CASE(resolve_failure_family_mismatch),
 	T_CASE(resolve_cancel_suppresses_callback),
@@ -1443,6 +1542,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(resolver_free_does_not_leak_inflight_query),
 	T_CASE(resolve_cancel_inflight_suppresses_callback),
 	T_CASE(resolver_setnameserver_applies_after_new),
+	T_CASE(resolver_setnameserver_keeps_inflight_query),
 #endif /* WITH_CARES */
 	T_SUITE_END,
 };
