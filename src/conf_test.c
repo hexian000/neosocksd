@@ -2531,6 +2531,36 @@ T_DECLARE_CASE(reloadtable_refuses_startup_only_fields)
 	clear_config(conf);
 }
 
+T_DECLARE_CASE(reloadtable_refuses_tcp_default_resets)
+{
+	static const char *const fields[] = {
+		"tcp_sndbuf",	"tcp_rcvbuf",
+#if WITH_TCP_KEEPALIVE_PARAMS
+		"tcp_keepidle", "tcp_keepintvl", "tcp_keepcnt",
+#endif
+	};
+	for (size_t i = 0; i < ARRAY_SIZE(fields); i++) {
+		struct config *conf = new_config(_t_, make_valid_conf());
+		char src[128];
+		(void)snprintf(
+			src, sizeof(src), "return { %s = 10 }", fields[i]);
+		T_EXPECT(reload_conf(src, conf, true));
+		(void)snprintf(
+			src, sizeof(src), "return { %s = 20 }", fields[i]);
+		T_EXPECT(reload_conf(src, conf, true));
+		char *const strings = conf->strings;
+		(void)snprintf(
+			src, sizeof(src),
+			"return { %s = 0, max_sessions = 91 }", fields[i]);
+		T_EXPECT(!reload_conf(src, conf, true));
+		T_EXPECT_EQ(conf->strings, strings);
+		T_EXPECT(conf->max_sessions != 91);
+		(void)snprintf(
+			src, sizeof(src), "return { %s = 20 }", fields[i]);
+		T_EXPECT(reload_conf(src, conf, true));
+	}
+}
+
 /* conf_loadboot tests */
 
 static const char *write_tempfile_bin(
@@ -3008,6 +3038,7 @@ static const struct testing_suite suite[] = {
 #endif
 	T_CASE(reloadtable_applies_startup_checks),
 	T_CASE(reloadtable_refuses_startup_only_fields),
+	T_CASE(reloadtable_refuses_tcp_default_resets),
 	T_CASE(loadboot_applies_config_table),
 	T_CASE(loadboot_rejects_ruleset_field),
 	T_CASE(loadboot_auth_required_requires_ruleset),

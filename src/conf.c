@@ -962,6 +962,28 @@ static bool check_reload(
 		  keep_fixed(
 			  "forward", (running->forward == NULL) !=
 					     (staged->forward == NULL));
+	/* Zero leaves inherited listener settings untouched on accepted sockets.
+	 * Resetting an explicit override therefore requires new listeners. */
+	ok = ok &&
+	     keep_fixed(
+		     "tcp_sndbuf",
+		     running->tcp_sndbuf > 0 && staged->tcp_sndbuf == 0) &&
+	     keep_fixed(
+		     "tcp_rcvbuf",
+		     running->tcp_rcvbuf > 0 && staged->tcp_rcvbuf == 0);
+#if WITH_TCP_KEEPALIVE_PARAMS
+	ok = ok &&
+	     keep_fixed(
+		     "tcp_keepidle",
+		     running->tcp_keepidle > 0 && staged->tcp_keepidle == 0) &&
+	     keep_fixed(
+		     "tcp_keepintvl", running->tcp_keepintvl > 0 &&
+					      staged->tcp_keepintvl == 0) &&
+	     keep_fixed(
+		     "tcp_keepcnt",
+		     running->tcp_keepcnt > 0 && staged->tcp_keepcnt == 0);
+#endif /* WITH_TCP_KEEPALIVE_PARAMS */
+
 #if WITH_TPROXY
 	ok = ok && keep_fixed(
 			   "transparent",
