@@ -83,6 +83,9 @@ struct http_headers {
 		/* Sticky `deflate;q=0` refusal, so a later Accept-Encoding line's
 		 * `*` cannot re-select deflate across combined field lines */
 		bool accept_deflate_refused : 1;
+		bool accept_identity_refused : 1;
+		bool accept_identity_selected : 1;
+		bool accept_wildcard_refused : 1;
 		struct {
 			char *type;
 			char *credentials;
@@ -220,7 +223,8 @@ bool parsehdr_transfer_encoding(
  * @brief Parse Accept-Encoding header; honors quality values.
  *
  * Currently supports deflate. RFC 9110 §12.5.3: a weight of q=0 refuses the
- * coding, and a refused deflate stays refused across the combined field value.
+ * coding, and explicit refusals stay refused across the combined field value.
+ * Identity selection and wildcard refusal are retained for response negotiation.
  *
  * @param p Parser instance
  * @param value Header value

@@ -668,6 +668,14 @@ bool parsehdr_accept_encoding(struct http_conn *restrict p, char *restrict value
 			} else {
 				deflate_refused = true;
 			}
+		} else if (http_token_equal(coding, "identity")) {
+			if (acceptable) {
+				p->hdr.accept_identity_selected = true;
+			} else {
+				p->hdr.accept_identity_refused = true;
+			}
+		} else if (!acceptable && strcmp(coding, "*") == 0) {
+			p->hdr.accept_wildcard_refused = true;
 		} else if (acceptable && strcmp(coding, "*") == 0) {
 			/* The wildcard selects deflate, whether it is the whole
 			 * value or one token among a list (e.g. "gzip, *") --

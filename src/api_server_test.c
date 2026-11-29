@@ -3548,6 +3548,63 @@ T_DECLARE_CASE(ruleset_rpcall_ok_deflate_response)
 	fixture_finish(fixture);
 }
 
+T_DECLARE_CASE(ruleset_rpcall_small_response_identity_negotiation)
+{
+	struct api_fixture *fixture = fixture_new(_t_);
+	static const struct {
+		const char *headers;
+		bool compressed;
+	} cases[] = {
+		{ "Accept-Encoding: deflate, identity;q=0\r\n", true },
+		{ "Accept-Encoding: identity;q=0\r\nAccept-Encoding: deflate\r\n",
+		  true },
+		{ "Accept-Encoding: deflate, *;q=0\r\n", true },
+		{ "Accept-Encoding: deflate, *;q=0, identity\r\n", false },
+		{ "Accept-Encoding: deflate\r\n", false },
+		{ "Accept-Encoding: deflate;q=0, identity;q=0\r\n", false },
+		{ "", false },
+	};
+	struct ev_loop *loop = fixture_start(fixture);
+	struct server *api = &fixture->server;
+	int peer_fd = -1;
+	int ruleset_tag = 0;
+	T_CHECK(loop != NULL);
+	reset_ruleset_stub();
+	RS.loop = loop;
+	RS.rpcall_auto_finish = true;
+	init_server(api, loop);
+	api->ruleset = (struct ruleset *)&ruleset_tag;
+	start_api(fixture, &peer_fd);
+	for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+		char request[512];
+		T_CHECK(snprintf(
+				request, sizeof(request),
+				"POST /ruleset/rpcall HTTP/1.1\r\nHost: test\r\n%s"
+				"Content-Length: 1\r\nContent-Type: " MIME_RPCALL
+				"\r\n\r\nx",
+				cases[i].headers) > 0);
+		T_CHECK(send_request(peer_fd, request));
+		unsigned char rsp[4096], body[16];
+		const ssize_t n =
+			recv_response(loop, peer_fd, rsp, sizeof(rsp));
+		T_CHECK(n > 0);
+		T_EXPECT(assert_status(rsp, (size_t)n, " 200 "));
+		T_EXPECT(
+			find_bytes(
+				rsp, (size_t)n,
+				"Content-Encoding: deflate\r\n") ==
+			cases[i].compressed);
+		const enum content_encodings encoding =
+			cases[i].compressed ? CENCODING_DEFLATE :
+					      CENCODING_NONE;
+		const size_t len = decode_response_body(
+			rsp, (size_t)n, encoding, body, sizeof(body));
+		T_EXPECT_EQ(len, 2);
+		T_EXPECT_MEMEQ(body, "ok", 2);
+	}
+	fixture_finish(fixture);
+}
+
 T_DECLARE_SUBCASE(check_plain_rpcall_body, const size_t resultlen)
 {
 	struct api_fixture *fixture = fixture_new(_t_);
@@ -4015,6 +4072,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(ruleset_rpcall_sync_finish_ok_200),
 	T_CASE(ruleset_rpcall_finished_torn_down_before_dispatch),
 	T_CASE(ruleset_rpcall_ok_deflate_response),
+	T_CASE(ruleset_rpcall_small_response_identity_negotiation),
 	T_CASE(ruleset_rpcall_plain_body_boundaries),
 	T_CASE(ruleset_rpcall_sync_fail_500),
 	T_CASE(ruleset_rpcall_null_result_500),

@@ -474,13 +474,17 @@ static bool parse_bool(const char *restrict s)
 }
 
 /* Select the response content encoding: deflate when the client accepts it and
- * the payload is at least the given threshold. A zero threshold always
- * compresses when accepted, for streamed responses of unknown length. */
+ * the payload is at least the given threshold or identity was refused.
+ * A zero threshold always compresses when accepted, for streamed responses
+ * of unknown length. */
 static enum content_encodings negotiate_encoding(
-	const enum content_encodings accepted, const size_t len,
+	const struct http_headers *restrict hdr, const size_t len,
 	const size_t threshold)
 {
-	if (accepted != CENCODING_DEFLATE || len < threshold) {
+	if (hdr->accept_encoding != CENCODING_DEFLATE ||
+	    (len < threshold && !hdr->accept_identity_refused &&
+	     (!hdr->accept_wildcard_refused ||
+	      hdr->accept_identity_selected))) {
 		return CENCODING_NONE;
 	}
 	return CENCODING_DEFLATE;
@@ -533,7 +537,7 @@ http_handle_stats(struct ev_loop *loop, struct api_ctx *restrict ctx)
 	}
 
 	const enum content_encodings encoding =
-		negotiate_encoding(ctx->conn.hdr.accept_encoding, 0, 0);
+		negotiate_encoding(&ctx->conn.hdr, 0, 0);
 	struct io_stream *w = io_bufwriter(
 		content_writer(&ctx->conn.cbuf, IO_BUFSIZE, encoding),
 		IO_BUFSIZE);
@@ -1023,7 +1027,7 @@ http_handle_metrics(struct ev_loop *loop, struct api_ctx *restrict ctx)
 	const bool have_cpu = clock_process(&cpu_ts);
 
 	const enum content_encodings encoding =
-		negotiate_encoding(ctx->conn.hdr.accept_encoding, 0, 0);
+		negotiate_encoding(&ctx->conn.hdr, 0, 0);
 	struct io_stream *w = io_bufwriter(
 		content_writer(&ctx->conn.cbuf, IO_BUFSIZE, encoding),
 		IO_BUFSIZE);
@@ -1594,12 +1598,12 @@ rpcall_cb(struct ev_loop *loop, ev_watcher *watcher, const int revents)
 		API_CTX_LOG_F(VERBOSE, ctx, "api response: content %s", clen);
 		LOG_TXT(VERYVERBOSE, result, resultlen, "rpcall result:");
 	}
-	/* Compress response if client supports it and payload is large enough */
+	/* Compress when accepted and either required or worthwhile. */
 	const enum content_encodings encoding = negotiate_encoding(
-		ctx->conn.hdr.accept_encoding, resultlen,
-		RPCALL_COMPRESS_THRESHOLD);
+		&ctx->conn.hdr, resultlen, RPCALL_COMPRESS_THRESHOLD);
 	size_t contentlen = resultlen;
-	const bool inline_body = resultlen < RPCALL_COMPRESS_THRESHOLD;
+	const bool inline_body = encoding == CENCODING_NONE &&
+				 resultlen < RPCALL_COMPRESS_THRESHOLD;
 	if (inline_body) {
 		VBUF_FREE(ctx->conn.cbuf);
 	}
