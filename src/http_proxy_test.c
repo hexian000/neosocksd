@@ -1971,6 +1971,9 @@ T_DECLARE_CASE(ruleset_resolve_failure_returns_500)
 	serve_payload(loop, fixture, req, &peer_fd);
 
 	T_EXPECT(assert_response_status(loop, peer_fd, "500"));
+	T_EXPECT_EQ(fixture->server.stats.num_reject_ruleset, 1);
+	T_EXPECT_EQ(fixture->server.stats.num_reject_timeout, 0);
+	T_EXPECT_EQ(fixture->server.stats.num_halfopen, 0);
 
 	fixture_close_fd(&fixture->peer_fd);
 	fixture_destroy(fixture);
@@ -2024,6 +2027,9 @@ T_DECLARE_CASE(ruleset_resolve_failure_cancels_published_state)
 	drive_loop(loop);
 	/* Only a cancel before the ctx was released can have made it one */
 	T_EXPECT_EQ(S.ruleset_cancel_calls, 1);
+	T_EXPECT_EQ(fixture->server.stats.num_reject_ruleset, 1);
+	T_EXPECT_EQ(fixture->server.stats.num_reject_timeout, 0);
+	T_EXPECT_EQ(fixture->server.stats.num_halfopen, 0);
 
 	fixture_close_fd(&fixture->peer_fd);
 	fixture_destroy(fixture);
@@ -2398,7 +2404,8 @@ T_DECLARE_CASE(timeout_in_connect_state_cancels_dialer)
  * asynchronously, so unless the deadline is rearmed the context is left with
  * none: a client that never reads holds the accepted descriptor and its
  * num_halfopen slot forever, and num_halfopen gates every new accept. */
-T_DECLARE_CASE(connect_timeout_response_is_deadline_bounded)
+static void timeout_response_is_deadline_bounded(
+	struct testing_ctx *restrict _t_, const bool routing)
 {
 	struct ev_loop *loop = NULL;
 	struct proxy_fixture *fixture = fixture_new(_t_);
@@ -2412,6 +2419,11 @@ T_DECLARE_CASE(connect_timeout_response_is_deadline_bounded)
 	test_conf.timeout = 10.0;
 	S.dialreq_new_ok = true;
 	S.dialer_invoke_now = false; /* The dial never completes */
+	if (routing) {
+		G.ruleset = (struct ruleset *)fixture;
+		S.ruleset_resolve_ok = true;
+		S.ruleset_state_nonnull = true;
+	}
 
 	/* Engage the virtual clock before the loop exists, so w_timeout is armed
 	 * on virtual time and no amount of real setup time can cross it */
@@ -2421,12 +2433,18 @@ T_DECLARE_CASE(connect_timeout_response_is_deadline_bounded)
 	/* The proxy can queue the error page but never drain it */
 	T_CHECK(wedge_send_buffer(srv_fd) > 0);
 
-	drive_loop(loop); /* -> STATE_CONNECT, w_timeout armed */
+	drive_loop(loop); /* Routing or dialing is pending, w_timeout armed */
 	T_EXPECT_EQ((uintmax_t)s->stats.num_halfopen, (uintmax_t)1);
 
 	vclock_advance(test_conf.timeout + 1.0);
 	drive_loop(loop); /* The dial deadline: 504 queued, unsendable */
-	T_EXPECT(S.dialer_cancel_calls > 0);
+	if (routing) {
+		T_EXPECT_EQ(S.ruleset_cancel_calls, 1);
+		T_EXPECT_EQ(S.dialer_cancel_calls, 0);
+	} else {
+		T_EXPECT_EQ(S.dialer_cancel_calls, 1);
+	}
+	T_EXPECT_EQ(s->stats.num_reject_timeout, 1);
 	T_EXPECT_EQ((uintmax_t)s->stats.num_halfopen, (uintmax_t)1);
 
 	/* The response phase must carry a deadline of its own; crossing it
@@ -2434,10 +2452,22 @@ T_DECLARE_CASE(connect_timeout_response_is_deadline_bounded)
 	vclock_advance(test_conf.timeout + 1.0);
 	drive_loop(loop);
 	T_EXPECT_EQ((uintmax_t)s->stats.num_halfopen, (uintmax_t)0);
+	T_EXPECT_EQ(s->stats.num_reject_timeout, 1);
+	T_EXPECT_EQ(s->stats.num_reject_ruleset, 0);
 
 	fixture_close_fd(&fixture->peer_fd);
 	fixture_destroy(fixture);
 	vclock_stop();
+}
+
+T_DECLARE_CASE(connect_timeout_response_is_deadline_bounded)
+{
+	timeout_response_is_deadline_bounded(_t_, false);
+}
+
+T_DECLARE_CASE(process_timeout_response_is_deadline_bounded)
+{
+	timeout_response_is_deadline_bounded(_t_, true);
 }
 
 /*
@@ -3270,6 +3300,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(process_teardown_cancels_completed_ruleset_request),
 	T_CASE(timeout_in_connect_state_cancels_dialer),
 	T_CASE(connect_timeout_response_is_deadline_bounded),
+	T_CASE(process_timeout_response_is_deadline_bounded),
 	T_CASE(request_header_value_with_bare_cr_is_rejected),
 	T_CASE(request_header_value_with_ctl_is_rejected),
 	T_CASE(request_header_name_with_invalid_token_is_rejected),

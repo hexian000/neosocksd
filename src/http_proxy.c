@@ -43,6 +43,7 @@ struct http_ctx {
 	struct gcbase gcbase;
 	struct server *s;
 	enum http_state state;
+	bool timeout_counted;
 	int accepted_fd, dialed_fd;
 	union sockaddr_max accepted_sa;
 	struct dialaddr addr;
@@ -404,6 +405,7 @@ process_cb(struct ev_loop *loop, ev_idle *watcher, const int revents)
 		ruleset, &ctx->ruleset_state, request, &creds,
 		&ctx->ruleset_callback);
 	if (!ok) {
+		ctx->s->stats.num_reject_ruleset++;
 		/* The context stays alive to flush the error page, but leaves
 		 * STATE_PROCESS and no longer expects the callback */
 		ruleset_request_cancel(
@@ -484,7 +486,10 @@ timeout_cb(struct ev_loop *loop, ev_timer *watcher, const int revents)
 {
 	CHECK_REVENTS(revents, EV_TIMER);
 	struct http_ctx *restrict ctx = watcher->data;
-	ctx->s->stats.num_reject_timeout++;
+	if (!ctx->timeout_counted) {
+		ctx->s->stats.num_reject_timeout++;
+		ctx->timeout_counted = true;
+	}
 	switch (ctx->state) {
 	case STATE_PROCESS:
 		/* The request parsed but routing it outlived the deadline: the
@@ -568,6 +573,7 @@ static struct http_ctx *http_ctx_new(struct server *restrict s, const int fd)
 	}
 	ctx->s = s;
 	ctx->state = STATE_INIT;
+	ctx->timeout_counted = false;
 	ctx->accepted_fd = fd;
 	ctx->dialed_fd = -1;
 
