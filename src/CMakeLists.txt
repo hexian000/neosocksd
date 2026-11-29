@@ -319,6 +319,8 @@ if(WITH_RULESET)
             socket_set_cloexec=test_socket_set_cloexec
             socket_set_nonblock=test_socket_set_nonblock
             sa_equals=test_sa_equals
+            sa_format=test_socks_sa_format
+            send=test_socks_send
             malloc=test_context_malloc)
     # A compiler alias renames glibc's GNU transparent-union declaration,
     # which GCC rejects at call sites under -pedantic. Wrap only this test

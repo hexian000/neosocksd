@@ -59,6 +59,46 @@ enum socks_state {
 	STATE_UDP_RELAY,
 };
 
+struct socks_udp {
+	/* Watches dialed_fd, the client-facing UDP socket */
+	ev_io w_udp;
+	/* Watches accepted_fd for TCP close */
+	ev_io w_tcp;
+	/* Per-association reassembly timeout: armed while a
+	 * fragment sequence is pending, discards it on expiry */
+	ev_timer w_frag;
+	/* Target-facing UDP sockets, one per address family
+	 * (indexed by udp_out_slot), each opened on the first
+	 * datagram to a target of that family */
+	struct {
+		ev_io w_io;
+		/* -1 until opened */
+		int fd;
+		/* Opening failed; not retried */
+		bool failed;
+	} udp_out[2];
+	union sockaddr_max udp_peer;
+	bool udp_peer_known;
+	/* Distinct target addresses the client has sent to:
+	 * bounded LRU set, most-recent first (index 0 == MRU) */
+	union sockaddr_max udp_targets[SOCKS_UDP_TARGETS_MAX];
+	uint_least8_t udp_ntargets;
+	/* Scratch buffer for a single datagram in either
+	 * direction; length is tracked per recv, so no BUFFER_HDR
+	 * is needed */
+	unsigned char ubuf[IO_BUFSIZE];
+	/* Fragment reassembly state.
+	 * 0 = idle, else the next expected fragment number.
+	 */
+	uint_least8_t frag_next;
+	struct {
+		BUFFER_HDR;
+		unsigned char data[IO_BUFSIZE];
+	} frag_buf;
+	union sockaddr_max frag_target;
+	socklen_t frag_target_len;
+};
+
 struct socks_ctx {
 	struct gcbase gcbase;
 	struct server *s;
@@ -95,45 +135,7 @@ struct socks_ctx {
 			struct dialer dialer;
 		};
 		/* state == STATE_UDP_RELAY */
-		struct {
-			/* Watches dialed_fd, the client-facing UDP socket */
-			ev_io w_udp;
-			/* Watches accepted_fd for TCP close */
-			ev_io w_tcp;
-			/* Per-association reassembly timeout: armed while a
-			 * fragment sequence is pending, discards it on expiry */
-			ev_timer w_frag;
-			/* Target-facing UDP sockets, one per address family
-			 * (indexed by udp_out_slot), each opened on the first
-			 * datagram to a target of that family */
-			struct {
-				ev_io w_io;
-				/* -1 until opened */
-				int fd;
-				/* Opening failed; not retried */
-				bool failed;
-			} udp_out[2];
-			union sockaddr_max udp_peer;
-			bool udp_peer_known;
-			/* Distinct target addresses the client has sent to:
-			 * bounded LRU set, most-recent first (index 0 == MRU) */
-			union sockaddr_max udp_targets[SOCKS_UDP_TARGETS_MAX];
-			uint_least8_t udp_ntargets;
-			/* Scratch buffer for a single datagram in either
-			 * direction; length is tracked per recv, so no BUFFER_HDR
-			 * is needed */
-			unsigned char ubuf[IO_BUFSIZE];
-			/* Fragment reassembly state.
-			 * 0 = idle, else the next expected fragment number.
-			 */
-			uint_least8_t frag_next;
-			struct {
-				BUFFER_HDR;
-				unsigned char data[IO_BUFSIZE];
-			} frag_buf;
-			union sockaddr_max frag_target;
-			socklen_t frag_target_len;
-		};
+		struct socks_udp *udp;
 	};
 };
 ASSERT_SUPER(struct gcbase, struct socks_ctx, gcbase);
@@ -955,7 +957,7 @@ bind_accept_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 	}
 	SOCKS_CTX_LOG_F(VERBOSE, ctx, "BIND: accepted [fd:%d]", conn_fd);
 	unmap_v4mapped(&peer_sa);
-	if (!bind_peer_matches_request(ctx, &peer_sa)) {
+	if (LOGLEVEL(WARNING) && !bind_peer_matches_request(ctx, &peer_sa)) {
 		char peer_str[64];
 		sa_format(peer_str, sizeof(peer_str), &peer_sa.sa);
 		char expect_str[DIALADDR_LOG_STRLEN + 1];
@@ -1150,24 +1152,24 @@ static void udp_target_remember(
 	struct socks_ctx *restrict ctx, const struct sockaddr *restrict sa)
 {
 	size_t i;
-	for (i = 0; i < ctx->udp_ntargets; i++) {
-		if (sa_equals(&ctx->udp_targets[i].sa, sa)) {
+	for (i = 0; i < ctx->udp->udp_ntargets; i++) {
+		if (sa_equals(&ctx->udp->udp_targets[i].sa, sa)) {
 			break;
 		}
 	}
-	if (i == ctx->udp_ntargets) {
+	if (i == ctx->udp->udp_ntargets) {
 		/* Not present: grow, or reuse the least-recent (last) slot */
-		if (ctx->udp_ntargets < SOCKS_UDP_TARGETS_MAX) {
-			ctx->udp_ntargets++;
+		if (ctx->udp->udp_ntargets < SOCKS_UDP_TARGETS_MAX) {
+			ctx->udp->udp_ntargets++;
 		}
-		i = (size_t)ctx->udp_ntargets - 1;
+		i = (size_t)ctx->udp->udp_ntargets - 1;
 	} else if (i == 0) {
 		return;
 	}
 	/* Move slot i to the front (index 0 == most recent) */
-	memmove(&ctx->udp_targets[1], &ctx->udp_targets[0],
-		i * sizeof(ctx->udp_targets[0]));
-	sa_copy(&ctx->udp_targets[0].sa, sa);
+	memmove(&ctx->udp->udp_targets[1], &ctx->udp->udp_targets[0],
+		i * sizeof(ctx->udp->udp_targets[0]));
+	sa_copy(&ctx->udp->udp_targets[0].sa, sa);
 }
 
 /* True if a datagram source matches a target the client has sent to. */
@@ -1175,8 +1177,8 @@ static bool udp_target_known(
 	const struct socks_ctx *restrict ctx,
 	const struct sockaddr *restrict sa)
 {
-	for (size_t i = 0; i < ctx->udp_ntargets; i++) {
-		if (sa_equals(&ctx->udp_targets[i].sa, sa)) {
+	for (size_t i = 0; i < ctx->udp->udp_ntargets; i++) {
+		if (sa_equals(&ctx->udp->udp_targets[i].sa, sa)) {
 			return true;
 		}
 	}
@@ -1191,7 +1193,7 @@ static bool udp_recv(
 	union sockaddr_max *restrict from_sa, size_t *restrict len)
 {
 	struct iovec riov = {
-		.iov_base = ctx->ubuf,
+		.iov_base = ctx->udp->ubuf,
 		.iov_len = IO_BUFSIZE,
 	};
 	struct msghdr rmsg = {
@@ -1233,7 +1235,7 @@ udp_target_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 	struct socks_ctx *restrict ctx = watcher->data;
 	ASSERT(ctx->state == STATE_UDP_RELAY);
 	/* A target socket is opened only to forward a client datagram */
-	ASSERT(ctx->udp_peer_known);
+	ASSERT(ctx->udp->udp_peer_known);
 
 	union sockaddr_max from_sa;
 	size_t nrecv;
@@ -1247,12 +1249,14 @@ udp_target_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 		/* Source filter: drop a datagram from a host the client has not
 		 * sent to, so an off-path host cannot inject unsolicited UDP
 		 * into the client session. Remote-triggerable, so log at DEBUG. */
-		char src_str[64];
-		sa_format(src_str, sizeof(src_str), &from_sa.sa);
-		SOCKS_CTX_LOG_F(
-			DEBUG, ctx,
-			"UDP: dropping datagram from unsolicited source %s",
-			src_str);
+		if (LOGLEVEL(DEBUG)) {
+			char src_str[64];
+			sa_format(src_str, sizeof(src_str), &from_sa.sa);
+			SOCKS_CTX_LOG_F(
+				DEBUG, ctx,
+				"UDP: dropping datagram from unsolicited source %s",
+				src_str);
+		}
 		return;
 	}
 	unsigned char hdr_buf[SOCKS5_UDP_HDR_MAXLEN];
@@ -1287,11 +1291,11 @@ udp_target_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 	socks5udphdr_write(hdr_buf, &udph);
 	struct iovec iov[2] = {
 		{ .iov_base = hdr_buf, .iov_len = hdr_len },
-		{ .iov_base = ctx->ubuf, .iov_len = nrecv },
+		{ .iov_base = ctx->udp->ubuf, .iov_len = nrecv },
 	};
 	const struct msghdr msg = {
-		.msg_name = &ctx->udp_peer.sa,
-		.msg_namelen = sa_len(&ctx->udp_peer.sa),
+		.msg_name = &ctx->udp->udp_peer.sa,
+		.msg_namelen = sa_len(&ctx->udp->udp_peer.sa),
 		.msg_iov = iov,
 		.msg_iovlen = 2,
 	};
@@ -1327,10 +1331,10 @@ static int udp_out_fd(
 	const int family)
 {
 	const size_t i = udp_out_slot(family);
-	if (ctx->udp_out[i].fd != -1) {
-		return ctx->udp_out[i].fd;
+	if (ctx->udp->udp_out[i].fd != -1) {
+		return ctx->udp->udp_out[i].fd;
 	}
-	if (ctx->udp_out[i].failed) {
+	if (ctx->udp->udp_out[i].failed) {
 		return -1;
 	}
 	int err = 0;
@@ -1353,7 +1357,7 @@ static int udp_out_fd(
 			"UDP: dropping datagrams to %s targets, no socket: (%d) %s",
 			family == AF_INET6 ? "IPv6" : "IPv4", err,
 			strerror(err));
-		ctx->udp_out[i].failed = true;
+		ctx->udp->udp_out[i].failed = true;
 		return -1;
 	}
 #if WITH_NETDEVICE
@@ -1362,10 +1366,10 @@ static int udp_out_fd(
 		socket_bind_netdev(fd, conf->netdev);
 	}
 #endif
-	ev_io_init(&ctx->udp_out[i].w_io, udp_target_cb, fd, EV_READ);
-	ctx->udp_out[i].w_io.data = ctx;
-	ev_io_start(loop, &ctx->udp_out[i].w_io);
-	ctx->udp_out[i].fd = fd;
+	ev_io_init(&ctx->udp->udp_out[i].w_io, udp_target_cb, fd, EV_READ);
+	ctx->udp->udp_out[i].w_io.data = ctx;
+	ev_io_start(loop, &ctx->udp->udp_out[i].w_io);
+	ctx->udp->udp_out[i].fd = fd;
 	return fd;
 }
 
@@ -1405,8 +1409,8 @@ static void udp_send_target(
 
 static void udp_frag_reset(struct socks_ctx *restrict ctx)
 {
-	ctx->frag_next = 0;
-	BUF_INIT(ctx->frag_buf, 0);
+	ctx->udp->frag_next = 0;
+	BUF_INIT(ctx->udp->frag_buf, 0);
 }
 
 /* Keep the reassembly timer armed exactly while a fragment sequence is pending:
@@ -1415,10 +1419,10 @@ static void udp_frag_reset(struct socks_ctx *restrict ctx)
 static void udp_frag_timer_sync(
 	struct ev_loop *restrict loop, struct socks_ctx *restrict ctx)
 {
-	if (ctx->frag_next != 0) {
-		ev_timer_again(loop, &ctx->w_frag);
+	if (ctx->udp->frag_next != 0) {
+		ev_timer_again(loop, &ctx->udp->w_frag);
 	} else {
-		ev_timer_stop(loop, &ctx->w_frag);
+		ev_timer_stop(loop, &ctx->udp->w_frag);
 	}
 }
 
@@ -1441,8 +1445,8 @@ static void
 udp_frag_flush(struct ev_loop *restrict loop, struct socks_ctx *restrict ctx)
 {
 	udp_send_target(
-		loop, ctx, ctx->frag_buf.data, ctx->frag_buf.len,
-		&ctx->frag_target, ctx->frag_target_len);
+		loop, ctx, ctx->udp->frag_buf.data, ctx->udp->frag_buf.len,
+		&ctx->udp->frag_target, ctx->udp->frag_target_len);
 	udp_frag_reset(ctx);
 }
 
@@ -1478,11 +1482,11 @@ static void udp_frag_client_recv(
 {
 	const uint_fast8_t pos = frag & UINT8_C(0x7F);
 	const bool is_last = (frag & SOCKS5_UDP_FRAG_LAST) != 0;
-	const unsigned char *const buf = ctx->ubuf;
+	const unsigned char *const buf = ctx->udp->ubuf;
 
 	if (pos == 1) {
 		/* First fragment: save target address and start accumulation */
-		if (ctx->frag_next != 0) {
+		if (ctx->udp->frag_next != 0) {
 			SOCKS_CTX_LOG(
 				DEBUG, ctx,
 				"UDP frag: new sequence discards in-progress one");
@@ -1492,26 +1496,26 @@ static void udp_frag_client_recv(
 		}
 		size_t hdr_len;
 		if (!udp_parse_addr(
-			    &ctx->frag_target, &ctx->frag_target_len, &hdr_len,
-			    buf, nrecv)) {
+			    &ctx->udp->frag_target, &ctx->udp->frag_target_len,
+			    &hdr_len, buf, nrecv)) {
 			return;
 		}
 		/* nrecv <= IO_BUFSIZE (the recvfrom bound) and hdr_len >=
 		 * SOCKS5_UDP_HDR_IPV4LEN, so payload_len always fits frag_buf */
 		const size_t payload_len = nrecv - hdr_len;
-		BUF_INIT(ctx->frag_buf, 0);
-		memcpy(ctx->frag_buf.data, buf + hdr_len, payload_len);
-		ctx->frag_buf.len = payload_len;
+		BUF_INIT(ctx->udp->frag_buf, 0);
+		memcpy(ctx->udp->frag_buf.data, buf + hdr_len, payload_len);
+		ctx->udp->frag_buf.len = payload_len;
 		if (is_last) {
 			udp_frag_flush(loop, ctx);
 			return;
 		}
-		ctx->frag_next = 2;
+		ctx->udp->frag_next = 2;
 		return;
 	}
 
-	if (pos == 0 || pos != ctx->frag_next) {
-		if (ctx->frag_next != 0) {
+	if (pos == 0 || pos != ctx->udp->frag_next) {
+		if (ctx->udp->frag_next != 0) {
 			SOCKS_CTX_LOG(
 				DEBUG, ctx,
 				"UDP frag: out-of-order, discarding sequence");
@@ -1536,21 +1540,21 @@ static void udp_frag_client_recv(
 	}
 	const size_t hdr_len = (size_t)hl;
 	const size_t payload_len = nrecv - hdr_len;
-	if (payload_len > IO_BUFSIZE - ctx->frag_buf.len) {
+	if (payload_len > IO_BUFSIZE - ctx->udp->frag_buf.len) {
 		SOCKS_CTX_LOG(
 			DEBUG, ctx,
 			"UDP frag: reassembly overflow, discarding sequence");
 		udp_frag_reset(ctx);
 		return;
 	}
-	memcpy(ctx->frag_buf.data + ctx->frag_buf.len, buf + hdr_len,
+	memcpy(ctx->udp->frag_buf.data + ctx->udp->frag_buf.len, buf + hdr_len,
 	       payload_len);
-	ctx->frag_buf.len += payload_len;
+	ctx->udp->frag_buf.len += payload_len;
 	if (is_last) {
 		udp_frag_flush(loop, ctx);
 		return;
 	}
-	ctx->frag_next++;
+	ctx->udp->frag_next++;
 }
 
 /* True if a datagram from @p from_sa is the client's. The first one binds the
@@ -1564,16 +1568,18 @@ static bool udp_from_client(
 	struct socks_ctx *restrict ctx,
 	const union sockaddr_max *restrict from_sa)
 {
-	if (ctx->udp_peer_known) {
-		if (sa_equals(&from_sa->sa, &ctx->udp_peer.sa)) {
+	if (ctx->udp->udp_peer_known) {
+		if (sa_equals(&from_sa->sa, &ctx->udp->udp_peer.sa)) {
 			return true;
 		}
-		char src_str[64];
-		sa_format(src_str, sizeof(src_str), &from_sa->sa);
-		SOCKS_CTX_LOG_F(
-			DEBUG, ctx,
-			"UDP: dropping datagram from %s: not the client",
-			src_str);
+		if (LOGLEVEL(DEBUG)) {
+			char src_str[64];
+			sa_format(src_str, sizeof(src_str), &from_sa->sa);
+			SOCKS_CTX_LOG_F(
+				DEBUG, ctx,
+				"UDP: dropping datagram from %s: not the client",
+				src_str);
+		}
 		return false;
 	}
 	union sockaddr_max client = ctx->accepted_sa;
@@ -1591,16 +1597,18 @@ static bool udp_from_client(
 	union sockaddr_max src = *from_sa;
 	unmap_v4mapped(&src);
 	if (!sa_matches(&client.sa, &src.sa)) {
-		char src_str[64];
-		sa_format(src_str, sizeof(src_str), &from_sa->sa);
-		SOCKS_CTX_LOG_F(
-			DEBUG, ctx,
-			"UDP: dropping first datagram from %s: source does not match the client",
-			src_str);
+		if (LOGLEVEL(DEBUG)) {
+			char src_str[64];
+			sa_format(src_str, sizeof(src_str), &from_sa->sa);
+			SOCKS_CTX_LOG_F(
+				DEBUG, ctx,
+				"UDP: dropping first datagram from %s: source does not match the client",
+				src_str);
+		}
 		return false;
 	}
-	sa_copy(&ctx->udp_peer.sa, &from_sa->sa);
-	ctx->udp_peer_known = true;
+	sa_copy(&ctx->udp->udp_peer.sa, &from_sa->sa);
+	ctx->udp->udp_peer_known = true;
 	return true;
 }
 
@@ -1627,7 +1635,7 @@ udp_client_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 		return;
 	}
 	struct socks5_udp_hdr udph;
-	socks5udphdr_read(&udph, ctx->ubuf);
+	socks5udphdr_read(&udph, ctx->udp->ubuf);
 	const uint_fast8_t frag = udph.frag;
 	if (frag != 0) {
 		udp_frag_client_recv(loop, ctx, nrecv, frag);
@@ -1637,7 +1645,7 @@ udp_client_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 	/* RFC 1928 section 7 reinitializes the reassembly queue upon a datagram
 	 * whose FRAG is below the highest one seen; FRAG 0 is below any
 	 * in-progress fragment. */
-	if (ctx->frag_next != 0) {
+	if (ctx->udp->frag_next != 0) {
 		SOCKS_CTX_LOG(
 			DEBUG, ctx,
 			"UDP frag: standalone datagram discards in-progress sequence");
@@ -1649,7 +1657,7 @@ udp_client_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 	socklen_t target_len;
 	size_t hdr_len;
 	if (!udp_parse_addr(
-		    &target_sa, &target_len, &hdr_len, ctx->ubuf, nrecv)) {
+		    &target_sa, &target_len, &hdr_len, ctx->udp->ubuf, nrecv)) {
 		/* RFC 1928 section 7 also permits ATYP = DOMAINNAME here,
 		 * which this relay does not resolve, so such a datagram is
 		 * dropped. */
@@ -1661,8 +1669,8 @@ udp_client_cb(struct ev_loop *loop, ev_io *watcher, const int revents)
 		return;
 	}
 	udp_send_target(
-		loop, ctx, ctx->ubuf + hdr_len, nrecv - hdr_len, &target_sa,
-		target_len);
+		loop, ctx, ctx->udp->ubuf + hdr_len, nrecv - hdr_len,
+		&target_sa, target_len);
 }
 
 static void
@@ -1705,17 +1713,26 @@ socks_udp_start(struct ev_loop *loop, struct socks_ctx *restrict ctx)
 		return;
 	}
 	ctx->dialed_fd = udp_fd;
+	struct socks_udp *restrict udp = malloc(sizeof(struct socks_udp));
+	if (udp == NULL) {
+		LOGOOM();
+		socks5_sendrsp(ctx, SOCKS5RSP_FAIL);
+		gc_unref(&ctx->gcbase);
+		return;
+	}
 	if (!socks5_sendrsp(ctx, SOCKS5RSP_SUCCEEDED)) {
+		free(udp);
 		gc_unref(&ctx->gcbase);
 		return;
 	}
 	SOCKS_CTX_LOG(VERBOSE, ctx, "UDP ASSOCIATE: relay ready");
 	struct server_stats *restrict stats = &ctx->s->stats;
-	ctx->udp_peer_known = false;
-	ctx->udp_ntargets = 0;
-	for (size_t i = 0; i < ARRAY_SIZE(ctx->udp_out); i++) {
-		ctx->udp_out[i].fd = -1;
-		ctx->udp_out[i].failed = false;
+	ctx->udp = udp;
+	ctx->udp->udp_peer_known = false;
+	ctx->udp->udp_ntargets = 0;
+	for (size_t i = 0; i < ARRAY_SIZE(ctx->udp->udp_out); i++) {
+		ctx->udp->udp_out[i].fd = -1;
+		ctx->udp->udp_out[i].failed = false;
 	}
 	udp_frag_reset(ctx);
 	/* Switch from halfopen bookkeeping to active-session cleanup. The
@@ -1725,18 +1742,19 @@ socks_udp_start(struct ev_loop *loop, struct socks_ctx *restrict ctx)
 	ev_timer_stop(loop, &ctx->w_timeout);
 	stats->num_halfopen--;
 	const size_t cur = server_account_session(ctx->s);
-	ev_io_init(&ctx->w_udp, udp_client_cb, udp_fd, EV_READ);
-	ctx->w_udp.data = ctx;
-	ev_io_start(loop, &ctx->w_udp);
-	ev_io_init(&ctx->w_tcp, tcp_monitor_cb, ctx->accepted_fd, EV_READ);
-	ctx->w_tcp.data = ctx;
-	ev_io_start(loop, &ctx->w_tcp);
+	ev_io_init(&ctx->udp->w_udp, udp_client_cb, udp_fd, EV_READ);
+	ctx->udp->w_udp.data = ctx;
+	ev_io_start(loop, &ctx->udp->w_udp);
+	ev_io_init(&ctx->udp->w_tcp, tcp_monitor_cb, ctx->accepted_fd, EV_READ);
+	ctx->udp->w_tcp.data = ctx;
+	ev_io_start(loop, &ctx->udp->w_tcp);
 	/* The reassembly timer is armed on demand by udp_frag_timer_sync() while a
 	 * fragment sequence is pending; init with repeat set so ev_timer_again
 	 * arms it to SOCKS_UDP_FRAG_TIMEOUT. */
 	ev_timer_init(
-		&ctx->w_frag, udp_frag_timeout_cb, 0.0, SOCKS_UDP_FRAG_TIMEOUT);
-	ctx->w_frag.data = ctx;
+		&ctx->udp->w_frag, udp_frag_timeout_cb, 0.0,
+		SOCKS_UDP_FRAG_TIMEOUT);
+	ctx->udp->w_frag.data = ctx;
 	SOCKS_CTX_LOG_F(
 		VERBOSE, ctx, "UDP ASSOCIATE: %zu active sessions", cur);
 }
@@ -2049,16 +2067,17 @@ socks_ctx_stop(struct ev_loop *restrict loop, struct socks_ctx *restrict ctx)
 		/* transfer_ctx is self-owned; nothing to do */
 		return;
 	case STATE_UDP_RELAY:
-		ev_io_stop(loop, &ctx->w_udp);
-		ev_io_stop(loop, &ctx->w_tcp);
-		ev_timer_stop(loop, &ctx->w_frag);
-		for (size_t i = 0; i < ARRAY_SIZE(ctx->udp_out); i++) {
-			if (ctx->udp_out[i].fd != -1) {
-				ev_io_stop(loop, &ctx->udp_out[i].w_io);
-				socket_close(ctx->udp_out[i].fd);
-				ctx->udp_out[i].fd = -1;
+		ev_io_stop(loop, &ctx->udp->w_udp);
+		ev_io_stop(loop, &ctx->udp->w_tcp);
+		ev_timer_stop(loop, &ctx->udp->w_frag);
+		for (size_t i = 0; i < ARRAY_SIZE(ctx->udp->udp_out); i++) {
+			if (ctx->udp->udp_out[i].fd != -1) {
+				ev_io_stop(loop, &ctx->udp->udp_out[i].w_io);
+				socket_close(ctx->udp->udp_out[i].fd);
+				ctx->udp->udp_out[i].fd = -1;
 			}
 		}
+		free(ctx->udp);
 		server_session_decr(ctx->s);
 		return;
 	default:

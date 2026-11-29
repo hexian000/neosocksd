@@ -54,9 +54,34 @@
 #include <unistd.h>
 
 static bool context_alloc_fail;
+static size_t context_alloc_calls;
+static size_t context_alloc_size;
+static size_t address_format_calls;
+static bool reply_send_fail;
+
+int test_socks_sa_format(
+	char *restrict s, const size_t maxlen,
+	const struct sockaddr *restrict sa)
+{
+	address_format_calls++;
+	return sa_format(s, maxlen, sa);
+}
+
+ssize_t test_socks_send(
+	const int fd, const void *buf, const size_t len, const int flags)
+{
+	if (reply_send_fail) {
+		reply_send_fail = false;
+		errno = EIO;
+		return -1;
+	}
+	return send(fd, buf, len, flags);
+}
 
 void *test_context_malloc(const size_t size)
 {
+	context_alloc_calls++;
+	context_alloc_size = size;
 	if (context_alloc_fail) {
 		context_alloc_fail = false;
 		return NULL;
@@ -708,6 +733,10 @@ static int_least32_t stub_xfer_count = 0;
 
 static void stub_reset(void)
 {
+	context_alloc_calls = 0;
+	context_alloc_size = 0;
+	address_format_calls = 0;
+	reply_send_fail = false;
 	/* Restore virtual time and logging after either a scenario or a case. */
 	vclock_stop();
 	logcap_stop();
@@ -3655,7 +3684,7 @@ T_DECLARE_CASE(socks5_bind_pipelined_bytes_forwarded_to_peer)
 	fixture_destroy(loop, s);
 }
 
-T_DECLARE_CASE(socks5_bind_mismatch_allows)
+T_DECLARE_SUBCASE(expect_bind_mismatch, const int level)
 {
 	fixture_begin(_t_);
 	struct ev_loop *loop = fixture_loop_new(0);
@@ -3675,7 +3704,7 @@ T_DECLARE_CASE(socks5_bind_mismatch_allows)
 	test_conf.socks5_bind = true;
 	test_server_init(s);
 
-	logcap_start(LOG_LEVEL_WARNING);
+	logcap_start(level);
 	serve_payload(loop, s, req, sizeof(req), &peer_fd);
 	drive_loop(loop);
 
@@ -3701,7 +3730,9 @@ T_DECLARE_CASE(socks5_bind_mismatch_allows)
 				sizeof(sa)) == 0);
 	}
 
+	address_format_calls = 0;
 	drive_loop(loop);
+	T_EXPECT_EQ(address_format_calls, level == LOG_LEVEL_WARNING ? 2 : 0);
 
 	unsigned char rsp2[32];
 	const ssize_t n2 = recv_reply(loop, peer_fd, rsp2, sizeof(rsp2), 10);
@@ -3712,11 +3743,19 @@ T_DECLARE_CASE(socks5_bind_mismatch_allows)
 	logcap_stop();
 	/* A request that names a host really is a constraint: 127.0.0.1 is not
 	 * the requested 127.0.0.2, so the warning has to stand */
-	T_EXPECT(strstr(g_logcap.buf, "BIND peer mismatch") != NULL);
+	T_EXPECT(
+		(strstr(g_logcap.buf, "BIND peer mismatch") != NULL) ==
+		(level == LOG_LEVEL_WARNING));
 
 	T_CHECK(fixture_close(connector_fd) == 0);
 	T_CHECK(fixture_close(peer_fd) == 0);
 	fixture_destroy(loop, s);
+}
+
+T_DECLARE_CASE(socks5_bind_mismatch_allows)
+{
+	T_CALL_SUBCASE(expect_bind_mismatch, LOG_LEVEL_ERROR);
+	T_CALL_SUBCASE(expect_bind_mismatch, LOG_LEVEL_WARNING);
 }
 
 /* Serve @p req over a control connection the context sees as IPv6, so the BIND
@@ -4235,7 +4274,7 @@ T_DECLARE_CASE(socks5_udp_relay_roundtrip)
  * has actually sent to. After the client contacts one target, a datagram from
  * an unsolicited third-party source is dropped, while a reply from the real
  * target is still delivered. */
-T_DECLARE_CASE(socks5_udp_relay_filters_unsolicited_source)
+T_DECLARE_SUBCASE(expect_udp_source_log, const int level)
 {
 	fixture_begin(_t_);
 	struct ev_loop *loop = fixture_loop_new(0);
@@ -4322,18 +4361,23 @@ T_DECLARE_CASE(socks5_udp_relay_filters_unsolicited_source)
 		T_EXPECT(memcmp(buf, "hello", 5) == 0);
 	}
 
+	logcap_start(level);
+	address_format_calls = 0;
 	/* An unsolicited third party sends to the socket targets reply to:
 	 * must be dropped */
 	T_CHECK(sendto(attacker_udp, "evil", 4, 0, &relay_out.sa.sa,
 		       relay_out.len) == 4);
 	drive_loop(loop);
+	T_EXPECT_EQ(address_format_calls, level == LOG_LEVEL_DEBUG ? 2 : 0);
 	T_EXPECT(recv_is_empty(client_udp));
 
+	address_format_calls = 0;
 	/* ...and so must one it sends to the client-facing relay port */
 	T_CHECK(sendto(attacker_udp, "evil", 4, 0,
 		       (const struct sockaddr *)&relay_sa,
 		       sizeof(relay_sa)) == 4);
 	drive_loop(loop);
+	T_EXPECT_EQ(address_format_calls, level == LOG_LEVEL_DEBUG ? 2 : 0);
 	T_EXPECT(recv_is_empty(client_udp));
 
 	/* A reply from the real target is still delivered to the client */
@@ -4349,11 +4393,22 @@ T_DECLARE_CASE(socks5_udp_relay_filters_unsolicited_source)
 		T_EXPECT(memcmp(buf + 10, "world", 5) == 0);
 	}
 
+	logcap_stop();
+	T_EXPECT(
+		(strstr(g_logcap.buf, "UDP: dropping") != NULL) ==
+		(level == LOG_LEVEL_DEBUG));
+
 	T_CHECK(fixture_close(attacker_udp) == 0);
 	T_CHECK(fixture_close(client_udp) == 0);
 	T_CHECK(fixture_close(target_udp) == 0);
 	T_CHECK(fixture_close(peer_fd) == 0);
 	fixture_destroy(loop, s);
+}
+
+T_DECLARE_CASE(socks5_udp_relay_filters_unsolicited_source)
+{
+	T_CALL_SUBCASE(expect_udp_source_log, LOG_LEVEL_SILENCE);
+	T_CALL_SUBCASE(expect_udp_source_log, LOG_LEVEL_DEBUG);
 }
 
 /*
@@ -4597,7 +4652,7 @@ T_DECLARE_CASE(socks5_udp_relay_evicts_oldest_target_at_capacity)
  * that reaches the ephemeral relay port first is rejected; the real client
  * (matching IP, different UDP source port) is still accepted.
  */
-T_DECLARE_CASE(socks5_udp_relay_rejects_off_ip_first_datagram)
+T_DECLARE_SUBCASE(expect_udp_first_source_log, const int level)
 {
 	fixture_begin(_t_);
 	struct ev_loop *loop = fixture_loop_new(0);
@@ -4686,6 +4741,8 @@ T_DECLARE_CASE(socks5_udp_relay_rejects_off_ip_first_datagram)
 	memcpy(udp_pkt + 8, &target_bound.sin_port, 2);
 	memcpy(udp_pkt + 10, "hello", 5);
 
+	logcap_start(level);
+	address_format_calls = 0;
 	/* The off-IP host sends first: its source (127.0.0.2) does not match the
 	 * TCP client (127.0.0.1), so the relay drops it and does not adopt it as
 	 * the client -- nothing reaches the target */
@@ -4693,6 +4750,7 @@ T_DECLARE_CASE(socks5_udp_relay_rejects_off_ip_first_datagram)
 		       (const struct sockaddr *)&relay_sa,
 		       sizeof(relay_sa)) == (ssize_t)sizeof(udp_pkt));
 	drive_loop(loop);
+	T_EXPECT_EQ(address_format_calls, level == LOG_LEVEL_DEBUG ? 2 : 0);
 	{
 		T_EXPECT(recv_is_empty(target_udp));
 	}
@@ -4711,11 +4769,22 @@ T_DECLARE_CASE(socks5_udp_relay_rejects_off_ip_first_datagram)
 		T_EXPECT(memcmp(buf, "hello", 5) == 0);
 	}
 
+	logcap_stop();
+	T_EXPECT(
+		(strstr(g_logcap.buf, "UDP: dropping") != NULL) ==
+		(level == LOG_LEVEL_DEBUG));
+
 	T_CHECK(fixture_close(attacker_udp) == 0);
 	T_CHECK(fixture_close(client_udp) == 0);
 	T_CHECK(fixture_close(target_udp) == 0);
 	T_CHECK(fixture_close(peer_fd) == 0);
 	fixture_destroy(loop, s);
+}
+
+T_DECLARE_CASE(socks5_udp_relay_rejects_off_ip_first_datagram)
+{
+	T_CALL_SUBCASE(expect_udp_first_source_log, LOG_LEVEL_SILENCE);
+	T_CALL_SUBCASE(expect_udp_first_source_log, LOG_LEVEL_DEBUG);
 }
 
 /* IPv6 counterpart of socks5_udp_relay_roundtrip. The relay's client-facing UDP socket takes
@@ -5194,6 +5263,64 @@ T_DECLARE_CASE(socks5_udp_relay_target_socket_bound_to_netdev)
 	fixture_destroy(loop, s);
 }
 #endif /* WITH_NETDEVICE */
+
+T_DECLARE_SUBCASE(expect_udp_storage, const int failure)
+{
+	fixture_begin(_t_);
+	stub_reset();
+	struct ev_loop *loop = fixture_loop_new(0);
+	T_CHECK(loop != NULL);
+	struct server *const s = fixture_server();
+	s->loop = loop;
+	test_conf.socks5_udp = true;
+	test_server_init(s);
+	const unsigned char auth[] = { SOCKS5, 1, SOCKS5AUTH_NOAUTH };
+	int peer_fd = -1;
+	serve_payload(loop, s, auth, sizeof(auth), &peer_fd);
+	T_EXPECT_EQ(context_alloc_calls, 1);
+	T_EXPECT(context_alloc_size < IO_BUFSIZE);
+	unsigned char rsp[32];
+	T_CHECK(recv_reply(loop, peer_fd, rsp, sizeof(rsp), 2) == 2);
+	T_EXPECT_EQ(context_alloc_calls, 1);
+	const unsigned char req[] = {
+		SOCKS5, SOCKS5CMD_UDPASSOCIATE,
+		0,	SOCKS5ADDR_IPV4,
+		0,	0,
+		0,	0,
+		0,	0,
+	};
+	context_alloc_fail = failure == 1;
+	reply_send_fail = failure == 2;
+	T_CHECK(write_all(peer_fd, req, sizeof(req)) == 0);
+	drive_loop(loop);
+	T_EXPECT_EQ(context_alloc_calls, 2);
+	T_EXPECT(context_alloc_size >= (size_t)2 * IO_BUFSIZE);
+	T_EXPECT(!context_alloc_fail);
+	T_EXPECT(!reply_send_fail);
+	const ssize_t n = recv(peer_fd, rsp, sizeof(rsp), MSG_DONTWAIT);
+	if (failure == 2) {
+		T_EXPECT_EQ(n, 0);
+	} else {
+		T_CHECK(n == 10);
+		T_EXPECT_EQ(
+			rsp[1],
+			failure == 1 ? SOCKS5RSP_FAIL : SOCKS5RSP_SUCCEEDED);
+	}
+	T_EXPECT_EQ(s->stats.num_halfopen, 0);
+	T_EXPECT_EQ(s->num_sessions, failure == 0 ? 1 : 0);
+	T_CHECK(fixture_close(peer_fd) == 0);
+	drive_loop(loop);
+	T_EXPECT_EQ(s->num_sessions, 0);
+	T_EXPECT_EQ(ev_run(loop, EVRUN_NOWAIT), 0);
+	fixture_destroy(loop, s);
+}
+
+T_DECLARE_CASE(socks5_udp_storage_is_command_specific)
+{
+	T_CALL_SUBCASE(expect_udp_storage, 0);
+	T_CALL_SUBCASE(expect_udp_storage, 1);
+	T_CALL_SUBCASE(expect_udp_storage, 2);
+}
 
 T_DECLARE_CASE(socks5_udp_tcp_close_teardown)
 {
@@ -8196,6 +8323,7 @@ static const struct testing_suite suite[] = {
 #if WITH_NETDEVICE
 	T_CASE(socks5_udp_relay_target_socket_bound_to_netdev),
 #endif
+	T_CASE(socks5_udp_storage_is_command_specific),
 	T_CASE(socks5_udp_tcp_close_teardown),
 	T_CASE(socks5_udp_frag_two_parts),
 	T_CASE(socks5_udp_frag_standalone_resets_sequence),
